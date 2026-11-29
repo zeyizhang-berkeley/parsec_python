@@ -77,6 +77,55 @@ _GPU_BOUNDARY_BUILDERS = frozenset(
 _RESIDENT_WEDGE_KERNELS = True
 _REFERENCE_CACHE: OrderedDict[str, object] = OrderedDict()
 _REFERENCE_CACHE_LOCK = Lock()
+# The reference system of a spin cell in the sectors that :class:`_SpinSectorFallback` hands to the preparation of the
+# full grid of the same structure: taken once by :func:`_prepare_reference_physics` (:func:`_take_handed_reference`).
+_HANDED_REFERENCE: list = []
+
+
+def _take_handed_reference(problem, selection, *, defer_native_laplacian, cache_directory, started):
+    """The reference handed over by a spin guard fallback for ``problem`` (a view of it, as of the resident cache),
+    ``None`` where none is handed over or it was built from other inputs; the hand-over is consumed either way.
+
+    The inputs are the same where the key of the resident reference cache (:func:`_reference_cache_key`) of both
+    problems agrees with ``Spin_Symmetry_Sectors`` set alike and the Laplacian is of the kind this preparation builds.
+    A bulk cell on the default routines builds its reference with one function whatever the sectors
+    (``prepare_reference_periodic_single_point``, its Laplacian deferred), so the view holds what its own preparation
+    would build, bit for bit (A100: fcc Al4, Al32, Al108, Cu32 and Fe4, energies, levels and iterations of the run
+    identical).  A cell on the Fortran-derived routines (``Use_Fortran_Routines: .true.``, and every LDA+U cell, which
+    only those routines run) holds a csr Laplacian and is not taken: it prepares its full grid again, as before.  The
+    fields of a cluster in sectors may be summed on their orbits (``_choose_ionic_sum_grid``) and differ in the last
+    bits, so a cluster is not handed over."""
+
+    with _REFERENCE_CACHE_LOCK:
+        handed = _HANDED_REFERENCE.pop() if _HANDED_REFERENCE else None
+    if handed is None:
+        return None
+    from .Laplacian import DeferredNativeNegativeLaplacian, DeferredPeriodicNegativeLaplacian
+
+    laplacian = getattr(handed, "negative_laplacian", None)
+    periodic = getattr(problem, "periodic_cell", None) is not None
+    if not periodic and isinstance(laplacian, DeferredNativeNegativeLaplacian) != bool(defer_native_laplacian):
+        return None
+    if periodic and not isinstance(laplacian, DeferredPeriodicNegativeLaplacian):
+        return None
+    given = getattr(handed, "input", None)
+    if given is None or getattr(given, "scf", None) is None:
+        return None
+
+    def key(item):
+        alike = replace(item, scf=replace(item.scf, spin_symmetry_sectors="off"))
+        return _reference_cache_key(
+            alike, selection, defer_native_laplacian=defer_native_laplacian, cache_directory=cache_directory
+        )
+
+    try:
+        if key(given) != key(problem):
+            return None
+    except (OSError, TypeError, ValueError, AttributeError):
+        return None
+    return _cached_reference_view(
+        replace(handed, input=problem), cache_directory=cache_directory, lookup_seconds=perf_counter() - started
+    )
 
 
 def _resident_reference_cache_size() -> int:
@@ -541,7 +590,9 @@ def spin_cell_group_refusal(reason: str) -> str:
     )
 
 
-def periodic_sector_refusal(problem, *, hybrid_sectors: bool = False, features: bool = False) -> str | None:
+def periodic_sector_refusal(
+    problem, *, hybrid_sectors: bool = False, features: bool = False, ranks: bool = False
+) -> str | None:
     """Why a periodic cell cannot be solved in the sectors of the Gamma route, or ``None``.
 
     The route of the sectors takes a bulk cell at the Gamma point with real
@@ -553,7 +604,9 @@ def periodic_sector_refusal(problem, *, hybrid_sectors: bool = False, features: 
     their switches (``features`` below); in one process also a wire or slab under ``PARSEC_SLAB_WIRE_SECTORS=auto``
     (:func:`_wire_slab_sector_refusal`; the default since 2026-11-23, where its sectors meet the rule of
     :func:`_wire_slab_sector_shortfall`) and a cell whose lattice vectors are not along the axes under
-    ``PARSEC_OBLIQUE_SECTORS=auto`` (:func:`_oblique_sector_refusal`, the default since 2026-11-23).
+    ``PARSEC_OBLIQUE_SECTORS=auto`` (:func:`_oblique_sector_refusal`, the default since 2026-11-23), unpolarized with
+    a native LDA or GGA and, since 2026-11-28, a hybrid (``hybrid_sectors``; not of a wire) or a meta-GGA
+    (:mod:`.SCF.oblique_slab_functionals`).
     Its orbitals are solved in the sectors of the point group of the cell
     about its origin (``PARSEC_PERIODIC_SYMMETRY=auto``, the default), whose
     density, potentials and mixer keep one value per orbit, the Hartree
@@ -594,7 +647,9 @@ def periodic_sector_refusal(problem, *, hybrid_sectors: bool = False, features: 
     scf = problem.scf
     lattice = np.asarray(problem.periodic_cell.lattice_vectors, dtype=np.float64)
     if int(getattr(problem.grid, "periodicity", 3)) != 3:
-        return _wire_slab_sector_refusal(problem, features=features)
+        return _wire_slab_sector_refusal(
+            problem, features=features, hybrid_sectors=hybrid_sectors, ranks=ranks
+        )
     if problem.has_kpoint_sampling:
         sampling = kpoint_sampling(problem)
         if sampling is None or len(sampling[0]) != 1 or np.any(sampling[0]):
@@ -613,57 +668,177 @@ def periodic_sector_refusal(problem, *, hybrid_sectors: bool = False, features: 
     # (``features``) and the switch of each takes the cell (SCF/gamma_features.py); refused as before otherwise.
     from .SCF.gamma_features import correction_refusal, meta_gga_or_libxc_refusal
 
-    functional_refusal = meta_gga_or_libxc_refusal(problem, features=features)
+    # A cell in the frame of its grid indices takes libxc, TS and LDA+U from the floor of the cell, not from the
+    # floors of their switches (_frame_feature_floors, since 2026-11-28)
+    feature_floors = not _frame_feature_floors(problem, features=features)
+    functional_refusal = meta_gga_or_libxc_refusal(problem, features=features, feature_floors=feature_floors)
     if functional_refusal is not None:
         return functional_refusal
     if not np.allclose(lattice, np.diag(np.diag(lattice)), atol=1.0e-10):
-        oblique_refusal = _oblique_sector_refusal(problem, features=features)
+        oblique_refusal = _oblique_sector_refusal(
+            problem, features=features, hybrid_sectors=hybrid_sectors, ranks=ranks
+        )
         if oblique_refusal is not None:
             return oblique_refusal
-    return correction_refusal(problem, features=features)
+    return correction_refusal(problem, features=features, feature_floors=feature_floors)
 
 
 _OBLIQUE_REASON = "an oblique cell (lattice vectors not along the Cartesian axes)"
 
 
-def _oblique_sector_refusal(problem, *, features: bool = False) -> str | None:
+def _ranks_sector_refusal(problem, reason: str) -> str | None:
+    """Why the ranks of the MPI full-SCF runner (``ranks`` of :func:`periodic_sector_refusal`) do not take the
+    sectors of an oblique cell, a wire or a slab (``reason`` names which), or ``None``.
+
+    The ranks take the unpolarized native LDA or GGA alone, the calculations validated there (since 2026-11-28): spin
+    polarization, spin-orbit coupling, a hybrid functional, a meta-GGA, a libxc functional, the TS correction and LDA+U
+    are refused here, before any rule of one process (``features``) for them is asked.
+    """
+
+    from parsec_python.V_xc.libxc import is_libxc_functional
+
+    scf = problem.scf
+    where = f"{reason} on the ranks of the MPI full-SCF runner"
+    if scf.spin_polarized or scf.noncollinear or scf.self_consistent_spin_orbit:
+        return f"{where} with spin polarization or spin-orbit coupling"
+    if bool(getattr(scf, "is_hybrid", False)):
+        return f"{where} with a hybrid functional"
+    if bool(getattr(scf, "is_meta_gga", False)):
+        return f"{where} with a meta-GGA"
+    if is_libxc_functional(getattr(scf, "xc_functional", "")):
+        return f"{where} with a libxc functional"
+    if bool(getattr(scf, "van_der_waals", False)):
+        return f"{where} with the TS correction"
+    if any(getattr(item, "has_hubbard", False) for item in getattr(problem, "pseudopotentials", {}).values()):
+        return f"{where} with LDA+U"
+    return None
+
+
+def _oblique_sector_refusal(
+    problem, *, features: bool = False, hybrid_sectors: bool = False, ranks: bool = False
+) -> str | None:
     """Why a bulk cell whose lattice vectors are not along the Cartesian axes cannot be solved in the sectors, or
     ``None``.
 
-    ``PARSEC_OBLIQUE_SECTORS=auto`` takes such a cell at the Gamma point in one process (``features``), unpolarized,
-    with a native LDA or GGA and none of TS, LDA+U, a hybrid, a meta-GGA or libxc: its orbitals in the sectors of the
-    operations that map its grid and finite-difference operators onto themselves, detected in the frame of the grid
-    indices (``Symmetry/oblique_frame.py``; ``auto`` is the default since 2026-11-23, and the floor of
-    ``PARSEC_PERIODIC_SECTOR_FLOOR`` applies as to other cells).  Everything else, and every such cell under ``off``,
-    keeps the full grid as before.  Its forces and the moves of a relaxation are averaged over the Cartesian operations
-    ``S W S^-1`` of the sectors (:mod:`.Forces.sector_symmetry`).
+    ``PARSEC_OBLIQUE_SECTORS=auto`` takes such a cell at the Gamma point in one process (``features``) with a native
+    LDA or GGA: its orbitals in the sectors of the operations that map its grid and finite-difference operators onto
+    themselves, detected in the frame of the grid indices (``Symmetry/oblique_frame.py``; ``auto`` is the default
+    since 2026-11-23, and the floor of ``PARSEC_PERIODIC_SECTOR_FLOOR`` applies as to other cells).  Since
+    2026-11-28 also collinear spin, a libxc LDA or GGA, the TS correction and unpolarized LDA+U, where the switches of
+    the Gamma route of an orthorhombic cell take them, and an unpolarized hybrid the Gamma route solves in its sectors
+    (``hybrid_sectors``) and an unpolarized meta-GGA, under ``PARSEC_OBLIQUE_SLAB_HYBRID_SECTORS`` and
+    ``PARSEC_OBLIQUE_SLAB_META_GGA_SECTORS`` (:func:`_frame_feature_refusal`, :mod:`.SCF.oblique_slab_functionals`).
+    Spin-orbit coupling, a hybrid or a meta-GGA with spin, everything else, and every such cell under ``off``, keep
+    the full grid (or the routes of spin and of the general grid) as before.  Its forces and the moves of a
+    relaxation are averaged over the Cartesian operations ``S W S^-1`` of the sectors (:mod:`.Forces.sector_symmetry`).
     """
 
     from .Symmetry.oblique_frame import oblique_sectors_setting
 
-    if oblique_sectors_setting() != "auto" or not features:
+    if oblique_sectors_setting() != "auto" or not (features or ranks):
         return _OBLIQUE_REASON
+    if ranks and not features:
+        # the ranks of the MPI runner: the unpolarized native LDA or GGA alone, whatever the rules of one process
+        ranks_refusal = _ranks_sector_refusal(problem, _OBLIQUE_REASON)
+        if ranks_refusal is not None:
+            return ranks_refusal
     if int(getattr(problem.periodic_cell, "dimensions", 3)) != 3:
         # the slab of the default routines (Use_Fortran_Routines: .false.): its grid keeps the full grid
         return _OBLIQUE_REASON
     scf = problem.scf
-    if scf.spin_polarized or scf.noncollinear or scf.self_consistent_spin_orbit:
+    if scf.noncollinear or scf.self_consistent_spin_orbit:
         return f"{_OBLIQUE_REASON} with spin polarization or spin-orbit coupling"
-    if scf.is_hybrid:
-        return "a hybrid functional"
+    return _frame_feature_refusal(problem, confined=False, features=features, hybrid_sectors=hybrid_sectors)
+
+
+def _frame_feature_refusal(
+    problem, *, confined: bool, features: bool = True, hybrid_sectors: bool = False
+) -> str | None:
+    """What keeps a cell in the frame of its grid indices (``PARSEC_OBLIQUE_SECTORS=auto``) or a wire or slab
+    (``PARSEC_SLAB_WIRE_SECTORS=auto``) of one process off its sectors, or ``None``; ``confined``: a wire or slab.
+
+    Since 2026-11-28 these take what an orthorhombic bulk cell at the Gamma point takes under the same switches:
+    collinear spin, both channels with the guard of the spin sectors (``PARSEC_GAMMA_SPIN_SECTORS``,
+    :func:`.SCF.gamma_spin.gamma_spin_sector_refusal`; the guard and the spin-flip route turn the operations of the
+    frame, :mod:`.SCF.spin_sectors`, :mod:`.SCF.spin_flip`), a libxc LDA or GGA (``PARSEC_GAMMA_LIBXC_SECTORS``), and
+    for a bulk cell unpolarized LDA+U (``PARSEC_GAMMA_LDAU_SECTORS``: the occupation matrices turned by the Cartesian
+    operations ``S W S^-1``, :mod:`.Hamiltonian.hubbard_device`) and the TS correction (``PARSEC_GAMMA_TS_SECTORS``),
+    all three from the floor of the cell rather than those of their switches (:func:`_frame_feature_floors`; the
+    floor or the rule of a wire or slab decide in the driver).  An unpolarized hybrid that the Gamma route solves in
+    its sectors (``hybrid_sectors``, ``features``) and an unpolarized meta-GGA take them under
+    ``PARSEC_OBLIQUE_SLAB_HYBRID_SECTORS`` and ``PARSEC_OBLIQUE_SLAB_META_GGA_SECTORS``
+    (:mod:`.SCF.oblique_slab_functionals`), with neither LDA+U nor TS.  A hybrid or a meta-GGA with spin stays refused,
+    and so do LDA+U of a wire or slab (validated on the reference wire and slab loop only) and TS there (PARSEC 1.5
+    refuses it, error 160).  Before, a frame cell and a wire or slab took none of them (unpolarized, native LDA or
+    GGA only)."""
+
+    scf = problem.scf
+    meta = bool(getattr(scf, "is_meta_gga", False))
+    if scf.spin_polarized:
+        from .SCF.gamma_spin import gamma_spin_sector_refusal
+
+        spin_refusal = gamma_spin_sector_refusal(problem)
+        if spin_refusal is not None:
+            return spin_refusal
+        if meta:
+            # (spin with a meta-GGA in these sectors has not been validated, whatever takes an unpolarized meta-GGA)
+            return "a meta-GGA functional with spin polarization"
+        if scf.is_hybrid:
+            # (nor spin with a hybrid: the hybrids of these sectors are unpolarized)
+            return "a hybrid functional"
     from .SCF.gamma_features import correction_refusal, meta_gga_or_libxc_refusal
 
-    functional_refusal = meta_gga_or_libxc_refusal(problem, features=False)
+    if scf.is_hybrid or meta:
+        # an unpolarized hybrid of the Gamma route's sectors and a meta-GGA under their switches
+        # (SCF/oblique_slab_functionals.py), neither with LDA+U nor with TS
+        from .SCF.oblique_slab_functionals import functional_refusal as orbital_functional_refusal
+        from .SCF.oblique_slab_functionals import hybrid_refusal
+
+        found = hybrid_refusal(problem, features=features, hybrid_sectors=hybrid_sectors)
+        if found is not None:
+            return found
+        found = orbital_functional_refusal(problem, features=features)
+        if found is not None:
+            return found
+        return correction_refusal(problem, features=False)
+    # (from the floor of the cell, not from those of the switches: _frame_feature_floors)
+    functional_refusal = meta_gga_or_libxc_refusal(problem, features=True, feature_floors=False)
     if functional_refusal is not None:
         return functional_refusal
-    return correction_refusal(problem, features=False)
+    return correction_refusal(problem, features=not confined, feature_floors=False)
+
+
+def _frame_feature_floors(problem, *, features: bool) -> bool:
+    """Whether libxc, TS and LDA+U of ``problem`` take the sectors from the floor of the cell rather than from the
+    floors of their switches (``gamma_features.MINIMUM_ENTRIES``: 2^28, 2^27, 2^26 grid points x states).
+
+    Since 2026-11-28: a cell in one process (``features``) whose sectors are those of the frame of its grid indices
+    under ``PARSEC_OBLIQUE_SECTORS=auto`` (lattice vectors not along the axes, or the general grid of the
+    Fortran-derived routines, :func:`_index_frame_cell`), and a wire or slab (:func:`_frame_feature_refusal`).  The
+    floors of the switches were measured on orthorhombic cells, whose full grid evaluates libxc and the semilocal
+    functionals on the device; the full grid of these grids evaluates them on the host and applies the Laplacian of
+    the grid as a sparse matrix, so that their sectors pay from the floor of every cell on
+    (``PARSEC_PERIODIC_SECTOR_FLOOR``, the rule of a wire or slab): hexagonal Si 4x4x2 with libxc PBE (6.3e7 entries)
+    took 145.1 s on the full grid and 26.7 s in the sectors (A100, README "Wires, slabs and oblique cells"), and on
+    Fortran's general grid such a cell went to the reference solver."""
+
+    if not features:
+        return False
+    from .Symmetry.oblique_frame import oblique_sectors_setting
+
+    return oblique_sectors_setting() == "auto" and _index_frame_cell(problem)
 
 
 def _symmetry_index_frame(grid, problem, mpi_context=None):
     """The :class:`.Symmetry.oblique_frame.IndexFrame` the detection of the sectors of ``grid`` takes, or ``None``
     (a grid of the Cartesian axes, ``PARSEC_OBLIQUE_SECTORS=off``, or a calculation that :func:`_oblique_sector_refusal`
-    refuses: an MPI run, spin, a hybrid, TS, LDA+U, a meta-GGA or libxc, also where the lattice is diagonal and only
-    the general grid of the Fortran-derived routines asks for the frame).  Forces and moves averaged over the group of
+    refuses: an MPI run, spin-orbit coupling, a hybrid or a meta-GGA with spin, a hybrid or a meta-GGA under the off
+    values of ``PARSEC_OBLIQUE_SLAB_HYBRID_SECTORS`` and ``PARSEC_OBLIQUE_SLAB_META_GGA_SECTORS`` and on the general
+    grid of the Fortran-derived routines, and what the switches of the Gamma route keep off their sectors (collinear
+    spin, libxc, TS and LDA+U take the frame since 2026-11-28, :func:`_frame_feature_refusal`), also where the lattice
+    is diagonal and only the general grid of the Fortran-derived routines asks for the frame; a hybrid is asked for as
+    the Gamma route takes it, since this is asked only after :func:`periodic_sector_refusal` has taken the cell).
+    Forces and moves averaged over the group of
     the sectors (``sector_forces``) take the frame too: the operations turn the forces as ``S W S^-1``
     (:mod:`.Forces.sector_symmetry`)."""
 
@@ -671,9 +846,36 @@ def _symmetry_index_frame(grid, problem, mpi_context=None):
 
     if not needs_index_frame(grid) or oblique_sectors_setting() != "auto":
         return None
-    if _oblique_sector_refusal(problem, features=mpi_context is None) is not None:
+    # (asked once the route of the sectors has taken the cell, periodic_sector_refusal: a hybrid there is one that
+    # the Gamma route solves in its sectors; the ranks of the MPI runner take the unpolarized native LDA or GGA)
+    if (
+        _oblique_sector_refusal(
+            problem, features=mpi_context is None, ranks=mpi_context is not None, hybrid_sectors=True
+        )
+        is not None
+    ):
         return None
     return index_frame(grid, general=_oblique_full_group(problem))
+
+
+def _full_grid_flip_frame(grid, mpi_context=None):
+    """The frame of the grid indices in which the spin-flip operation of a spin-polarized run on the full grid of an
+    oblique cell, the general grid or a hexagonal slab is looked for (``PARSEC_SPIN_FLIP_SYMMETRY``), or ``None``.
+
+    Since 2026-11-28 such a run in one process under ``PARSEC_OBLIQUE_SECTORS=auto`` (the full grid of its fallback,
+    ``--symmetry off``, a wire or slab the rule of its sectors keeps there) finds the operation in the frame of its grid
+    indices, as the sectors do (:func:`.SCF.spin_flip.detect_spin_flip`): on the grid itself the signed permutations of
+    the Cartesian axes do not act on the indices as on the positions, and the run solved both channels throughout
+    (``None`` under ``off``, an MPI context, and for a grid of the Cartesian axes, as before)."""
+
+    from .Symmetry.oblique_frame import index_frame, needs_index_frame, oblique_sectors_setting
+
+    if mpi_context is not None or oblique_sectors_setting() != "auto" or not needs_index_frame(grid):
+        return None
+    try:
+        return index_frame(grid)
+    except (AttributeError, TypeError, ValueError, np.linalg.LinAlgError):
+        return None
 
 
 def _oblique_full_group(problem) -> bool:
@@ -742,13 +944,19 @@ def _index_frame_cell(problem) -> bool:
 _WIRE_SLAB_REASON = "a wire or slab (Boundary_Conditions: wire or slab)"
 
 
-def _wire_slab_sector_refusal(problem, *, features: bool = False) -> str | None:
+def _wire_slab_sector_refusal(
+    problem, *, features: bool = False, hybrid_sectors: bool = False, ranks: bool = False
+) -> str | None:
     """Why a wire or slab cannot be solved in the sectors of the Gamma route, or ``None``.
 
     ``PARSEC_SLAB_WIRE_SECTORS=auto`` takes a wire or slab of the Fortran-derived routines (the grid of
     :mod:`parsec_python.Grid.confined`) at the Gamma point whose periodic vectors lie along the Cartesian axes,
-    unpolarized, with a native LDA or GGA and none of TS, LDA+U, a hybrid, a meta-GGA, libxc or
-    ``Symmetrize_Charge_Density``, in one process (``features``: the driver without an MPI context): its orbitals in
+    unpolarized, with a native LDA or GGA and none of TS, LDA+U, libxc or ``Symmetrize_Charge_Density`` (since
+    2026-11-28 also collinear spin and a libxc LDA or GGA under the switches of the Gamma route,
+    :func:`_frame_feature_refusal`, and a slab's unpolarized hybrid that the Gamma route solves in its sectors,
+    ``hybrid_sectors``, and the unpolarized meta-GGA of a wire or slab, under ``PARSEC_OBLIQUE_SLAB_HYBRID_SECTORS``
+    and ``PARSEC_OBLIQUE_SLAB_META_GGA_SECTORS``: :mod:`.SCF.oblique_slab_functionals`), in one process
+    (``features``: the driver without an MPI context): its orbitals in
     the sectors of its point group about the origin (``Symmetry/axis_reflection.py``), every field on the full grid of the
     wire or slab reduced to the orbits, its Hartree potential solved there by its own solver (the boundary values of
     ``hartset_wire``/``hartset_slab``).  ``auto`` is the default since 2026-11-23; under
@@ -762,8 +970,13 @@ def _wire_slab_sector_refusal(problem, *, features: bool = False) -> str | None:
 
     from .Symmetry.axis_reflection import slab_wire_sectors_setting
 
-    if slab_wire_sectors_setting() != "auto" or not features:
+    if slab_wire_sectors_setting() != "auto" or not (features or ranks):
         return _WIRE_SLAB_REASON
+    if ranks and not features:
+        # the ranks of the MPI runner: the unpolarized native LDA or GGA alone, whatever the rules of one process
+        ranks_refusal = _ranks_sector_refusal(problem, _WIRE_SLAB_REASON)
+        if ranks_refusal is not None:
+            return ranks_refusal
     from parsec_python.Grid import kpoint_sampling
 
     scf = problem.scf
@@ -780,18 +993,18 @@ def _wire_slab_sector_refusal(problem, *, features: bool = False) -> str | None:
         sampling = kpoint_sampling(problem)
         if sampling is None or len(sampling[0]) != 1 or np.any(sampling[0]):
             return "k-point sampling beyond the Gamma point"
-    if scf.spin_polarized or scf.noncollinear or scf.self_consistent_spin_orbit:
+    if scf.noncollinear or scf.self_consistent_spin_orbit:
         return "a wire or slab with spin polarization or spin-orbit coupling"
-    if scf.is_hybrid:
-        return "a hybrid functional"
+    from .SCF.oblique_slab_functionals import hybrid_refusal
+
+    found = hybrid_refusal(problem, features=features, hybrid_sectors=hybrid_sectors)
+    if found is not None:
+        return found
     if bool(getattr(scf, "symmetrize_density", False)):
         return "a wire or slab with Symmetrize_Charge_Density"
-    from .SCF.gamma_features import correction_refusal, meta_gga_or_libxc_refusal
-
-    functional_refusal = meta_gga_or_libxc_refusal(problem, features=False)
-    if functional_refusal is not None:
-        return functional_refusal
-    return correction_refusal(problem, features=False)
+    # collinear spin and a libxc LDA or GGA under the switches of the Gamma route, a hybrid and a meta-GGA under those
+    # of SCF/oblique_slab_functionals.py (since 2026-11-28)
+    return _frame_feature_refusal(problem, confined=True, features=features, hybrid_sectors=hybrid_sectors)
 
 
 def _gamma_hybrid_in_sectors(problem, mpi_context, *, sector_forces: bool = False) -> bool:
@@ -799,7 +1012,8 @@ def _gamma_hybrid_in_sectors(problem, mpi_context, *, sector_forces: bool = Fals
 
     ``PARSEC_GAMMA_HYBRID_SECTORS=auto`` (the default, ``SCF/gamma_hybrid_route.py``) in one process: the orbitals
     in the real sectors of the abelian group of the cell (its commuting involutions with the half-cell
-    translations; a hybrid keeps no weighted sectors, ``_orbital_group_refusal``), the exchange of the device Fock
+    translations; since 2026-11-28 the weighted sectors of a subgroup of its group,
+    ``PARSEC_ORBITAL_GROUP_HYBRID_CELL``, :func:`_weighted_cell_hybrid_refusal`), the exchange of the device Fock
     loop from their orbitals unfolded to the full grid, where the cuFFT pair solver of the cell solves the pair
     densities, and its compressed operator folded to every sector (``Hamiltonian/exchange_device.py``).  A cell
     whose basis (grid points times states) is below the floor of the k-point sectors (``2^24`` entries,
@@ -904,11 +1118,25 @@ def _gamma_hybrid_full_grid_forces(
         and gamma_hybrid_sectors_setting() == "auto"
         and gamma_hybrid_sector_forces_setting() == "auto"
         and not getattr(getattr(problem, "grid", None), "fortran_routines", False)
+        # (an oblique cell, whose hybrid the sectors of its frame take above the floor since 2026-11-28, keeps its
+        # full grid below it as before: PARSEC_OBLIQUE_SLAB_HYBRID_SECTORS)
+        and not _oblique_lattice(problem)
     ):
         return False
     if sector_basis_reached(problem):
         return False
     return periodic_sector_refusal(problem, hybrid_sectors=True, features=True) is None
+
+
+def _oblique_lattice(problem) -> bool:
+    """Whether the lattice vectors of the cell of ``problem`` are not along the Cartesian axes (``False`` without a
+    cell or its vectors)."""
+
+    vectors = getattr(getattr(problem, "periodic_cell", None), "lattice_vectors", None)
+    if vectors is None:
+        return False
+    lattice = np.asarray(vectors, dtype=np.float64)
+    return not np.allclose(lattice, np.diag(np.diag(lattice)), atol=1.0e-10)
 
 
 _PERIODIC_FLOOR_SWITCH = "PARSEC_PERIODIC_SECTOR_FLOOR"
@@ -947,7 +1175,9 @@ def periodic_sector_floor_setting() -> int:
 #: :data:`WIRE_SLAB_SECTOR_ENTRIES` grid points of its cylinder or slab times states each
 #: (:func:`_wire_slab_sector_shortfall`).  Each solved sector costs an SCF step about 12 ms of fixed work on A100,
 #: which smaller sectors do not repay, and two sectors (a group of two operations) saved no time in the cells measured;
-#: three weighted sectors of a group of four did (README, "Wires, slabs and oblique cells").
+#: three weighted sectors of a group of four did (README, "Wires, slabs and oblique cells").  A hybrid takes the same
+#: rule; a meta-GGA, whose full grid costs more a step, sectors of fewer entries
+#: (:data:`.SCF.oblique_slab_functionals.META_GGA_WIRE_SLAB_SECTOR_ENTRIES`, :func:`_wire_slab_sector_entries`).
 WIRE_SLAB_SECTOR_ENTRIES = 2_500_000
 WIRE_SLAB_MINIMUM_SECTORS = 3
 #: The floor of the basis that the rule above implies (no smaller wire or slab can meet it), applied before the
@@ -964,12 +1194,25 @@ def _wire_slab_floor_applies(problem) -> bool:
     return (os.environ.get(_PERIODIC_FLOOR_SWITCH, "auto").strip().lower() or "auto") == "auto"
 
 
+def _wire_slab_sector_entries(problem) -> int:
+    """The grid points x states a solved sector of a wire or slab needs under the rule of
+    :data:`WIRE_SLAB_SECTOR_ENTRIES`: that, but for a meta-GGA in the sectors since 2026-11-28 the smaller share of
+    :data:`.SCF.oblique_slab_functionals.META_GGA_WIRE_SLAB_SECTOR_ENTRIES`, whose full grid costs more a step."""
+
+    from .SCF.oblique_slab_functionals import wire_slab_sector_entries
+
+    return wire_slab_sector_entries(problem, WIRE_SLAB_SECTOR_ENTRIES)
+
+
 def _cell_sector_floor(problem, floor: int) -> int:
     """The floor of the sectors of ``problem`` in one process before its group is known: ``floor``
-    (``PARSEC_PERIODIC_SECTOR_FLOOR``), but :data:`WIRE_SLAB_FLOOR_ENTRIES` for a wire or slab under ``auto``, whose
-    sectors :func:`_wire_slab_sector_shortfall` judges once they are found."""
+    (``PARSEC_PERIODIC_SECTOR_FLOOR``), but :data:`WIRE_SLAB_FLOOR_ENTRIES` for a wire or slab under ``auto`` (the
+    smaller one of a meta-GGA, :func:`_wire_slab_sector_entries`), whose sectors :func:`_wire_slab_sector_shortfall`
+    judges once they are found."""
 
-    return WIRE_SLAB_FLOOR_ENTRIES if _wire_slab_floor_applies(problem) else floor
+    if not _wire_slab_floor_applies(problem):
+        return floor
+    return _wire_slab_sector_entries(problem) * WIRE_SLAB_MINIMUM_SECTORS
 
 
 def _wire_slab_sector_shortfall(problem, grid, reduction, mpi_context, *, sector_forces: bool = False) -> str | None:
@@ -990,12 +1233,13 @@ def _wire_slab_sector_shortfall(problem, grid, reduction, mpi_context, *, sector
     except (AttributeError, OSError, TypeError, ValueError):
         return None
     sectors = max(1, _sector_count(reduction))
-    if sectors >= WIRE_SLAB_MINIMUM_SECTORS and basis >= WIRE_SLAB_SECTOR_ENTRIES * sectors:
+    entries = _wire_slab_sector_entries(problem)
+    if sectors >= WIRE_SLAB_MINIMUM_SECTORS and basis >= entries * sectors:
         return None
     return (
         f"the {sectors} solved sector{'s' if sectors != 1 else ''} of the wire or slab hold {basis // sectors} grid "
         f"points x states each; it takes its sectors from {WIRE_SLAB_MINIMUM_SECTORS} sectors of "
-        f"{WIRE_SLAB_SECTOR_ENTRIES} or more ({_PERIODIC_FLOOR_SWITCH}=auto)"
+        f"{entries} or more ({_PERIODIC_FLOOR_SWITCH}=auto)"
     )
 
 
@@ -1119,19 +1363,59 @@ def _cell_below_sector_floor(
     with :data:`WIRE_SLAB_FLOOR_ENTRIES`, :func:`_cell_sector_floor`, its sectors judged after the detection), a
     collinear spin-polarized one with
     a native LDA or GGA with ``spin_floor`` (``PARSEC_PERIODIC_SPIN_SECTOR_FLOOR``).  TS, LDA+U, a meta-GGA or libxc
-    reach the sectors of a spin cell under their own switches and size rules and keep them.  So does an input whose
-    species start with polarizations of opposite sign (:func:`_opposite_spin_starts`): its sectors and its full grid
-    can end in different states, and a series in the grid spacing must stay on one route.
+    reach the sectors of a spin cell under their own switches and size rules and keep them (:func:`_spin_floor_features`,
+    told from the input; before 2026-11-28 the refusal of the route of the sectors without those switches, which also
+    refuses every cell in the frame of its grid indices and every wire or slab, so that no spin floor applied to them
+    once they took the sectors).  So does an input whose species start with polarizations of opposite sign
+    (:func:`_opposite_spin_starts`): its sectors and its full grid can end in different states, and a series in the grid
+    spacing must stay on one route.  A spin cell in the frame of its grid indices and a spin wire or slab
+    (:func:`_frame_spin_floor_cell`, since 2026-11-28) compare with the floor of their unpolarized twins
+    (:func:`_cell_sector_floor` of ``floor``) where it is the larger: below 2^24 grid points x states the full grid of
+    the driver was faster on the first runs measured (A100, one GPU each, four runs side by side: bcc Fe 2x2x2 27.6 ->
+    21.4 s, an O2 crystal of a hexagonal cell 12.3 -> 8.4 s, of a 3x3 cell 17.2 -> 14.1 s), while an antiferromagnetic
+    start keeps its sectors (NiO in
+    its AFM-II cell converged there in 19 steps and not in 150 on the full grid).
     """
 
     if not spin_polarized:
         floor = _cell_sector_floor(problem, floor)
         below = _periodic_basis_below_floor(problem, mpi_context, floor, sector_forces=sector_forces)
         return below, floor, _PERIODIC_FLOOR_SWITCH
-    if _opposite_spin_starts(problem) or periodic_sector_refusal(problem, features=False) is not None:
+    if _opposite_spin_starts(problem) or _spin_floor_features(problem):
         return None, spin_floor, _PERIODIC_SPIN_FLOOR_SWITCH
+    if _frame_spin_floor_cell(problem):
+        cell_floor = _cell_sector_floor(problem, floor)
+        if cell_floor > spin_floor:
+            below = _periodic_basis_below_floor(problem, mpi_context, cell_floor, sector_forces=sector_forces)
+            return below, cell_floor, _PERIODIC_FLOOR_SWITCH
     below = _periodic_basis_below_floor(problem, mpi_context, spin_floor, sector_forces=sector_forces)
     return below, spin_floor, _PERIODIC_SPIN_FLOOR_SWITCH
+
+
+def _spin_floor_features(problem) -> bool:
+    """Whether a spin cell reaches the sectors through a switch of its own and keeps them under any spin floor: TS,
+    LDA+U, a meta-GGA or a libxc functional, told from the input (``SCF/gamma_features.py``)."""
+
+    from parsec_python.V_xc.libxc import is_libxc_functional
+
+    scf = problem.scf
+    return bool(
+        getattr(scf, "is_meta_gga", False)
+        or is_libxc_functional(getattr(scf, "xc_functional", "ca"))
+        or getattr(scf, "van_der_waals", False)
+        or any(getattr(item, "has_hubbard", False) for item in getattr(problem, "pseudopotentials", {}).values())
+    )
+
+
+def _frame_spin_floor_cell(problem) -> bool:
+    """Whether a spin cell takes the floor of its unpolarized twin (:func:`_cell_below_sector_floor`): a cell in the
+    frame of its grid indices under ``PARSEC_OBLIQUE_SECTORS=auto`` (:func:`_index_frame_cell`) or a wire or slab."""
+
+    if int(getattr(getattr(problem, "grid", None), "periodicity", 3)) in (1, 2):
+        return True
+    from .Symmetry.oblique_frame import oblique_sectors_setting
+
+    return oblique_sectors_setting() == "auto" and _index_frame_cell(problem)
 
 
 def _orbital_group_refusal(problem, spin_polarized: bool, mpi_context, *, basis: int | None = None) -> str | None:
@@ -1218,10 +1502,15 @@ def _weighted_hybrid_refusal(problem, mpi_context) -> str | None:
 
     ``PARSEC_ORBITAL_GROUP_HYBRID=auto`` admits the self-consistent hybrid of a cluster in one process: the exchange of
     :class:`.Hamiltonian.exchange_device.WeightedExchange` (the coset images of the weighted states), in the plans
-    and with the rules of every other input (spin and ``occup.in`` by their own switches above).  The exchange
-    service of several MPI ranks (``SCF/hybrid_mpi.py``), a periodic cell's (the sectors of its little group,
-    ``SCF/gamma_hybrid_route.py``), a meta-GGA hybrid and the units of ``PARSEC_ORBITAL_IRREPS`` keep the abelian
-    group, as does every hybrid under ``off``, as before.
+    and with the rules of every other input (spin and ``occup.in`` by their own switches above).  Since 2026-11-28
+    ``PARSEC_ORBITAL_GROUP_HYBRID_CELL=auto`` (with ``PARSEC_ORBITAL_GROUP_HYBRID=auto``) admits the unpolarized hybrid
+    of a bulk cell at the Gamma point that one process solves in the sectors (``PARSEC_GAMMA_HYBRID_SECTORS=auto``,
+    :func:`_gamma_hybrid_in_sectors`): the same exchange with the operations ``r -> R r + t`` of the cell, its pair
+    densities in the classes of the half-cell translations of the sectors and of the coset images
+    (``Hamiltonian/exchange_translations.py``) or in the pooled full-grid block.  The exchange service of several MPI
+    ranks (``SCF/hybrid_mpi.py``), every other periodic cell (a spin-polarized one, slabs, wires, k-points), a
+    meta-GGA hybrid and the units of ``PARSEC_ORBITAL_IRREPS`` keep the abelian group, as does every hybrid under
+    ``off`` and every hybrid of a cell under ``PARSEC_ORBITAL_GROUP_HYBRID_CELL=off``, as before.
     """
 
     from .Symmetry.axis_reflection import orbital_irreps_setting
@@ -1233,12 +1522,151 @@ def _weighted_hybrid_refusal(problem, mpi_context) -> str | None:
     if mpi_context is not None or bool(getattr(mpi_context, "exchange", False)):
         return "a hybrid functional on several MPI ranks"
     if getattr(problem, "periodic_cell", None) is not None:
-        return "a hybrid functional of a periodic cell"
+        cell_refusal = _weighted_cell_hybrid_refusal(problem)
+        if cell_refusal is not None:
+            return cell_refusal
     if getattr(scf, "is_meta_gga", False):
         return "a meta-GGA hybrid functional"
-    if orbital_irreps_setting() != "off":
+    # (``auto`` is ``off`` for a hybrid: _orbital_irreps_mode)
+    if orbital_irreps_setting() in ("once", "split"):
         return "a hybrid functional with the units of PARSEC_ORBITAL_IRREPS"
     return None
+
+
+def _process_device_count() -> int | None:
+    """The GPUs of this process (``PARSEC_CUPY_DEVICES``), ``None`` without a usable GPU.  It counts the devices and
+    reads which one is current, and creates no CUDA context."""
+
+    try:
+        from .backends.cupy import require_cupy
+        from .Eigensolvers.symmetry import selected_device_ids
+
+        cp, _ = require_cupy()
+        return len(selected_device_ids(int(cp.cuda.Device().id)))
+    except Exception:  # noqa: BLE001 - no GPU: no weighted sectors, and no units
+        return None
+
+
+def _orbital_irreps_input(problem, mpi_context) -> bool:
+    """Whether ``PARSEC_ORBITAL_IRREPS=auto`` may take the units for this input, before the grid and the devices
+    are known: an unpolarized cluster with a local or semilocal functional (native or libxc; no meta-GGA, hybrid,
+    LDA+U or ``occup.in``) and a CHEBFF first solve, in a process without the MPI context of the full-SCF runner."""
+
+    if mpi_context is not None or getattr(problem, "periodic_cell", None) is not None:
+        return False
+    scf = getattr(problem, "scf", None)
+    if scf is None or any(
+        bool(getattr(scf, name, False))
+        for name in ("spin_polarized", "noncollinear", "self_consistent_spin_orbit", "is_hybrid", "is_meta_gga")
+    ):
+        return False
+    if getattr(scf, "fixed_occupations", None) is not None:
+        return False
+    if any(getattr(item, "has_hubbard", False) for item in getattr(problem, "pseudopotentials", {}).values()):
+        return False
+    return getattr(getattr(problem, "eigensolver", None), "method", "chebff") == "chebff"
+
+
+def _orbital_irreps_mode(problem, mpi_context, grid, devices: int | None) -> str:
+    """``PARSEC_ORBITAL_IRREPS`` resolved for this calculation on ``grid`` in a process of ``devices`` GPUs
+    (:func:`_process_device_count`; :func:`.Symmetry.axis_reflection.resolved_orbital_irreps`).
+
+    ``off``, ``once`` and ``split`` as they are.  ``auto`` is ``once`` for an unpolarized cluster with a local or
+    semilocal functional (native or libxc, no meta-GGA, hybrid, LDA+U or ``occup.in``) whose first solve is CHEBFF,
+    solved by one process without MPI on one GPU, from :data:`.Symmetry.axis_reflection.ORBITAL_IRREPS_MINIMUM_ENTRIES`
+    grid points times states on; ``off`` for every other input and layout, which keep the sectors of before bit for
+    bit (a CHEBDAV first solve with the units was faster on the nanodiamonds of 1,625 and 2,161 atoms and slower on
+    that of 3,091, 210.6 -> 226.6 s on one A100).  The decision reads the input, the grid and the device count,
+    nothing of a device (the thread of the maps calls it).  The full-SCF MPI runner, whose ranks share a context,
+    keeps ``off``; with ``--mpi`` of the command line every rank decides as a process of its own GPUs (one each: the
+    same decision on identical GPUs, and the energy of one GPU).
+    """
+
+    from .Symmetry.axis_reflection import orbital_irreps_setting, resolved_orbital_irreps
+
+    setting = orbital_irreps_setting()
+    if setting != "auto":
+        return setting
+    if grid is None or devices != 1 or not _orbital_irreps_input(problem, mpi_context):
+        return "off"
+    from .SCF.gamma_hybrid_route import _states
+
+    try:
+        basis = int(grid.size) * int(_states(problem))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return "off"
+    return resolved_orbital_irreps(setting, devices=devices, ranks=1, basis=basis)
+
+
+_PERIODIC_HYBRID_REASON = "a hybrid functional of a periodic cell"
+
+
+def _weighted_cell_hybrid_refusal(problem) -> str | None:
+    """Why the hybrid of a periodic cell keeps the abelian group, or ``None`` where its exchange reads the weighted
+    sectors (``PARSEC_ORBITAL_GROUP_HYBRID_CELL=auto``, the default since 2026-11-28): an unpolarized bulk cell at the
+    Gamma point, whose lattice vectors lie along the Cartesian axes (the cells the route of
+    ``PARSEC_GAMMA_HYBRID_SECTORS=auto`` takes in one process; the input alone decides).  ``off``, spin, a slab or
+    wire, an oblique cell and k-points keep the reason of before."""
+
+    from .Symmetry.weighted_inputs import weighted_input_setting
+
+    if weighted_input_setting("hybrid_cell") == "off":
+        return _PERIODIC_HYBRID_REASON
+    scf = getattr(problem, "scf", None)
+    if (
+        bool(getattr(scf, "spin_polarized", False))
+        or bool(getattr(scf, "noncollinear", False))
+        or bool(getattr(scf, "self_consistent_spin_orbit", False))
+    ):
+        return _PERIODIC_HYBRID_REASON
+    cell = problem.periodic_cell
+    if (
+        int(getattr(getattr(problem, "grid", None), "periodicity", 3)) != 3
+        or int(getattr(cell, "dimensions", 3)) != 3
+        or getattr(cell, "lattice_vectors", None) is None
+    ):
+        return _PERIODIC_HYBRID_REASON
+    lattice = np.asarray(cell.lattice_vectors, dtype=np.float64)
+    if lattice.shape != (3, 3) or not np.allclose(lattice, np.diag(np.diag(lattice)), atol=1.0e-10):
+        return _PERIODIC_HYBRID_REASON
+    if getattr(problem, "has_kpoint_sampling", False):
+        from parsec_python.Grid import kpoint_sampling
+
+        sampling = kpoint_sampling(problem)
+        if sampling is None or len(sampling[0]) != 1 or np.any(sampling[0]):
+            return _PERIODIC_HYBRID_REASON
+    return None
+
+
+def _translation_free_cell_hybrid(problem, reduction) -> bool:
+    """Whether ``reduction`` is the weighted plan of the hybrid of a periodic cell that carries no pure translation
+    (a point group about an atom of the cell, such as Td or D2d about a displaced site, whether that centre is the
+    origin or a site off it, whose operations ``r -> R r + t`` carry ``t = c - R c``): such a cell keeps the abelian
+    sectors of before under ``PARSEC_ORBITAL_GROUP_HYBRID_CELL=auto``.  Its weighted sectors took 15-63 % more pair
+    solves and gained at most 4 % of a first run (D2d about an atom: PBE0 Si64 29.2 s abelian against 30.9 s
+    weighted, HSE06 C64 26.8 against 26.2 s; Td about an atom: PBE0 Si64 25.4 against 24.3 s; the D2d cell about a
+    site off the origin 138,288 pair solves and 31.1 s against 85,056 and 29.9 s): the images of its sectors meet no
+    translation class.  A pure translation is an operation of the full group with ``R`` the identity and ``t`` not
+    zero modulo the counts of the grid."""
+
+    from .Symmetry import PointGroupReduction
+
+    if not (
+        getattr(problem, "periodic_cell", None) is not None
+        and getattr(getattr(problem, "scf", None), "is_hybrid", False)
+        and isinstance(reduction, PointGroupReduction)
+    ):
+        return False
+    shifts = getattr(reduction, "full_translations", None)
+    if shifts is None:
+        return True
+    operations = np.asarray(reduction.full_operations, dtype=np.int64)
+    shifts = np.asarray(shifts, dtype=np.int64)
+    grid = getattr(reduction, "grid", None)
+    if grid is not None and getattr(grid, "points_per_axis", None) is not None:
+        shifts = np.mod(shifts, np.asarray(grid.points_per_axis, dtype=np.int64))
+    identity = np.all(operations == np.eye(3, dtype=np.int64), axis=(1, 2))
+    return not bool(np.any(identity & np.any(shifts != 0, axis=1)))
 
 
 def _weighted_spin_refusal(problem, mpi_context, *, basis: int | None = None) -> str | None:
@@ -1738,11 +2166,12 @@ def _detection_atoms(atoms, fixed_atoms):
     )
 
 
-def _spin_flip_route(problem, reference, *, reducer, decomposition):
+def _spin_flip_route(problem, reference, *, reducer, decomposition, frame=None):
     """``(operation, reason)`` of ``PARSEC_SPIN_FLIP_SYMMETRY=auto`` for a prepared spin-polarized run.
 
     The operation of :func:`.SCF.spin_flip.detect_spin_flip` on the grid and atoms of ``reference``, with the
-    orbits of the sector fields (``reducer``) and the sectors (``decomposition``) where the run has them, the
+    orbits of the sector fields (``reducer``) and the sectors (``decomposition``) where the run has them (and
+    ``frame``, the frame of the grid indices of sectors detected there, in which the operation is looked for), the
     start densities of both channels and the local ionic potential (point charges included); ``None`` and why for
     what the route does not take (a hybrid, a meta-GGA, LDA+U, ``Symmetrize_Charge_Density``, spin-orbit coupling)
     and for a run without such an operation.  The spin loop checks the operation again for every loop it runs
@@ -1781,6 +2210,7 @@ def _spin_flip_route(problem, reference, *, reducer, decomposition):
             decomposition=decomposition,
             fixed_occupations=None if fixed is None else (fixed, getattr(scf, "fixed_occupations_down", None)),
             ionic_potential=getattr(reference, "ionic_potential", None),
+            frame=frame,
         )
     except ValueError as error:
         return None, f"{error}"
@@ -1859,6 +2289,9 @@ class _OverlappedSymmetryMaps:
         # PARSEC_IONIC_SUM_GROUP (set by the caller): ``full`` publishes the orbits of the full point group found
         # after the reduction, ``first`` the reduction as soon as it is detected.
         self.ionic_sum_group = "first"
+        # The units of PARSEC_ORBITAL_IRREPS for the grid :meth:`start` is given (a callable of the grid,
+        # _orbital_irreps_mode; None reads the switch, whose ``auto`` is then ``off``).
+        self.irreps_mode_for = None
         self.seconds = 0.0
         self.wait_seconds = 0.0
 
@@ -1925,8 +2358,10 @@ class _OverlappedSymmetryMaps:
 
                     mark = perf_counter()
                     try:
+                        irreps_for = self.irreps_mode_for
                         candidate = detect_point_group_reduction(
-                            grid, atoms, candidate, atom_tolerance=atom_tolerance
+                            grid, atoms, candidate, atom_tolerance=atom_tolerance,
+                            irreps=None if irreps_for is None else irreps_for(grid),
                         )
                     except BaseException as error:
                         self._published.publish(found[0])
@@ -2697,6 +3132,15 @@ def _prepare_reference_physics(
     then the projectors, beside which the maps were measured.
     """
 
+    if _HANDED_REFERENCE and not orbital_operators_only:
+        # the reference of the sectors of the same structure, which the guard fallback of a spin cell hands over
+        # (_SpinSectorFallback.replace_with_full_grid)
+        handed = _take_handed_reference(
+            problem, selection, defer_native_laplacian=defer_native_laplacian,
+            cache_directory=deferred_laplacian_cache_directory, started=perf_counter(),
+        )
+        if handed is not None:
+            return handed
     cache_capacity = _resident_reference_cache_size()
     # A forced fresh model prediction must not be bypassed by the warmed
     # prepared-system cache.  The ordinary exact-key ML prediction cache still
@@ -4711,6 +5155,12 @@ def prepare_single_point(
         _refuse_hybrid_routes(problem, backend=backend, mpi_context=mpi_context)
     if getattr(getattr(problem, "scf", None), "is_meta_gga", False):
         _refuse_meta_gga_routes(problem, mpi_context=mpi_context)
+    if mpi_context is not None and getattr(getattr(problem, "mixing", None), "preconditioner", "none") == "ldos":
+        # (the densities of the ranks' sectors are one per solve: Mixer/ldos_preconditioner.py needs a second one)
+        raise NotImplementedError(
+            "Mixing_Preconditioner: ldos is not implemented for the MPI SCF of several ranks or nodes; run it in one "
+            "process, or with k-points under --mpi of the command line"
+        )
     # PARSEC_CUPY_COMPILE_AHEAD: the kernels the input will need, compiled on background threads beside the
     # preparation (the same binaries; nothing where the command line has handed them over already)
     _start_compile_ahead(problem, backend)
@@ -5167,7 +5617,16 @@ def _prepare_single_point(
 
     # (and PARSEC_KPOINT_SECTOR_TOLERANCE, the tolerance of the cell group of the k-point sectors: the 1x1x1 driver)
     kpoint_sector_tolerance_setting()
-    orbital_irreps_setting()
+    # (and PARSEC_ORBITAL_IRREPS, whose ``auto`` counts the GPUs of this process where the input admits the units,
+    # not on the CPU: _orbital_irreps_mode)
+    process_devices_for_irreps = (
+        _process_device_count()
+        if orbital_irreps_setting() == "auto"
+        and str(backend).strip().lower() in ("auto", "cupy")
+        and os.environ.get("PARSEC_DEVICE", "auto").strip().lower() != "cpu"
+        and _orbital_irreps_input(problem, mpi_context)
+        else None
+    )
     from .SCF.gamma_spin import gamma_spin_sector_setting
 
     # (and PARSEC_GAMMA_SPIN_SECTORS, the route of a spin-polarized cell: SCF/gamma_spin.py, with the operations of
@@ -5188,6 +5647,18 @@ def _prepare_single_point(
 
     # (and PARSEC_SPIN_SECTOR_STABILITY, the stability test of the state of a spin run in the sectors)
     spin_sector_stability_setting()
+    from .SCF.full_grid_stability import spin_full_grid_stability_setting
+
+    # (and PARSEC_SPIN_FULL_GRID_STABILITY, the stability test of the state of a spin run on the full grid)
+    spin_full_grid_stability_setting()
+    from .V_xc.device_xc import cluster_spin_xc_mode
+
+    # (and PARSEC_DEVICE_SPIN_XC_CLUSTERS, the device spin CA-LDA of a cluster, and PARSEC_DEVICE_META_GGA_ORBITS, the
+    # device meta-GGA on the orbits of a cluster's signed permutations, read where the XC evaluators are made)
+    cluster_spin_xc_mode()
+    from .V_xc.meta_gga_xc import device_meta_gga_orbits_setting
+
+    device_meta_gga_orbits_setting()
     from .Forces.sector_symmetry import fortran_sector_forces_setting
 
     # (and PARSEC_FORTRAN_SECTOR_FORCES, which compute_forces and move_atoms read for a cell of the Fortran-derived
@@ -5239,6 +5710,11 @@ def _prepare_single_point(
     slab_wire_sectors_setting()
     oblique_sectors_setting()
     oblique_full_group_setting()
+    from .SCF.oblique_slab_functionals import oblique_slab_settings
+
+    # (and PARSEC_OBLIQUE_SLAB_HYBRID_SECTORS, PARSEC_OBLIQUE_SLAB_META_GGA_SECTORS: the hybrids and meta-GGAs of
+    # those sectors)
+    oblique_slab_settings()
     # A periodic cell in an MPI sector context: one sector of the identity
     # whose basis the ranks share (a bulk cell at Gamma; see
     # periodic_sector_refusal for what that route does not take).
@@ -5252,6 +5728,8 @@ def _prepare_single_point(
                 _gamma_hybrid_in_sectors(problem, mpi_context, sector_forces=sector_forces) or mpi_hybrid is not None
             ),
             features=mpi_context is None,
+            # the ranks of the MPI runner: oblique cells, wires and slabs in their sectors (as in one process)
+            ranks=mpi_context is not None,
         )
         if is_periodic
         else None
@@ -5283,7 +5761,8 @@ def _prepare_single_point(
     # (PARSEC_PERIODIC_SECTOR_FLOOR; --symmetry on keeps the sectors; a hybrid has the same floor in
     # _gamma_hybrid_in_sectors, below which its forces and moves are averaged on the full grid:
     # _gamma_hybrid_full_grid_forces).  A spin-polarized cell with a native LDA or GGA has a floor of its own
-    # (PARSEC_PERIODIC_SPIN_SECTOR_FLOOR).  Forces and moves averaged over the group of the sectors (sector_forces)
+    # (PARSEC_PERIODIC_SPIN_SECTOR_FLOOR; a spin cell in the frame of its grid indices or a wire or slab without opposite
+    # start polarizations the larger of the two, _frame_spin_floor_cell).  Forces and moves averaged over the group of the sectors (sector_forces)
     # keep the sectors too: the full grid would not average them; but not those of a cell whose sectors are those of
     # the frame of its grid indices (PARSEC_OBLIQUE_SECTORS, the default since 2026-11-23), which kept the full grid
     # before at every size and keeps it below the floor (_index_frame_cell).
@@ -5421,6 +5900,10 @@ def _prepare_single_point(
                 is None
             )
         preparation.symmetry_maps.ionic_sum_group = ionic_sum_group
+        # (the units of PARSEC_ORBITAL_IRREPS for the grid of the thread: auto by the size of its basis)
+        preparation.symmetry_maps.irreps_mode_for = lambda grid: _orbital_irreps_mode(
+            problem, mpi_context, grid, process_devices_for_irreps
+        )
         if mpi_context is not None:
             preparation.symmetry_maps.ranks_divide = lambda reduction: _ranks_divide_sectors(reduction, mpi_context)
         preparation.symmetry_maps.fixed_atoms = symmetry_fixed_atoms
@@ -5596,11 +6079,16 @@ def _prepare_single_point(
                         atom_tolerance=frame_tolerance,
                         # the fixed cost of a sector of a cell in one process (PARSEC_SECTOR_OVERHEAD)
                         sector_cost=_periodic_sector_cost(problem, reference, mpi_context) if is_periodic else 0.0,
+                        # the units of PARSEC_ORBITAL_IRREPS for this input and layout
+                        irreps=_orbital_irreps_mode(problem, mpi_context, reference.grid, process_devices_for_irreps),
                     )
                     if detection_atoms is not real_atoms:
                         from .SCF.symmetry_off_inputs import orbits_of_real_atoms
 
                         orbits_of_real_atoms(candidate, len(real_atoms))
+                if candidate is not origin_group and _translation_free_cell_hybrid(problem, candidate):
+                    # the hybrid of a cell whose weighted plan carries no translation keeps its abelian sectors
+                    candidate = origin_group
                 if candidate is not origin_group and not _ranks_divide_sectors(candidate, mpi_context):
                     candidate, undivided = origin_group, candidate
             if symmetry_frame is not None and symmetry_frame.general:
@@ -6644,6 +7132,10 @@ def _prepare_single_point(
             implementation.timing_stats.initialization_seconds
         )
         stages.add("sector_eigensolver", stage_started)
+    # PARSEC_ATOMIC_START: the pseudo-atomic first subspace of the eigensolver operators (built when asked).
+    from .Eigensolvers.atomic_start import attach_atomic_start
+
+    attach_atomic_start(implementation, reference, orbital_decomposition, mpi_context=mpi_context)
 
     if ionic_fields is not None and ionic_fields.started:
         # The XC evaluator below is the first reader of an ionic field, and
@@ -6709,6 +7201,10 @@ def _prepare_single_point(
             from .Hamiltonian.meta_gga_device import weighted_sectors
 
             permutations = weighted_sectors(getattr(symmetry_eigensolver, "decomposition", None))
+            # (and the abelian sectors of a cluster's commuting signed-permutation subgroup: PARSEC_DEVICE_META_GGA_ORBITS)
+            from .V_xc.meta_gga_xc import device_meta_gga_orbits_setting
+
+            permutations = permutations or (not is_periodic and device_meta_gga_orbits_setting() == "auto")
             try:
                 if spin_polarized:
                     spin_xc_evaluator = DeviceMetaGGAOnOrbits(
@@ -6817,6 +7313,20 @@ def _prepare_single_point(
         ):
             # The CA-LDA kernel on the orbits is the native extension's (above).
             full_grid_notes.append(_cluster_xc_full_grid_note(selection, functional="CA-LDA"))
+    if spin_polarized and spin_xc_evaluator is None and type(native_xc_evaluator).__name__ == "NativeCALDAEvaluator":
+        # Spin CA-LDA of a cluster: the native evaluator is unpolarized; the device spin evaluator on the orbits
+        # of the sectors or the full grid where PARSEC_DEVICE_SPIN_XC_CLUSTERS and PARSEC_CUPY_XC put it there
+        # (V_xc/device_xc.py), None keeps the host functional below.
+        from .V_xc import accelerated_xc_evaluators
+
+        spin_xc_evaluator = accelerated_xc_evaluators(
+            reference,
+            backend=selection.selected,
+            reducer=scf_reducer,
+            device_id=hartree_device,
+            core_density=lambda: reference.core_density,
+            nuclear_gradient=nuclear_source(lambda: reference),
+        )[1]
     if spin_sectors and spin_xc_evaluator is None:
         # A spin functional the device does not evaluate, on the orbit fields
         # of the sectors: expanded, evaluated on the host, reduced (exact for
@@ -8612,6 +9122,18 @@ def _prepare_single_point(
             spin_xc_evaluator if spin_sectors else native_xc_evaluator,
             hybrid_start_xc,
         )
+    elif exchange_device is not None and hasattr(exchange_device, "require_interpolation_memory"):
+        # The full grid: no memory rules of sectors take the plan, but an interpolated exchange (PARSEC_FOCK_ISDF)
+        # that cannot fit a device is refused here, before the SCF, as with sectors.
+        from parsec_python.V_xc.exact_exchange import fock_isdf_setting
+
+        if fock_isdf_setting() is not None:
+            from parsec_python.SCF.hybrid import hybrid_definition
+            from parsec_python.SCF.single_point import _number_of_states
+
+            exchange_device.require_interpolation_memory(
+                reference, hybrid_definition(reference.input.scf), _number_of_states(reference)
+            )
     # A meta-GGA: its orbital term in the device Hamiltonians, tau where the
     # orbitals are; the CPU backends add the host term (SCF/single_point.py).
     meta_gga_device = None
@@ -8679,6 +9201,9 @@ def _prepare_single_point(
             ),
             # the one sector of the identity of a shared fallback holds every state of the full grid
             guard=not spin_identity_sector,
+            # the frame of the grid indices of sectors detected there (an oblique cell, the general grid, a hexagonal
+            # slab, PARSEC_OBLIQUE_SECTORS=auto): test 2 takes its operations
+            frame=getattr(symmetry_reduction, "index_frame", None),
         )
         spin_sector_fallback = None if spin_identity_sector else _SpinSectorFallback(
             given_problem,
@@ -8730,6 +9255,13 @@ def _prepare_single_point(
             reference,
             reducer=scf_reducer if spin_sectors else None,
             decomposition=orbital_decomposition if spin_sectors else None,
+            # (the frame of the grid indices of sectors detected there, or of the full grid of such a cell that one
+            # process solves under PARSEC_OBLIQUE_SECTORS=auto: the operation is looked for in it)
+            frame=(
+                getattr(symmetry_reduction, "index_frame", None)
+                if spin_sectors
+                else _full_grid_flip_frame(reference.grid, mpi_context)
+            ),
         )
         if spin_flip is not None:
             spin_flip = replace(
@@ -9321,6 +9853,11 @@ class _SpinSectorFallback:
     subspaces).  The pseudopotential files are read here,
     while they exist, so that the full grid can be prepared from them
     later even where the caller has removed them (a temporary directory).
+    The full grid of a cell on the default routines, on one device in one
+    process, takes the reference system of the sectors' preparation, where
+    it was built from the same inputs (:func:`_take_handed_reference`; the
+    same bits); a cell on the Fortran-derived routines (every LDA+U cell
+    among them) and a cluster prepare it again.
 
     ``plan`` (:class:`SpinFallbackPlan`, ``PARSEC_SPIN_FALLBACK_SHARED``)
     says where that full grid goes: the first device of the process as
@@ -9386,6 +9923,7 @@ class _SpinSectorFallback:
             abandoned = None
             # (the record of a hybrid that left the weighted sectors names the hybrid's reason)
             route = "weighted"
+            carried_start = None
             weighted = _weighted_sectors(getattr(system.backend, "symmetry_eigensolver", None))
             adapter = system.scalar_field_adapter if stability else None
             if adapter is not None and hasattr(adapter, "deferred"):
@@ -9431,6 +9969,8 @@ class _SpinSectorFallback:
                     raise
                 abandoned = (error.stage, error.report)
                 route = "weighted_hybrid"
+                # a cell after its semilocal start: the abelian sectors start from the converged potential of that start
+                carried_start = getattr(error, "warm_start", None)
             finally:
                 if adapter is not None:
                     adapter.deferred = None
@@ -9460,7 +10000,7 @@ class _SpinSectorFallback:
             if skip_abelian:
                 break
             self.replace_with_abelian(system, stage, report)
-            warm_start = self.full_grid_warm_start(warm_start)
+            warm_start = self.full_grid_warm_start(carried_start if carried_start is not None else warm_start)
         stage, report = abandoned
         if callback is not None:
             # Said before the full-grid preparation, which may fail on its own.
@@ -9479,8 +10019,13 @@ class _SpinSectorFallback:
                 )
             )
         self.replace_with_full_grid(system, stage, report)
+        start = self.full_grid_warm_start(warm_start)
+        # PARSEC_SPIN_FULL_GRID_STABILITY=auto: the state of the guard's route tested on its full grid
+        # (acceleration/SCF/full_grid_stability.py)
         return self._with_candidate(
-            system, run(system, callback=callback, warm_start=self.full_grid_warm_start(warm_start), **keywords),
+            system,
+            _full_grid_tested(system, run, run(system, callback=callback, warm_start=start, **keywords), callback,
+                              start, keywords, guard_route=True),
             callback,
         )
 
@@ -9523,11 +10068,14 @@ class _SpinSectorFallback:
         """Why the state of this run in the sectors is not tested under ``PARSEC_SPIN_SECTOR_STABILITY=auto``
         (:mod:`.SCF.sector_stability`), ``None`` where it is: a spin run of a semilocal functional with Fermi-Dirac
         occupations on the CuPy backend of one process (no MPI sectors, no shared full grid), from the atomic densities
-        (the first structure of a run), without LDA+U, TS, a hybrid, a meta-GGA or the flip route."""
+        (the first structure of a run), without TS, a hybrid, a meta-GGA or the flip route (LDA+U where the device
+        Hamiltonians hold its term)."""
 
         if warm_start is not None:
             return "a later structure of the run, or a run that continues another"
         if self.mpi_context is not None:
+            # (the orbitals of the sectors live on the ranks: a full grid of the root would start from a first solve,
+            # and its test and continuation could reach another state than one process)
             return "the MPI sectors of the full-SCF runner"
         plan = self.plan
         if plan is not None and (plan.layout == "shared" or plan.refuses):
@@ -9542,10 +10090,12 @@ class _SpinSectorFallback:
             (getattr(scf, "van_der_waals", False), "Van_Der_Waals"),
             (getattr(system, "exchange_device", None) is not None, "an exact-exchange operator"),
             (getattr(system, "meta_gga_device", None) is not None, "a meta-GGA"),
+            # (LDA+U, the opt-in spin sectors of PARSEC_LDAU_SPIN_SECTORS: tested with the occupation matrices in the
+            # input of a step, where its sectors hold the term on the devices; no line search, no continuation)
             (
-                getattr(system, "hubbard_device", None) is not None or getattr(system.reference, "hubbard", None)
-                is not None,
-                "LDA+U",
+                getattr(system.reference, "hubbard", None) is not None
+                and getattr(system, "hubbard_device", None) is None,
+                "LDA+U without the term on the devices",
             ),
             # (the route from the first iteration, PARSEC_SPIN_FLIP_SYMMETRY=auto; under late, the default, the loop
             # solves both channels until they are images of each other, and the test takes the state it reaches)
@@ -9720,7 +10270,9 @@ class _SpinSectorFallback:
             if getattr(orbitals[-1], "ndim", 0) != 2:
                 return decline("the orbitals of the sectors are not available on the full grid")
         grid, atoms = system.reference.grid, tuple(system.reference.atoms)
-        images = atom_group_images(grid, atoms, sectors=getattr(adapter.reducer, "reduction", None))
+        images = atom_group_images(
+            grid, atoms, sectors=getattr(adapter.reducer, "reduction", None), frame=getattr(adapter, "frame", None)
+        )
         symmetry = stab.OrbitSymmetry(grid.size, [rows for _, rows in images])
         prepared = _time.perf_counter()
         try:
@@ -9733,6 +10285,22 @@ class _SpinSectorFallback:
             _free_device_pools()
             return decline(f"the full grid could not be prepared beside the sectors ({type(error).__name__}: {error})")
         prepared = _time.perf_counter() - prepared
+        # LDA+U: the occupation matrices of the sectors' last step join the input of the steps, averaged over the
+        # group as the potentials are (stab.HubbardAverage)
+        hubbard_centre = None
+        if getattr(full_grid, "hubbard", None) is not None:
+            terms = getattr(result, "hubbard", None)
+            if terms is None:
+                full_grid = None
+                return decline("the occupation matrices of the sectors are not in their result")
+            try:
+                symmetry = stab.CombinedSymmetry(
+                    symmetry, stab.HubbardAverage(full_grid.hubbard, [rows for _, rows in images])
+                )
+            except ValueError as error:
+                full_grid = None
+                return decline(str(error))
+            hubbard_centre = np.asarray(terms.occupations, dtype=np.float64)
         temperature = float(system.reference.input.scf.fermi_temperature_kelvin)
         lattice = getattr(getattr(system.reference.input, "periodic_cell", None), "lattice_vectors", None)
 
@@ -9752,6 +10320,7 @@ class _SpinSectorFallback:
                 [channel.eigenvalues for channel in channels],
                 float(result.fermi_level),
                 labels,
+                hubbard=hubbard_centre,
             )
         except (NotImplementedError, MemoryError) as error:
             # (an eigensolver of the full grid that takes no orbitals from outside, or a test that does not fit beside
@@ -9768,11 +10337,21 @@ class _SpinSectorFallback:
         )
         summary = [
             f"(tested for {why}; the full grid prepared in {prepared:.2f} s, the orbitals of the sectors taken over "
-            f"in {outcome.setup:.2f} s, the test and its line search {outcome.seconds - outcome.setup:.2f} s)",
+            f"in {outcome.setup:.2f} s, the test" + ("" if line is None else " and its line search")
+            + f" {outcome.seconds - outcome.setup:.2f} s)",
             report.text(),
         ]
         if line is not None:
             summary.append(line.text())
+        within = getattr(outcome, "within", None)
+        if within is not None:
+            summary.append(
+                f"within the symmetry of the sectors (perturbations that keep their point group, an order of the moments "
+                f"the labels allow among them): largest eigenvalue {within.largest:.4f} of the SCF response "
+                f"({within.probes} probes" + ("" if within.converged else ", not converged within the probes")
+                + (": a saddle within the sectors, which their loop can converge to" if within.unstable else "")
+                + ")"
+            )
         values = {
             "spin_stability_largest": float(report.largest),
             "spin_stability_probes": float(report.probes),
@@ -9783,6 +10362,9 @@ class _SpinSectorFallback:
         }
         if line is not None:
             values.update(spin_line_gain=float(line.gain), spin_line_seconds=float(line.seconds))
+        if within is not None:
+            values.update(spin_stability_within_largest=float(within.largest),
+                          spin_stability_within_probes=float(within.probes))
 
         def release():
             # the full grid beside the sectors and the states of the test back to the device
@@ -9838,6 +10420,21 @@ class _SpinSectorFallback:
                 text += (f" (an eigenvalue of {report.largest:.4f}, from 1 to the bound of the accuracy of the test: "
                          "a lower state may exist)")
             return finish(text, route="spin_stable")
+        if not outcome.continues and line is None:
+            # (LDA+U: no line search, no continuation)
+            unstable = (
+                f"unstable against perturbations that break their point group (largest eigenvalue "
+                f"{report.largest:.4f}): a lower state exists, and with LDA+U the test makes no line search and the "
+                "loop on the full grid does not continue from it"
+            )
+            return finish(
+                f"the state of the sectors is {unstable}"
+                if deferred
+                else f"the state of the sectors is kept although it is {unstable}, so this route does not reach that "
+                "state; PARSEC_LDAU_SPIN_SECTORS=off (the default) or Spin_Symmetry_Sectors: off solve this run "
+                "without these sectors",
+                route="spin_unstable",
+            )
         if not outcome.continues:
             return finish(
                 f"the state of the sectors is kept: its free energy goes down by less than {line.tolerance:g} Ry "
@@ -10255,25 +10852,42 @@ class _SpinSectorFallback:
             context.reprepare(
                 dict(problem=problem, backend=self.backend, symmetry_cache_directory=self.symmetry_cache_directory)
             )
+        # The full grid of a cell on one device in one process takes the reference system the sectors were prepared
+        # on, where it was built from the same inputs (_take_handed_reference): what its own preparation builds, bit
+        # for bit, without the time (fcc Cu32 0.90 -> 0.46 s, Al108 0.60 -> 0.44 s).  Only the default routines of a
+        # cell (their periodic Laplacian deferred): a cell on the Fortran-derived routines (Use_Fortran_Routines
+        # .true., every LDA+U cell) and a cluster prepare it again.
+        handed = (
+            None
+            if shared or self.mpi_context is not None or getattr(problem, "periodic_cell", None) is None
+            else getattr(system, "reference", None)
+        )
         try:
             with tempfile.TemporaryDirectory() as copies:
                 problem = self._with_present_pseudopotentials(problem, Path(copies))
-                full_grid = prepare_single_point(
-                    problem,
-                    backend=self.backend,
-                    # ``on`` asked for the sectors, which were taken; the full grid
-                    # of two spin channels has no reduced component ``on`` demands.
-                    symmetry=(
-                        "off"
-                        if shared
-                        else "auto" if _normalize_symmetry_mode(self.symmetry) == "on" else self.symmetry
-                    ),
-                    symmetry_cache_directory=self.symmetry_cache_directory,
-                    # PARSEC_SPIN_FALLBACK_SHARED: one sector of the identity shared by the GPUs or the ranks
-                    **({"spin_identity_sector": True} if shared else {}),
-                    **({"mpi_context": context} if context is not None else {}),
-                    symmetry_fixed_atoms=self.symmetry_fixed_atoms,
-                )
+                if handed is not None:
+                    with _REFERENCE_CACHE_LOCK:
+                        _HANDED_REFERENCE[:] = [handed]
+                try:
+                    full_grid = prepare_single_point(
+                        problem,
+                        backend=self.backend,
+                        # ``on`` asked for the sectors, which were taken; the full grid
+                        # of two spin channels has no reduced component ``on`` demands.
+                        symmetry=(
+                            "off"
+                            if shared
+                            else "auto" if _normalize_symmetry_mode(self.symmetry) == "on" else self.symmetry
+                        ),
+                        symmetry_cache_directory=self.symmetry_cache_directory,
+                        # PARSEC_SPIN_FALLBACK_SHARED: one sector of the identity shared by the GPUs or the ranks
+                        **({"spin_identity_sector": True} if shared else {}),
+                        **({"mpi_context": context} if context is not None else {}),
+                        symmetry_fixed_atoms=self.symmetry_fixed_atoms,
+                    )
+                finally:
+                    with _REFERENCE_CACHE_LOCK:
+                        _HANDED_REFERENCE.clear()
         except ValueError as error:
             # PARSEC_HARTREE_SYMMETRY=1 forbids the full grid of a spin run.
             raise ValueError(
@@ -10434,6 +11048,20 @@ def _add_stability_detail(result, values: dict, text: str) -> None:
         result.backend = replace(backend, details=tuple(backend.details) + (("spin_sector_stability", text),))
 
 
+def _full_grid_tested(system, run, result, callback, warm_start, keywords, guard_route: bool = False):
+    """``result`` of a spin loop on the full grid of ``system``, tested under ``PARSEC_SPIN_FULL_GRID_STABILITY=auto``
+    (:func:`.SCF.full_grid_stability.tested_full_grid_result`); ``result`` itself under ``off``."""
+
+    from .SCF.full_grid_stability import spin_full_grid_stability_setting, tested_full_grid_result
+
+    if spin_full_grid_stability_setting() != "auto":
+        return result
+    return tested_full_grid_result(
+        system, run, result, callback=callback, warm_start=warm_start, guard_route=guard_route,
+        attach=_attach_states, say_final=_say_final_iteration, free_pools=_free_device_pools, **keywords,
+    )
+
+
 def _say_floor_doublet(system, result, callback) -> None:
     """The NOTE of a spin cell that its size floor keeps on the full grid and that ends with a partly filled pair of
     degenerate levels (``spin_floor_full_grid`` of the preparation; only a process without MPI sectors has it).  It
@@ -10551,6 +11179,8 @@ def run_scf(
         result = run_accelerated_scf(
             system, callback=callback, warm_start=warm_start, **keywords
         )
+        # PARSEC_SPIN_FULL_GRID_STABILITY=auto (acceleration/SCF/full_grid_stability.py)
+        result = _full_grid_tested(system, run_accelerated_scf, result, callback, warm_start, keywords)
         _say_floor_doublet(system, result, callback)
         _say_symmetric_level(system, result, callback)
     else:

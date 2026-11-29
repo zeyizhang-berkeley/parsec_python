@@ -229,11 +229,12 @@ class ResponseTests(unittest.TestCase):
             self.assertEqual(stability.DEFAULT, "auto")
             self.assertEqual(stability.noncollinear_sector_continuation_setting(), "auto")
             self.assertEqual(stability.CONTINUATION_DEFAULT, "auto")
-            # the sectors of the non-collinear loop, with this test, on request (off by default)
+            # the sectors of the non-collinear loop, with this test, by default above their floors since 2026-11-28
+            # (off by default before)
             from parsec_python.acceleration.SCF.kpoint_spinor_sectors import noncollinear_kpoint_sectors_setting
 
             os.environ.pop(NONCOLLINEAR_SWITCH, None)
-            self.assertEqual(noncollinear_kpoint_sectors_setting(), "off")
+            self.assertEqual(noncollinear_kpoint_sectors_setting(), "auto")
 
 
 class LineSearchTests(unittest.TestCase):

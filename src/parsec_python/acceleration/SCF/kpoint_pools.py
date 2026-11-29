@@ -20,6 +20,14 @@ occupations agree on all ranks; the density (and every other part of ``accumulat
 states) is formed by each rank from its columns and summed over ``COMM_WORLD`` (``Allreduce``).  The
 orbitals are not gathered (``vectors`` is an empty block), which the drivers that need them refuse.
 
+The two-component spinors of the spin-orbit and non-collinear drivers (``KPointJob.spinor``: ``2 N_grid`` rows) take
+the pools as well under ``PARSEC_MPI_SPINOR_POOLS=auto`` (:func:`mpi_spinor_pools_setting`, the default; ``off``: the
+row-distributed solver of :mod:`.kpoint_mpi`, as before): their extras, the ``<S_z>`` of the states and the nonlocal
+force, are formed by every rank from its columns (``extras_by_columns``, the moments placed at their states), and so
+are those of the double-group sectors of their k-points (``accumulate_by_columns``: the occupations of the Kramers
+partners of a rank's columns).  The memory of the SCF step beside the subspaces (``resident_device_bytes``, the
+multicollinear frame) is taken off the usable memory of a device.
+
 The number of pools.  ``PARSEC_KPOINT_POOLS`` (``--kpoint-pools``) sets it; by default it is the one
 that balances the work best, the largest of the equally balanced counts (fewer ranks per pool, less
 exchange), among the counts whose memory per GPU (:func:`pool_memory_bytes`) fits 90 % of the device:
@@ -124,6 +132,23 @@ def assignment_mode() -> str:
     text = os.environ.get(ASSIGN_ENV, "").strip().lower() or "auto"
     if text not in ("auto", "cyclic"):
         raise ValueError(f"{ASSIGN_ENV} must be auto or cyclic, not {text!r}")
+    return text
+
+
+SPINOR_POOLS_ENV = "PARSEC_MPI_SPINOR_POOLS"
+
+
+def mpi_spinor_pools_setting() -> str:
+    """``PARSEC_MPI_SPINOR_POOLS``: ``auto`` (the default) solves the two-component spinors of the spin-orbit and
+    non-collinear k-point drivers of an MPI run on these pools, as the scalar k-points (their moments and nonlocal
+    forces summed by the ranks over their columns, so that the forces and the double-group sectors of the k-points run
+    under ``--mpi``); ``off`` keeps them on the row-distributed solver of :mod:`.kpoint_mpi`, every task split by blocks
+    of grid rows over all ranks, as before (forces refused, sectors skipped).  Another value is an error before the
+    SCF."""
+
+    text = os.environ.get(SPINOR_POOLS_ENV, "auto").strip().lower() or "auto"
+    if text not in ("auto", "off"):
+        raise ValueError(f"{SPINOR_POOLS_ENV} must be auto or off, not {text!r}")
     return text
 
 
@@ -643,7 +668,10 @@ class MPIPoolKPointSolver:
             return float("inf")
         self.backend.use()
         _, total = self.backend.cp.cuda.runtime.memGetInfo()
-        return _USABLE_FRACTION * float(total)
+        # what the SCF step holds on this device beside the subspaces (the multicollinear XC of a non-collinear loop)
+        resident = getattr(self.job, "resident_device_bytes", None) or {}
+        held = float(resident.get(int(self.backend.cp.cuda.Device().id), 0))
+        return _USABLE_FRACTION * float(total) - held
 
     def _set_up(self, settings) -> None:
         """Form the pools (collective: every rank calls it at its first solve)."""
@@ -979,13 +1007,19 @@ class MPIPoolKPointSolver:
             vectors = self._device_vectors(state)
             values = np.asarray(occupations[task], dtype=np.float64)
             count = min(requested, values.size)
+            # the indices of the columns among the states of the task, where the job asks for them
+            # (KPointJob.accumulate_by_columns: the Kramers partners of the spinor sectors)
+            by_columns = bool(getattr(self.job, "accumulate_by_columns", False))
             if getattr(state, "layout", None) is None:
-                add(self.job.accumulate(task, vectors[:, :count], values[:count], xp=self.xp))
+                keywords = {"columns": np.arange(count, dtype=np.int64)} if by_columns else {}
+                add(self.job.accumulate(task, vectors[:, :count], values[:count], xp=self.xp, **keywords))
             else:
                 for first, local, width in requested_spans(state.layout, self.group.rank, count):
+                    keywords = {"columns": np.arange(first, first + width, dtype=np.int64)} if by_columns else {}
                     add(
                         self.job.accumulate(
-                            task, vectors[:, local : local + width], values[first : first + width], xp=self.xp
+                            task, vectors[:, local : local + width], values[first : first + width], xp=self.xp,
+                            **keywords,
                         )
                     )
             del vectors

@@ -1392,11 +1392,15 @@ def prepare_periodic_single_point(
 
     # Symmetrize_Charge_Density of the irreducible wedge of a Monkhorst_Pack_Shift mesh: the operations that map
     # this grid onto itself (the parser's Input.parsec_input._default_routines_wedge); without a group these
-    # routines average nothing, as before.
+    # routines average nothing, as before.  A magnetic group with time reversal (zero initial moments,
+    # Grid.magnetic_group) is averaged at any order: with the identity alone its wedge holds the time-reversal pairs
+    # of the mesh, whose magnetization the average sets to zero.
     group = getattr(problem, "space_group", None)
     density_symmetry = (
         periodic_grid_symmetry(grid, group)
-        if problem.scf.symmetrize_density and group is not None and group.order > 1
+        if problem.scf.symmetrize_density
+        and group is not None
+        and (group.order > 1 or bool(getattr(group, "time_reversal", False)))
         else None
     )
 

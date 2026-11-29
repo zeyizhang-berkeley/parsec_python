@@ -370,8 +370,11 @@ class KeywordTests(_Inputs):
     def test_refusals(self) -> None:
         with self.assertRaises(ParsecInputError):
             parse_parsec_input(self.write(_BULK.format(extra="Mixing_Preconditioner: pulay")))
-        with self.assertRaises(UnsupportedParsecOptionError):
-            parse_parsec_input(self.write(_CLUSTER.format(extra="Mixing_Preconditioner: kerker")))
+        # (a cluster takes the filter on the box of its grid since the LDOS preconditioner: test_ldos_preconditioner)
+        self.assertEqual(
+            parse_parsec_input(self.write(_CLUSTER.format(extra="Mixing_Preconditioner: kerker"))).problem.mixing.preconditioner,
+            "kerker",
+        )
         with self.assertRaises(UnsupportedParsecOptionError):
             parse_parsec_input(
                 self.write(_BULK.format(extra="Mixing_Preconditioner: kerker").replace("Correlation_Type: ca", "Correlation_Type: scan"))

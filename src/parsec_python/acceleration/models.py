@@ -77,6 +77,11 @@ class BackendStatistics:
     initial_cleanup_seconds: float = 0.0
     initial_block_orth_calls: int = 0
     initial_block_orth_fallbacks: int = 0
+    # The pseudo-atomic start of first solves (PARSEC_ATOMIC_START): its build and Ritz seconds and the solves it began.
+    atomic_start_build_seconds: float = 0.0
+    atomic_start_seconds: float = 0.0
+    atomic_start_solves: int = 0
+    atomic_start_refusal: str = ""
     subspace_bound_seconds: float = 0.0
     subspace_filter_seconds: float = 0.0
     subspace_orthogonalization_seconds: float = 0.0
@@ -127,6 +132,10 @@ class BackendStatistics:
             initial_cleanup_seconds=float(self.initial_cleanup_seconds),
             initial_block_orth_calls=int(self.initial_block_orth_calls),
             initial_block_orth_fallbacks=int(self.initial_block_orth_fallbacks),
+            atomic_start_build_seconds=float(self.atomic_start_build_seconds),
+            atomic_start_seconds=float(self.atomic_start_seconds),
+            atomic_start_solves=int(self.atomic_start_solves),
+            atomic_start_refusal=str(self.atomic_start_refusal),
             subspace_bound_seconds=float(self.subspace_bound_seconds),
             subspace_filter_seconds=float(self.subspace_filter_seconds),
             subspace_orthogonalization_seconds=float(

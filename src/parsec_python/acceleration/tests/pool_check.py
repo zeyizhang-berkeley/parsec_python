@@ -443,6 +443,182 @@ def check_guard(ranks: int, sector_pools: int, plain_pools: int) -> dict:
     return {"serial": serial, "pooled": pooled}
 
 
+def _spinor_cell(soc: bool, symmetric: bool = False, **flags):
+    """Two Au atoms off the symmetric sites of the 8 bohr cube of ``test_kpoint_parallel`` (nonzero forces), with the
+    spinor settings ``flags``, prepared on the tables of the file as that fixture is; ``symmetric``: the pair along z
+    of an 8 x 8 x 16 bohr cell, atom 0 moved 0.05 bohr along z (C2z and the mirrors about x and y kept: the double-group
+    sectors of the k-points along z)."""
+    from parsec_python import (
+        Atom,
+        EigensolverSettings,
+        HartreeSettings,
+        PeriodicCell,
+        PeriodicGridSettings,
+        SCFSettings,
+        SinglePointInput,
+        SpeciesPotential,
+    )
+    from parsec_python.acceleration.tests import test_kpoint_parallel as fixtures
+    from parsec_python.SCF.pbc import prepare_periodic_single_point
+
+    box = fixtures._BOX
+    if symmetric:
+        if os.environ.get("POOL_CHECK_PAIRS") == "1":
+            # antiparallel moments about the inversion centre between the atoms: the Kramers pairs of the inversion
+            # times time reversal in the sectors of the non-collinear loop
+            atoms = [Atom("Au", [4.0, 4.0, 4.0], [0.0, 0.0, 1.0]), Atom("Au", [4.0, 4.0, 12.0], [0.0, 0.0, -1.0])]
+        else:
+            atoms = [Atom("Au", [4.0, 4.0, 4.05], [0.0, 0.0, 1.0]), Atom("Au", [4.0, 4.0, 12.0], [0.0, 0.0, 1.0])]
+        lattice = np.diag([8.0, 8.0, 16.0])
+    else:
+        atoms = [
+            Atom("Au", [0.31 * box, 0.27 * box, 0.25 * box], [0.0, 0.0, 1.0]),
+            Atom("Au", [0.69 * box, 0.73 * box, 0.70 * box], [0.6, 0.0, 0.8]),
+        ]
+        lattice = box * np.eye(3)
+    problem = SinglePointInput(
+        atoms=atoms,
+        pseudopotentials={
+            "Au": SpeciesPotential(fixtures._AU_POTRE, 0, spin_orbit=soc, initial_spin_polarization=0.3)
+        },
+        grid=PeriodicGridSettings(spacing=8.0 / 13.0 if symmetric else 0.6, expansion_order=6),
+        periodic_cell=PeriodicCell(lattice_vectors=lattice),
+        scf=SCFSettings(
+            max_iterations=120, number_of_states=32,
+            convergence_criterion=float(os.environ.get("POOL_CHECK_CRITERION", "1.0e-8")), **flags
+        ),
+        hartree=HartreeSettings(multipole_order=4),
+        eigensolver=EigensolverSettings(method="chebff", tolerance=1.0e-8),
+    )
+    with mock.patch.dict(os.environ, {"PARSEC_LOCAL_FILTER": "off"}):
+        return prepare_periodic_single_point(problem)
+
+
+def check_spinor(name: str, ranks: int, pools: int, forces: bool, sectors: bool = False) -> dict:
+    """A spinor k-point driver (``soc``, ``soc_spin_polarized`` or ``noncollinear`` of ``test_kpoint_parallel.DRIVERS``)
+    of two Au atoms at two k-points on ``ranks`` ranks in ``pools`` pools (``PARSEC_MPI_SPINOR_POOLS=auto``: the
+    spinors on the k-point pools, the moments and with ``forces`` the nonlocal force summed over the columns of the
+    ranks) against one process.  ``sectors``: the symmetric pair at Gamma and a k-point along z in the double-group
+    sectors of the k-points at any size (``PARSEC_SOC_KPOINT_SECTORS=on``, ``PARSEC_SOC_SPIN_KPOINT_SECTORS=on``; the
+    non-collinear loop in those of its moments, ``PARSEC_NONCOLLINEAR_KPOINT_SECTORS=on`` with the guard off), the
+    sectors as the tasks of the pools."""
+    from parsec_python.acceleration.Parallel import mpi
+    from parsec_python.acceleration.tests import test_kpoint_parallel as fixtures
+
+    driver, flags, soc = fixtures.DRIVERS[name]
+    system = _spinor_cell(soc, symmetric=sectors, **flags)
+    if sectors:
+        os.environ.update(
+            PARSEC_SOC_KPOINT_SECTORS="on", PARSEC_SOC_SPIN_KPOINT_SECTORS="on",
+            PARSEC_NONCOLLINEAR_KPOINT_SECTORS="on", PARSEC_KPOINT_SECTOR_GUARD="off",
+        )
+        k_points = 2.0 * np.pi / 16.0 * np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.25]])
+    else:
+        k_points = 2.0 * np.pi / fixtures._BOX * np.array([[0.0, 0.0, 0.0], [0.25, 0.25, 0.0]])
+    # ("unequal": k-points of unequal weights, as a mesh reduced by its group gives them)
+    weights = np.array([0.25, 0.75]) if os.environ.get("POOL_CHECK_UNEQUAL") == "1" else np.array([0.5, 0.5])
+    os.environ["PARSEC_KPOINT_POOLS"] = str(pools)
+
+    def summary(found) -> dict:
+        found_forces = getattr(found, "nonlocal_forces", None)
+        timings = found.timings
+        detail = timings if isinstance(timings, dict) else getattr(timings, "detail", {})
+        return {
+            "converged": bool(found.converged),
+            "iterations": int(found.iterations),
+            "energy": float(found.energies.total),
+            "fermi": float(found.fermi_level),
+            "moments": np.asarray(found.state_moments, dtype=float).tolist(),
+            "forces": None if found_forces is None else np.asarray(found_forces, dtype=float).tolist(),
+            "sector_tasks": float(detail.get("eig_spinor_sector_tasks", 0.0)),
+            "sector_kpoints": float(detail.get("eig_spinor_sector_kpoints", 0.0)),
+        }
+
+    fortran = os.environ.get("POOL_CHECK_FORTRAN") == "1"
+    if fortran:
+        # the forces of the Fortran-derived routines (Forces.spin_orbit_fortran): in one process from the spinors of
+        # every k-point, on the pools from the terms the ranks sum over their columns (compute_forces "fortran")
+        from parsec_python.Forces.spin_orbit_fortran import compute_spin_orbit_forces
+
+        base_summary = summary
+
+        def summary(found) -> dict:  # noqa: F811 - the forces of the routines in place of the nonlocal term
+            values = base_summary(found)
+            values["forces"] = np.asarray(compute_spin_orbit_forces(system, found).total, dtype=float).tolist()
+            return values
+
+        serial = summary(driver(system, k_points, weights, keep_wavefunctions=True))
+        keywords = {"compute_forces": "fortran"}
+    else:
+        keywords = {"compute_forces": True} if forces else {}
+        serial = summary(driver(system, k_points, weights, **keywords))
+    names = []
+
+    def context():
+        return getattr(_LOCAL, "context", None)
+
+    def rank(found_context):
+        _LOCAL.context = found_context
+        found = driver(system, k_points, weights, **keywords)
+        return summary(found)
+
+    from parsec_python.acceleration.SCF import kpoint_parallel
+
+    original = kpoint_parallel._plain_solver
+
+    def plain(job, **options):
+        made = original(job, **options)
+        names.append(type(made).__name__)
+        return made
+
+    with mock.patch.object(mpi, "context", context), mock.patch.object(kpoint_parallel, "_plain_solver", plain):
+        pooled = run_ranks(ranks, rank)
+    return {"serial": serial, "pooled": pooled, "solvers": sorted(set(names))}
+
+
+def check_ldau(spin: bool, ranks: int, pools: int) -> dict:
+    """The k-point SCF of the Ag cell of ``test_periodic_corrections`` with LDA+U (U = 4 eV) at Gamma and X, scalar or
+    spin-polarized, on ``ranks`` ranks in ``pools`` pools against one process: the occupation matrices of the d shell
+    summed by the ranks over their columns."""
+    from parsec_python.acceleration.Parallel import mpi
+    from parsec_python.acceleration.tests import test_periodic_corrections
+    from parsec_python.acceleration.tests.test_periodic_corrections import _TWO_K, _ag
+    from parsec_python.Grid import kpoint_sampling
+    from parsec_python.SCF.kpoints import run_scf_kpoints, run_scf_kpoints_spin_polarized
+    from parsec_python.SCF.pbc import prepare_periodic_single_point
+
+    extra = "Spin_Polarization: .true.\nZero_Average_Vxc: .true.\n" if spin else ""
+    test_periodic_corrections.setUpModule()  # the folder of the fixture's inputs
+    problem = _ag(kpoints=_TWO_K, iterations=60, extra=extra).problem
+    system = prepare_periodic_single_point(problem)
+    k_points, weights = kpoint_sampling(problem)
+    driver = run_scf_kpoints_spin_polarized if spin else run_scf_kpoints
+    os.environ["PARSEC_KPOINT_POOLS"] = str(pools)
+
+    def summary(found) -> dict:
+        hubbard = getattr(found, "hubbard", None)
+        return {
+            "converged": bool(found.converged),
+            "iterations": int(found.iterations),
+            "energy": float(found.energies.total),
+            "fermi": float(found.fermi_level),
+            "hubbard_energy": None if hubbard is None else float(hubbard.energy),
+        }
+
+    serial = summary(driver(system, k_points, weights))
+
+    def context():
+        return getattr(_LOCAL, "context", None)
+
+    def rank(found_context):
+        _LOCAL.context = found_context
+        return summary(driver(system, k_points, weights))
+
+    with mock.patch.object(mpi, "context", context):
+        pooled = run_ranks(ranks, rank)
+    return {"serial": serial, "pooled": pooled}
+
+
 def check_projectors(ranks: int) -> dict:
     """The Bloch projectors built with the atoms dealt over a pool of ``ranks`` ranks against one build."""
     import scipy.sparse as sp
@@ -492,6 +668,14 @@ def main() -> None:
     if "grow" in sys.argv[1:]:
         os.environ["POOL_CHECK_GROW"] = "1"
         sys.argv.remove("grow")
+    # "locking=<off|auto|on>": the PARSEC_FIRST_SOLVE_LOCKING of the run (the converged first solves)
+    for argument in [a for a in sys.argv[1:] if a.startswith("locking=")]:
+        os.environ["PARSEC_FIRST_SOLVE_LOCKING"] = argument.split("=", 1)[1]
+        sys.argv.remove(argument)
+    # "merge=<auto|off>": the PARSEC_KPOINT_FILTER_MERGE of the run (the later filters)
+    for argument in [a for a in sys.argv[1:] if a.startswith("merge=")]:
+        os.environ["PARSEC_KPOINT_FILTER_MERGE"] = argument.split("=", 1)[1]
+        sys.argv.remove(argument)
     # "warm=<auto|all|off>": the PARSEC_KPOINT_SECTOR_WARM_GROWTH of the run
     for argument in [a for a in sys.argv[1:] if a.startswith("warm=")]:
         os.environ["PARSEC_KPOINT_SECTOR_WARM_GROWTH"] = argument.split("=", 1)[1]
@@ -523,6 +707,24 @@ def main() -> None:
         payload = check_forces(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4])
     elif mode == "guard":
         payload = check_guard(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
+    elif mode == "ldau":
+        payload = check_ldau(sys.argv[2] == "spin", int(sys.argv[3]), int(sys.argv[4]))
+    elif mode == "spinor":
+        if "fortran" in sys.argv[6:]:
+            # the forces of the Fortran-derived routines (check_spinor)
+            os.environ["POOL_CHECK_FORTRAN"] = "1"
+        if "unequal" in sys.argv[6:]:
+            # k-points of unequal weights (check_spinor)
+            os.environ["POOL_CHECK_UNEQUAL"] = "1"
+        if "pairs" in sys.argv[6:]:
+            # the symmetric pair with antiparallel moments (_spinor_cell)
+            os.environ["POOL_CHECK_PAIRS"] = "1"
+        if "loose" in sys.argv[6:]:
+            # an SCF criterion of 1e-6 Ry in place of 1e-8 (a loop that stalls between them)
+            os.environ["POOL_CHECK_CRITERION"] = "1.0e-6"
+        payload = check_spinor(
+            sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5] == "forces", "sectors" in sys.argv[6:]
+        )
     elif mode == "projectors":
         payload = check_projectors(int(sys.argv[2]))
     elif mode == "start":

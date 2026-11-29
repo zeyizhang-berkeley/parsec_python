@@ -418,6 +418,19 @@ def solve_eigval(
                     return bool(np.max(np.asarray(norms, dtype=float)[:requested_states]) <= relative * scale)
 
                 converge = {"converged": converged, "extra_cycles": first_solve_extra_cycles()}
+                from .filter_plan import converged_solve_degrees, first_solve_locks
+
+                if first_solve_locks(working_states, dimension, settings):
+                    # the requested columns within the tolerance kept as they are in the next cycle
+
+                    def locking(values, norms):
+                        scale = max(float(np.max(np.abs(np.asarray(values, dtype=float)[:requested_states]))), 1.0e-8)
+                        degrees = converged_solve_degrees(
+                            np.asarray(norms, dtype=float)[:requested_states], relative * scale, working_states, 1
+                        )
+                        return None if degrees is None else degrees == 0
+
+                    converge["locking"] = locking
             first = run_chebff(
                 operator,
                 working_states,

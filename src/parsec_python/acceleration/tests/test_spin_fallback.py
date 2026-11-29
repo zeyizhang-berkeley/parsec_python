@@ -181,6 +181,49 @@ class PlanTests(unittest.TestCase):
         self.assertIsNone(driver.spin_full_grid_plan(unpolarized))
 
 
+class HandedReferenceTests(unittest.TestCase):
+    """The reference of the sectors' preparation for the full grid of the same structure (a spin guard fallback of a
+    cell), only where every input it is built from is the same (Spin_Symmetry_Sectors set alike)."""
+
+    def test_the_reference_of_the_same_inputs_is_taken_once(self) -> None:
+        from time import perf_counter
+
+        from parsec_python.SCF.single_point import prepare_single_point as prepare_reference
+        from parsec_python.acceleration import driver
+        from parsec_python.acceleration.backends.selection import BackendSelection
+
+        directory = Path(tempfile.mkdtemp(prefix="parsec_handed_reference_"))
+        self.addCleanup(shutil.rmtree, directory, True)
+        problem = _cluster(directory, "o2_ca", "auto")
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            reference = prepare_reference(problem)
+        selection = BackendSelection(
+            requested="auto", selected="scipy", finite_difference_builder="reference", hartree_backend="scipy"
+        )
+        full = replace(problem, scf=replace(problem.scf, spin_symmetry_sectors="off"))
+
+        def take(target, defer=False):
+            return driver._take_handed_reference(
+                target, selection, defer_native_laplacian=defer, cache_directory=None, started=perf_counter()
+            )
+
+        driver._HANDED_REFERENCE[:] = [reference]
+        taken = take(full)
+        self.assertIsNotNone(taken)
+        self.assertIs(taken.input, full)
+        self.assertIs(taken.ionic_potential, reference.ionic_potential)
+        self.assertIs(taken.initial_spin_densities, reference.initial_spin_densities)
+        self.assertEqual(driver._HANDED_REFERENCE, [])
+        self.assertIsNone(take(full))
+        # other inputs (the grid, the atoms) or a Laplacian of another kind: built again
+        other = replace(full, grid=replace(full.grid, spacing=0.9 * full.grid.spacing))
+        for target, defer in ((other, False), (full, True)):
+            driver._HANDED_REFERENCE[:] = [reference]
+            self.assertIsNone(take(target, defer))
+            self.assertEqual(driver._HANDED_REFERENCE, [])
+
+
 def _two_gpus() -> bool:
     if not (cupy_available() and native_available()):
         return False
@@ -321,8 +364,19 @@ class SharedFallbackRunTests(unittest.TestCase):
         self.addCleanup(shutil.rmtree, directory, True)
         _, full = _run(replace(problem, scf=replace(problem.scf, spin_symmetry_sectors="off")))
         results = {}
+        # (the full grid of one device takes the reference of the sectors' preparation, _take_handed_reference: the
+        # energy below is that of Spin_Symmetry_Sectors: off bit for bit all the same)
+        original = driver._take_handed_reference
+        taken = []
+
+        def spy(*args, **keywords):
+            found = original(*args, **keywords)
+            taken.append(found is not None)
+            return found
+
         for setting in ("on", "off"):
-            with mock.patch.dict(os.environ, {"PARSEC_SPIN_FALLBACK_SHARED": setting}):
+            with mock.patch.dict(os.environ, {"PARSEC_SPIN_FALLBACK_SHARED": setting}), \
+                    mock.patch.object(driver, "_take_handed_reference", spy):
                 system, result = _run(problem, warm_start=None if setting == "off" else _warm_start(full))
                 details = dict(result.backend.details)
                 self.assertIn("left the sectors", details["spin_symmetry_sectors"])
@@ -333,6 +387,7 @@ class SharedFallbackRunTests(unittest.TestCase):
                 results[setting] = (result, np.asarray(single.total))
         # (the top level of the subspace converges least)
         self.assert_off_state(results["on"][0], full, levels=1e-6)
+        self.assertEqual(taken, [True])
         self.assertEqual(results["off"][0].energies.total, full.energies.total)
         np.testing.assert_allclose(results["on"][1], results["off"][1], rtol=0, atol=1e-6)
         self.assertLess(float(np.max(np.abs(results["off"][1]))), 1e-3)

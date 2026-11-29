@@ -587,44 +587,69 @@ class SwitchTests(unittest.TestCase):
         with mock.patch.object(soc_sectors, "MINIMUM_ENTRIES", whole_grid_spinor_entries(system)):
             self.assertEqual(resolve_soc_sectors("auto", system), ("kramers", ""))
 
-    def test_the_opt_in_takes_the_fourfold_split_from_its_floor_on(self) -> None:
-        # PARSEC_SOC_AUTO_FOURFOLD=auto (opt-in since 2026-11-22): fourfold from FOURFOLD_MINIMUM_ENTRIES on, also
-        # under --symmetry on; off (the default) keeps kramers at every size; a value it does not know is refused
+    def test_auto_takes_the_fourfold_split_from_its_floors_on(self) -> None:
+        # PARSEC_SOC_AUTO_FOURFOLD=auto (the default since 2026-11-28, opt-in from 2026-11-22): fourfold from
+        # FOURFOLD_MINIMUM_ENTRIES on where the loop asks for FOURFOLD_MINIMUM_STATES states or more, also under
+        # --symmetry on, and where the estimate of the Kramers sector exceeds FOURFOLD_MEMORY_FRACTION of the device
+        # from the floor of kramers on; off keeps kramers at every size; a value it does not know is refused
         from parsec_python.acceleration.SCF import soc_sectors
 
         system, _ = _prepared([Atom("Au", [0.0, 0.0, 0.0])], iterations=1)
         entries = whole_grid_spinor_entries(system)
         self.assertEqual(soc_sectors.FOURFOLD_MINIMUM_ENTRIES, 1 << 26)
+        self.assertEqual(soc_sectors.FOURFOLD_MINIMUM_STATES, 128)
         self.assertLess(entries, soc_sectors.FOURFOLD_MINIMUM_ENTRIES)
+        estimate = soc_sectors.kramers_device_bytes(system)
+        self.assertAlmostEqual(
+            estimate, 1.14 * 2.0 ** 30 + system.grid.size * (7.2e3 + 22.0 * 12), delta=1.0
+        )
+        small = estimate / soc_sectors.FOURFOLD_MEMORY_FRACTION * 0.99  # a device the estimate does not fit
+        large = estimate / soc_sectors.FOURFOLD_MEMORY_FRACTION * 1.01
         with mock.patch.dict(os.environ):
             os.environ.pop(soc_sectors.FOURFOLD_SWITCH, None)
-            self.assertEqual(soc_sectors.soc_auto_fourfold_setting(), "off")
-            with mock.patch.object(soc_sectors, "MINIMUM_ENTRIES", entries // 2), mock.patch.object(
-                soc_sectors, "FOURFOLD_MINIMUM_ENTRIES", entries
-            ):
-                # the default keeps kramers above the fourfold floor too
-                self.assertEqual(resolve_soc_sectors("auto", system), ("kramers", ""))
-                self.assertEqual(resolve_soc_sectors("auto", system, forced=True), ("kramers", ""))
-        with mock.patch.dict(os.environ, {soc_sectors.FOURFOLD_SWITCH: "auto"}):
             self.assertEqual(soc_sectors.soc_auto_fourfold_setting(), "auto")
-            with mock.patch.object(soc_sectors, "MINIMUM_ENTRIES", entries // 2):
-                self.assertEqual(resolve_soc_sectors("auto", system), ("kramers", ""))
-                with mock.patch.object(soc_sectors, "FOURFOLD_MINIMUM_ENTRIES", entries):
-                    self.assertEqual(resolve_soc_sectors("auto", system), ("fourfold", ""))
-                    self.assertEqual(resolve_soc_sectors("auto", system, forced=True), ("fourfold", ""))
-                    # explicit values stay their own routes
-                    for setting in ("off", "kramers", "on", "fourfold"):
-                        self.assertEqual(resolve_soc_sectors(setting, system), (setting, ""))
-                    with mock.patch.dict(os.environ, {soc_sectors.FOURFOLD_SWITCH: " OFF "}):
+            self.assertEqual(soc_sectors.FOURFOLD_DEFAULT, "auto")
+            with mock.patch.object(soc_sectors, "_device_total_bytes", return_value=large):
+                with mock.patch.object(soc_sectors, "MINIMUM_ENTRIES", entries // 2):
+                    # 12 states: kramers above the fourfold floor too, while the estimate fits the device
+                    with mock.patch.object(soc_sectors, "FOURFOLD_MINIMUM_ENTRIES", entries):
                         self.assertEqual(resolve_soc_sectors("auto", system), ("kramers", ""))
-                        self.assertEqual(resolve_soc_sectors("auto", system, forced=True), ("kramers", ""))
-            with mock.patch.object(soc_sectors, "FOURFOLD_MINIMUM_ENTRIES", entries):
-                # the fourfold floor above the kramers floor in practice; below the kramers floor it decides alone
-                self.assertEqual(resolve_soc_sectors("auto", system), ("fourfold", ""))
+                        with mock.patch.object(soc_sectors, "FOURFOLD_MINIMUM_STATES", 12):
+                            self.assertEqual(resolve_soc_sectors("auto", system), ("fourfold", ""))
+                            self.assertEqual(resolve_soc_sectors("auto", system, forced=True), ("fourfold", ""))
+                        with mock.patch.object(soc_sectors, "FOURFOLD_MINIMUM_STATES", 13):
+                            self.assertEqual(resolve_soc_sectors("auto", system), ("kramers", ""))
+                    with mock.patch.object(soc_sectors, "FOURFOLD_MINIMUM_STATES", 12):
+                        self.assertEqual(resolve_soc_sectors("auto", system), ("kramers", ""))
+            # a device the Kramers sector would not fit: fourfold wherever kramers would be taken, the whole grid below
+            # the floor of the sectors as before
+            with mock.patch.object(soc_sectors, "_device_total_bytes", return_value=small):
+                self.assertEqual(resolve_soc_sectors("auto", system)[0], "off")
+                self.assertEqual(resolve_soc_sectors("auto", system, forced=True), ("fourfold", ""))
+                with mock.patch.object(soc_sectors, "MINIMUM_ENTRIES", entries):
+                    self.assertEqual(resolve_soc_sectors("auto", system), ("fourfold", ""))
+                # explicit values stay their own routes
+                for setting in ("off", "kramers", "on", "fourfold"):
+                    self.assertEqual(resolve_soc_sectors(setting, system), (setting, ""))
+            with mock.patch.object(soc_sectors, "_device_total_bytes", return_value=None):
+                self.assertEqual(resolve_soc_sectors("auto", system, forced=True), ("kramers", ""))
+        with mock.patch.dict(os.environ, {soc_sectors.FOURFOLD_SWITCH: " OFF "}), mock.patch.object(
+            soc_sectors, "_device_total_bytes", return_value=small
+        ), mock.patch.object(soc_sectors, "MINIMUM_ENTRIES", entries // 2), mock.patch.object(
+            soc_sectors, "FOURFOLD_MINIMUM_ENTRIES", entries
+        ), mock.patch.object(soc_sectors, "FOURFOLD_MINIMUM_STATES", 12):
+            # off: kramers at every size, the default before
+            self.assertEqual(soc_sectors.soc_auto_fourfold_setting(), "off")
+            self.assertEqual(resolve_soc_sectors("auto", system), ("kramers", ""))
+            self.assertEqual(resolve_soc_sectors("auto", system, forced=True), ("kramers", ""))
+        with mock.patch.dict(os.environ, {soc_sectors.FOURFOLD_SWITCH: "auto"}), mock.patch.object(
+            soc_sectors, "FOURFOLD_MINIMUM_ENTRIES", entries
+        ), mock.patch.object(soc_sectors, "FOURFOLD_MINIMUM_STATES", 12):
+            # the fourfold floor above the kramers floor in practice; below the kramers floor it decides alone
+            self.assertEqual(resolve_soc_sectors("auto", system), ("fourfold", ""))
         with mock.patch.dict(os.environ, {soc_sectors.FOURFOLD_SWITCH: "kramers"}):
             with self.assertRaisesRegex(ValueError, "auto or off"):
                 soc_sectors.soc_auto_fourfold_setting()
-
     def test_auto_below_the_floor_is_the_whole_grid(self) -> None:
         from parsec_python.acceleration.SCF import soc_sectors
 

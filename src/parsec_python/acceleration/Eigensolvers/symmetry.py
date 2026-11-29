@@ -1412,6 +1412,10 @@ class CuPySymmetrySCFEigensolver:
         # built so that a value they do not know stops the run here; and,
         # per sector, what its Ritz steps handed over (_record_handover).
         self.ritz_handover_policy = validate_handover_settings()
+        # PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ, read here for the same reason
+        from .chebff import _generalized_cycles_requested
+
+        _generalized_cycles_requested()
         self._handover_passes: dict[int, dict] = {}
         # Read by the spectral bracket where a sector grows: a value they do not know stops the run here.
         sector_growth_release_setting()
@@ -4340,6 +4344,17 @@ class CuPySymmetrySCFEigensolver:
             # Keep the established single-device allocation/reuse pattern:
             # early release did not demonstrate a one-GPU speed benefit.
             state.release_sector_snapshots()
+        if (
+            not previous
+            and self.mpi_context is None
+            and getattr(self, "atomic_start_source", None) is not None
+            and getattr(settings, "initial_method", None) == "chebff"
+        ):
+            # PARSEC_ATOMIC_START=auto: the starts of all the sectors formed first, their levels checked together
+            # for an open shell (Eigensolvers/atomic_start.py); only before CHEBFF first solves, which read them
+            from .atomic_start import gate_sector_starts
+
+            gate_sector_starts(self, counts)
         results, restarted, reasons = self._solve_sectors(
             settings, counts, previous
         )

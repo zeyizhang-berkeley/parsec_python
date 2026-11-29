@@ -1367,7 +1367,9 @@ class LateRouteTests(unittest.TestCase):
             return result, found
 
         result, found = notes({"LATE_FLIP_MIXER": "reset"})
+        # (no test of the converged state under PARSEC_SPIN_FLIP_LATE_CHECK=off, the default)
         self.assertEqual([item.route for item in found], ["spin_flip_late"])
+        self.assertNotIn("spin_flip_late_check_largest", result.timings.detail)
         switch = int(result.timings.detail["spin_flip_switch_iteration"])
         text = "\n".join(spin_sector_fallback_lines(found[0]))
         self.assertIn(f"within the residual after iteration {switch}: from the next iteration on", text)
@@ -1381,6 +1383,136 @@ class LateRouteTests(unittest.TestCase):
             other, _ = notes({"LATE_FLIP_MIXER": value})
             self.assertTrue(other.converged)
             self.assertAlmostEqual(other.energies.total, result.energies.total, delta=1e-9)
+
+    def test_the_test_of_the_state_of_a_late_loop(self) -> None:
+        # PARSEC_SPIN_FLIP_LATE_CHECK=auto (opt-in): the test confirms the state (the numbers of off, a second note); a
+        # state the test does not confirm is continued without the flip from it, with the part the switch removed
+        # restored: the state of off within the criterion, both channels solved, the note says why
+        import contextlib
+
+        from parsec_python.Input import parse_parsec_input
+        from parsec_python.acceleration.SCF.spin_flip import (
+            spin_flip_late_check_setting,
+            spin_flip_stability_setting,
+            spin_flip_taken,
+        )
+        from parsec_python.Output.parsec_output import spin_sector_fallback_lines
+        from parsec_python.SCF import spin_polarized
+        from parsec_python.acceleration import driver
+        from parsec_python.models import SpinSectorFallbackRecord
+
+        def run(environment, **patches):
+            records = []
+            with mock.patch.dict(os.environ, {"PARSEC_SPIN_FLIP_SYMMETRY": "late", **environment}), (
+                mock.patch.multiple(spin_polarized, **patches) if patches else contextlib.nullcontext()
+            ):
+                system = driver.prepare_single_point(parse_parsec_input(self.path).problem, backend="scipy")
+                result = driver.run_scf(system, callback=records.append)
+            return result, [item for item in records if isinstance(item, SpinSectorFallbackRecord)]
+
+        on = {"PARSEC_SPIN_FLIP_LATE_CHECK": "auto"}
+        with mock.patch.dict(os.environ, {"PARSEC_SPIN_FLIP_LATE_CHECK": ""}):
+            self.assertEqual(spin_flip_late_check_setting(), "off")
+        checked, found = run(on)
+        unchecked, _ = run({})
+        self.assertEqual(unchecked.energies.total, checked.energies.total)
+        self.assertEqual(unchecked.iterations, checked.iterations)
+        self.assertEqual([item.route for item in found], ["spin_flip_late", "spin_flip_late"])
+        text = "\n".join(spin_sector_fallback_lines(found[1]))
+        self.assertIn("PARSEC_SPIN_FLIP_LATE_CHECK=auto) confirms the state of the route", text)
+        self.assertIn("Rayleigh quotient", text)
+        self.assertLess(checked.timings.detail["spin_flip_late_check_largest"], 1.0)
+        self.assertTrue(spin_flip_taken(checked))
+        _, off_result, _ = _run(self.path, "off", backend="scipy")
+        continued, found = run(on, _late_flip_check=lambda report: "a test that fails (mocked)")
+        self.assertTrue(continued.converged)
+        self.assertFalse(spin_flip_taken(continued))
+        self.assertAlmostEqual(continued.energies.total, off_result.energies.total, delta=1e-8)
+        self.assertGreater(continued.timings.detail["spin_flip_late_continuation_iterations"], 0)
+        text = "\n".join(line for item in found for line in spin_sector_fallback_lines(item))
+        self.assertIn("a test that fails (mocked); the loop continues without the flip from its converged state", text)
+        with mock.patch.dict(os.environ, {"PARSEC_SPIN_FLIP_LATE_CHECK": "maybe"}):
+            with self.assertRaises(ValueError):
+                spin_flip_stability_setting()
+
+    def test_a_loop_that_moves_away_after_its_switch(self) -> None:
+        # PARSEC_SPIN_FLIP_LATE_CHECK=auto: a loop of the route whose best residual stays worse than at its switch
+        # runs again from its start as off, for the iterations it has left (give_up), with its note
+        from parsec_python.SCF import spin_polarized
+
+        error = spin_polarized._LateFlipUnconfirmed(None, "moved", start=None, hartree=None, states=None, left=15)
+        calls = {}
+
+        def rerun(system, keywords, record, why):
+            calls.update(keywords=keywords, record=record, why=why)
+            return "rerun"
+
+        with mock.patch.object(spin_polarized, "_run_spin_loop", side_effect=error), mock.patch.object(
+            spin_polarized, "_rerun_without_flip", side_effect=rerun
+        ):
+            self.assertEqual(spin_polarized.run_spin_scf(mock.Mock()), "rerun")
+        give_up = calls["keywords"]["give_up"]
+        self.assertFalse(give_up(14, 0.0, 1.0))
+        self.assertTrue(give_up(15, 0.0, 1.0))
+        self.assertIn("for the 15 iterations it has left", calls["record"].reason)
+
+
+class _PredictorHolder:
+    """A Hartree solver's predictor state (the attributes of the native, resident and variational solvers)."""
+
+    def __init__(self, tag: float) -> None:
+        self.history = [(np.full(3, tag), np.full(3, -tag))]
+        self._previous_rhs = np.full(3, tag)
+        self._previous_solution = np.full(3, 2 * tag)
+        self.last_poisson = np.full(3, 3 * tag)
+        self.chronological_prediction_calls = 1
+
+
+class _PredictorBackend:
+    def __init__(self, solver) -> None:
+        self.native_poisson_solver = solver
+
+
+class PredictorSnapshotTests(unittest.TestCase):
+    def test_the_predictors_behind_closures_and_the_backend_are_put_back(self) -> None:
+        # The Hartree solver of a full-grid device cluster and of the native CPU backend is a closure over its solver;
+        # the backend holds another; a variational solve keeps last_poisson: the probes' solves are undone in all
+        from types import SimpleNamespace
+
+        from parsec_python.SCF.spin_polarized import _predictor_snapshot, _restore_predictors
+
+        inner, native, variational = _PredictorHolder(1.0), _PredictorHolder(2.0), _PredictorHolder(3.0)
+
+        def accelerated_hartree(density, initial_potential=None):
+            return inner, density
+
+        system = SimpleNamespace(
+            hartree_solver=accelerated_hartree,
+            hartree_variational=SimpleNamespace(),
+            backend=_PredictorBackend(native),
+            reference=SimpleNamespace(hartree_variational=variational),
+        )
+        system.hartree_variational = variational
+        before = {
+            id(holder): (list(holder.history), holder._previous_rhs, holder.last_poisson, holder.history)
+            for holder in (inner, native, variational)
+        }
+        snapshot = _predictor_snapshot(system)
+        self.assertEqual({id(item) for item, _ in snapshot}, {id(inner), id(native), id(variational)})
+        for holder in (inner, native, variational):
+            holder.history.append((np.zeros(3), np.zeros(3)))  # in place
+            holder._previous_rhs = np.zeros(3)
+            holder.last_poisson = np.zeros(3)
+            holder.chronological_prediction_calls += 1
+        _restore_predictors(snapshot)
+        for holder in (inner, native, variational):
+            elements, rhs, poisson, same_list = before[id(holder)]
+            self.assertIs(holder.history, same_list)
+            self.assertEqual(len(holder.history), len(elements))
+            self.assertIs(holder.history[0], elements[0])
+            self.assertIs(holder._previous_rhs, rhs)
+            self.assertIs(holder.last_poisson, poisson)
+            self.assertEqual(holder.chronological_prediction_calls, 1)
 
 
 class WeightedChannelTests(unittest.TestCase):
@@ -1685,13 +1817,13 @@ class SectorRunTests(unittest.TestCase):
         for label in ("Na_a", "Na_b"):
             (self.directory / f"{label}_POTRE.DAT").write_bytes(potential.read_bytes())
 
-        def write(extra=()):
+        def write(extra=(), criterion="1.0e-8"):
             lines = [
                 "Boundary_Sphere_Radius: 12.0",
                 "Grid_Spacing: 0.6",
                 "States_Num: 6",
-                "Max_Iter: 200",
-                "Convergence_Criterion: 1.0e-8",
+                "Max_Iter: 300",
+                f"Convergence_Criterion: {criterion}",
                 "Eigensolver: chebff",
                 "Correlation_Type: ca",
                 "Spin_Polarization: .true.",
@@ -1714,17 +1846,16 @@ class SectorRunTests(unittest.TestCase):
 
         for extra in ((), ("Spin_Symmetry_Sectors: off",)):
             with self.subTest(extra=extra):
-                path = write(extra)
+                # the full grid of both channels at 1e-10 Ry: at 1e-8 Ry the levels of the two routes differed by
+                # 3.5e-7 to 1.35e-6 Ry over runs with the host's and the device's spin XC (PARSEC_DEVICE_SPIN_XC_CLUSTERS;
+                # 79 to 115 iterations for this soft broken-symmetry state), at 1e-10 Ry by 5.6e-9 Ry with either
+                path = write(extra, "1.0e-10" if extra else "1.0e-8")
                 system, both, both_forces = _run(path, "off", backend="auto", forces=True)
                 self.assertGreater(system.nonlocal_operator.projectors.shape[1], 0)
                 _, flip, flip_forces = _run(path, "auto", backend="auto", forces=True)
                 self.assertIn("the up channel is solved", dict(flip.backend.details)["spin_flip_symmetry"])
                 self.assertIsInstance(flip.spin[1].eigensolver_state, SpinFlipChannelState)
-                if extra:
-                    # the full grid of both channels: the levels as the 1e-8 criterion leaves them (3.5e-7 seen)
-                    self.assert_same(both, flip, energy=1e-7, levels=1e-6, density=1e-5)
-                else:
-                    self.assert_same(both, flip)
+                self.assert_same(both, flip)
                 # a weakly polarized broken-symmetry state at 8 bohr (0.15 electrons of |m| seen), not a closed shell
                 moment = flip.spin[0].density - flip.spin[1].density
                 self.assertGreater(float(np.sum(np.abs(moment)) * flip.grid.volume_element), 0.1)

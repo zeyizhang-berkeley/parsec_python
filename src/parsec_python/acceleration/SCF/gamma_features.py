@@ -3,7 +3,9 @@
 The route of the Gamma sectors (:func:`parsec_python.acceleration.driver.periodic_sector_refusal`) solves a bulk
 orthorhombic cell at the Gamma point in the sectors of its point group.  Four inputs it refused until 2026-11-19 take
 it under a switch of their own, each read in every run of the accelerated driver (an unknown value is an error
-before the SCF):
+before the SCF); since 2026-11-28 so do the cells whose sectors are those of the frame of their grid indices
+(``PARSEC_OBLIQUE_SECTORS=auto``: TS, unpolarized LDA+U, libxc) and wires and slabs (``PARSEC_SLAB_WIRE_SECTORS=auto``:
+libxc), with the same floors (``driver._frame_feature_refusal``):
 
 ``PARSEC_GAMMA_TS_SECTORS``
     the Tkatchenko--Scheffler correction (``Van_Der_Waals``).  It is formed after the converged loop from the
@@ -31,7 +33,9 @@ before the SCF):
     onto the sector of the product of the characters, which the half-cell translations leave unchanged), the
     functional on the orbit fields (``V_xc/meta_gga_xc.py``).  Abelian sectors with their translations; since
     2026-11-23 the weighted sectors of the point group of the cell (``PARSEC_ORBITAL_GROUP_META_GGA_CELL``,
-    ``Symmetry/weighted_inputs.py``: ``tau`` and ``g`` of the solved states averaged over the group).
+    ``Symmetry/weighted_inputs.py``: ``tau`` and ``g`` of the solved states averaged over the group).  Since
+    2026-11-28 an oblique cell, a slab and a wire take them under this switch too, where
+    ``PARSEC_OBLIQUE_SLAB_META_GGA_SECTORS`` is ``auto`` (:mod:`.oblique_slab_functionals`).
 ``PARSEC_GAMMA_LIBXC_SECTORS``
     a libxc LDA or GGA: the device evaluators of :mod:`.V_xc.device_libxc` on the orbit fields (the stencil of the
     density gradient wrapped in the cell), or on the host on the expanded fields.  Abelian sectors with their
@@ -314,10 +318,16 @@ def basis_entries(problem) -> int | None:
 
     from parsec_python.Grid.pbc import build_periodic_grid
 
-    from .gamma_hybrid_route import _states
+    from .gamma_hybrid_route import _states, periodic_grid_points
 
     try:
-        rows = int(build_periodic_grid(problem.periodic_cell, problem.grid).size)
+        if int(getattr(problem.grid, "periodicity", 3)) in (1, 2):
+            # a wire or slab (since 2026-11-28 its meta-GGA and a libxc functional of one take its sectors): the
+            # points of its cylinder or slab (the bulk builder would take the unit vectors of its confined
+            # directions as a cell)
+            rows = int(periodic_grid_points(problem))
+        else:
+            rows = int(build_periodic_grid(problem.periodic_cell, problem.grid).size)
         states = _states(problem)
     except (AttributeError, OSError, TypeError, ValueError):
         return None
@@ -386,14 +396,19 @@ def _refused(
     return None
 
 
-def meta_gga_or_libxc_refusal(problem, *, features: bool) -> str | None:
+def meta_gga_or_libxc_refusal(
+    problem, *, features: bool, meta_floor: bool = True, feature_floors: bool = True
+) -> str | None:
     """The refusal of a meta-GGA or libxc functional by the route of the Gamma sectors, or ``None``.
 
     ``features`` false (a caller that runs several ranks or folds a mesh): refused as before.  Otherwise each takes
     the sectors under its switch (``on``; ``auto`` from :data:`MINIMUM_ENTRIES` on, a meta-GGA from the floor of
     ``PARSEC_GAMMA_META_GGA_FLOOR``) where the functional is not a hybrid; a libxc meta-GGA needs both switches, and
     since 2026-11-23 takes the floor of the meta-GGA alone (``PARSEC_GAMMA_META_GGA_FLOOR=former``: that of libxc as
-    well, as before).
+    well, as before).  ``meta_floor`` false: no floor of the meta-GGA (a wire or slab, whose sectors the rule of
+    ``driver._wire_slab_sector_shortfall`` judges, since 2026-11-28).  ``feature_floors`` false: ``auto`` of libxc
+    applies no floor of its own (a cell in the frame of its grid indices, a wire or slab,
+    ``driver._frame_feature_refusal``: the floor of the cell decides).
     """
 
     from parsec_python.V_xc.libxc import is_libxc_functional
@@ -402,17 +417,19 @@ def meta_gga_or_libxc_refusal(problem, *, features: bool) -> str | None:
     hybrid = bool(getattr(scf, "is_hybrid", False))
     meta = bool(getattr(scf, "is_meta_gga", False))
     if meta:
-        found = _refused(problem, META_GGA_SWITCH, META_GGA_REASON, features=features, refused=hybrid)
+        found = _refused(
+            problem, META_GGA_SWITCH, META_GGA_REASON, features=features, refused=hybrid, floor=bool(meta_floor)
+        )
         if found is not None:
             return found
     if is_libxc_functional(getattr(scf, "xc_functional", "ca")):
         # (a libxc meta-GGA: the floor of the meta-GGA alone, unless PARSEC_GAMMA_META_GGA_FLOOR=former)
-        floor = not meta or meta_gga_floor_setting()[1]
+        floor = (not meta or meta_gga_floor_setting()[1]) and feature_floors
         return _refused(problem, LIBXC_SWITCH, LIBXC_REASON, features=features, refused=hybrid, floor=floor)
     return None
 
 
-def correction_refusal(problem, *, features: bool) -> str | None:
+def correction_refusal(problem, *, features: bool, feature_floors: bool = True) -> str | None:
     """The refusal of LDA+U or of the TS correction by the route of the Gamma sectors, or ``None``.
 
     LDA+U stays refused with a hybrid, and for a spin-polarized cell under ``PARSEC_LDAU_SPIN_SECTORS=off`` (the
@@ -420,7 +437,9 @@ def correction_refusal(problem, *, features: bool) -> str | None:
     (:data:`LDAU_SWITCH`, from 2^26 grid points x states under ``auto``) takes the unpolarized one.  TS of a
     spin-polarized cell takes the spin sectors only under ``on``: under ``auto`` it keeps the 1x1x1 k-point driver,
     which was faster (Si216 spin PBE + TS, 72^3 x 502, four A100, first runs, in both orders: SCF 27.3 -> 39.8 s and
-    27.1 -> 40.2 s, process wall 46.9 -> 50.5 s and 46.1 -> 51.3 s, the same energy).
+    27.1 -> 40.2 s, process wall 46.9 -> 50.5 s and 46.1 -> 51.3 s, the same energy).  ``feature_floors`` false:
+    ``auto`` of LDA+U and TS applies no floor of its own (a cell in the frame of its grid indices,
+    ``driver._frame_feature_refusal``: the floor of the cell decides).
     """
 
     scf = problem.scf
@@ -428,7 +447,9 @@ def correction_refusal(problem, *, features: bool) -> str | None:
     spin = bool(getattr(scf, "spin_polarized", False))
     if _has_hubbard(problem):
         spin_refused = spin and ldau_spin_sector_setting() == "off"
-        found = _refused(problem, LDAU_SWITCH, LDAU_REASON, features=features, refused=hybrid or spin_refused)
+        found = _refused(
+            problem, LDAU_SWITCH, LDAU_REASON, features=features, refused=hybrid or spin_refused, floor=feature_floors
+        )
         if found is not None:
             return found
     if getattr(scf, "van_der_waals", False):
@@ -439,6 +460,7 @@ def correction_refusal(problem, *, features: bool) -> str | None:
             features=features,
             refused=hybrid,
             auto_refusal="a spin-polarized cell, which keeps the 1x1x1 k-point driver," if spin else None,
+            floor=feature_floors,
         )
     return None
 

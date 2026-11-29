@@ -68,6 +68,7 @@ from ..Hartree import (
 from ..Hartree.variational import electrostatic_hartree, tail_charges, variational_hartree_for
 from ..Laplacian import build_negative_laplacian
 from ..Mixer import make_mixer, potential_residual_metrics, preconditioned_mixer
+from ..Mixer.ldos_preconditioner import refresh_ldos
 from .state_extension import MultipletCloser, working_levels
 from ..Occupations import (
     check_fixed_occupations,
@@ -104,6 +105,7 @@ from ..models import (
     SinglePointInput,
     SinglePointResult,
 )
+from ..Eigensolvers.filter_plan import plan_level
 from .filter_degree import LaterFilterDegree
 from ..V_xc.nuclear_gradient import with_correction
 from ..V_xc import (
@@ -1932,7 +1934,7 @@ def iteration_eigensolver_fields(counts, next_tolerance: float | None) -> dict:
 
 
 def solver_option_fields(
-    eigensolver_settings, tolerance: float, filter_degree: int | None = None
+    eigensolver_settings, tolerance: float, filter_degree: int | None = None, occupied_level: float | None = None
 ) -> tuple[dict, dict, dict]:
     """The options of the PARSEC 1.5 round for one SCF step's eigensolvers.
 
@@ -1948,6 +1950,9 @@ def solver_option_fields(
     ``Bounds_Method``/``Bounds_Iter``: ``max(filter_degree/2, Bounds_Iter)``
     Lanczos steps, ``filter_degree`` being the SUBSPACE degree of the step,
     as ``solver%polym`` in ``chebff.f90z``/``subspace.f90z`` of 1.5).
+    ``occupied_level`` (the highest occupied level of the step before) goes to
+    the SUBSPACE settings under ``PARSEC_FILTER_DEGREE_PLAN=rate`` only
+    (:func:`parsec_python.Eigensolvers.filter_plan.plan_level`).
     """
 
     chebff: dict = {}
@@ -1978,6 +1983,7 @@ def solver_option_fields(
         subspace["lower_bound_rule"] = lower_rule
     if getattr(eigensolver_settings, "scaled_subspace_filter", False):
         subspace["scaled_filter"] = True
+    subspace.update(plan_level(occupied_level))
     return chebff, chebdav, subspace
 
 
@@ -1987,19 +1993,23 @@ def eigval_settings_for(
     *,
     tolerance: float | None = None,
     neighbors: np.ndarray | None = None,
+    occupied_level: float | None = None,
 ) -> EigvalSettings:
     """Assemble the eigensolver policy of one SCF iteration.
 
     ``filter_degree`` is the present later-SCF SUBSPACE degree, which the
     SCF loop lowers near convergence; ``tolerance`` replaces
     ``Diag_Tolerance`` for ``Dynamic_Diag_Tol``; ``neighbors`` serves
-    DIAGLA's preconditioner.  Everything else comes from the input.
+    DIAGLA's preconditioner; ``occupied_level`` is the highest occupied level
+    of the step before (:meth:`.filter_degree.LaterFilterDegree.note_levels`,
+    read under ``PARSEC_FILTER_DEGREE_PLAN=rate`` only).  Everything else
+    comes from the input.
     """
 
     if tolerance is None:
         tolerance = eigensolver_settings.tolerance
     chebff_options, chebdav_options, subspace_options = solver_option_fields(
-        eigensolver_settings, tolerance, filter_degree
+        eigensolver_settings, tolerance, filter_degree, occupied_level
     )
     return EigvalSettings(
         **iterative_solver_fields(eigensolver_settings, tolerance, neighbors),
@@ -2529,6 +2539,7 @@ def run_scf(
             filter_degree if first_degree is None else max(filter_degree, int(first_degree)),
             tolerance=diagonalization_tolerance,
             neighbors=neighbors,
+            occupied_level=degree_schedule.occupied_level,
         )
         # This is the Hamiltonian assembly/handoff point.  The lightweight
         # object combines the current mixed V_in with the static kinetic and
@@ -2728,6 +2739,25 @@ def run_scf(
                     else symmetrize_density(tau, density_symmetry, system.grid.volume_element)
                 )
                 meta.symmetrize_gradient(0, density_symmetry)
+        if not refining:
+            # Mixing_Preconditioner: ldos (Mixer/ldos_preconditioner.py): the LDOS at the Fermi level, the
+            # density of the states with the LDOS weights in place of their occupations.
+            def ldos_fields(target):
+                ldos_weights = target.state_weights(eigenvalues, fermi_level, state_weights, multiply=True)
+                if ldos_weights is None:
+                    return [None]
+                field = build_orbital_density(wavefunctions, ldos_weights, system.grid.volume_element)
+                if density_symmetry is not None:
+                    # (Symmetrize_Charge_Density: the group average, as for the density)
+                    own = getattr(density_symmetry, "symmetrize_density", None)
+                    field, _ = (
+                        own(field, system.grid.volume_element)
+                        if callable(own)
+                        else symmetrize_density(field, density_symmetry, system.grid.volume_element)
+                    )
+                return [field]
+
+            refresh_ldos(mixer, ldos_fields)
         occupations_density_seconds = (
             time.perf_counter() - occupations_density_start
         )
@@ -2854,6 +2884,8 @@ def run_scf(
         filter_degree = degree_schedule.after_iteration(
             iteration, approach_residual, settings.approach_criterion, settings.degree_decrease_after
         )
+        # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py): the occupied level the next filter's plan reads
+        degree_schedule.note_levels(eigenvalues, occupation_result.occupations)
         # The strict inequality is PARSEC's fixed-point stop rule.  Energy,
         # Hartree, and eigenpair residuals remain diagnostics only.
         if iteration == 1:

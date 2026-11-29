@@ -271,6 +271,35 @@ Currently supported:
     `Grid.kpoints.mesh_preserving_operations`,
     `Grid.kpoints.stencil_preserving_operations`; README "Irreducible k-points on
     the default routines").
+  - generalized regular k-point grids, beyond PARSEC 1.5 (`Kpoint_Method:
+    generalized`, `Kpoint_Min_Distance` a length, `Kpoint_Include_Gamma` `auto`
+    (default), `true` for Gamma-centred grids only or `false` for shifted ones;
+    [Input/generalized_kpoints.py](Input/generalized_kpoints.py),
+    [Grid/generalized_kgrid.py](Grid/generalized_kgrid.py)): the input gives the
+    minimum periodic distance of the Born-von Karman superlattice instead of the
+    counts of a mesh, and the run takes, among the grids whose superlattice keeps
+    the operations it reduces k-points by (any integer superlattice in Hermite
+    normal form, not only the diagonal one of `Monkhorst_Pack_Grid`, Gamma-centred
+    or shifted by half a generating vector), the one with the fewest irreducible
+    points (Wisesa, McGill, Mueller, Phys. Rev. B 93, 155109 (2016); the search of
+    Wang et al., Comput. Mater. Sci. 187, 110100 (2021); ties go to the longer
+    effective distance, the shortest superlattice vector whose orbit under the
+    crystal's point group keeps a nonzero sum of the shift's phases (Moreno and
+    Soler, Phys. Rev. B 45, 13891 (1992)), then to the longer shortest vector and
+    to more points).  A single point of scalar or collinear-spin
+    orbitals of a bulk cell runs the irreducible points with the weights of their
+    orbits and the density averaged over the operations (the default routines'
+    operations that keep their grid and its finite-difference operators, as their
+    `Monkhorst_Pack_Shift` wedge; the space group on the Fortran-derived
+    routines); forces, moving atoms, spinors, slabs and wires, `Create_DOS` and
+    `Output_GW` run every point of the grid of the fewest points (forces of the
+    default routines as its time-reversal pairs); a hybrid functional is refused
+    (its exchange needs the points of a Monkhorst-Pack mesh).  parsec.out names
+    the grid (points, irreducible points, distance, shift, superlattice) and the
+    `Kpoint_Superlattice` and `Kpoint_Superlattice_Shift` blocks that take it
+    again (the grid follows the structure's symmetry: displaced structures and
+    restarts share one grid through them).  No other input changes its
+    sampling.
   - in every SCF driver (cluster, Gamma, k-points, periodic spin, spin-orbit,
     non-collinear): `Dynamic_Diag_Tol` (off with `Restart_Run`, as PARSEC),
     `Save_Intermediate_Charge_Density` / `Save_Intermediate_Eigenvalues`
@@ -299,8 +328,10 @@ Not currently supported as production physics:
 - forces, relaxation and molecular dynamics of the perturbative spin-orbit correction (`SO_PSP` without `SO_from_scratch`),
   of spin-polarized periodic cells with k-points on Andrew Grieder's routines (such an input runs on the Fortran-derived
   routines by itself, with a warning), of spin-polarized periodic cells and spin-orbit or non-collinear inputs on
-  the accelerated path (`main.py` hands them to the readable solver), and of periodic cells and non-collinear inputs on
-  several nodes (`--mpi`);
+  the accelerated path (`main.py` hands them to the readable solver), and on several nodes (`--mpi`) of scalar
+  periodic cells at the Gamma point alone, of spin-polarized cells, of periodic hybrids and of isolated non-collinear
+  inputs (the scalar k-point SCF and the spin-orbit and non-collinear cells, at Gamma too, sum theirs on the ranks of
+  the k-point pools, `PARSEC_MPI_SPINOR_POOLS`; the forces of a bulk cell at Gamma run on the MPI full-SCF runner);
 - hybrid functionals of wires and of periodic cells on several nodes (`--mpi`), Energy_Refinement
   on several nodes, meta-GGA functionals on several nodes (`--mpi`), meta-GGA hybrids of periodic cells,
   meta-GGAs with spin-orbit coupling, non-collinear magnetism or `Restart_Run`, libxc functionals with
@@ -641,6 +672,15 @@ hybrid multisecant mixers of `msecant1-3.f90`, with `Mixing_Group_Size`,
 `Mixing_EN_Like`, `Mixing_Restart_Factor`, `Mixing_Memory_Expand_Factor` and
 `Mixing_Preferred_Type`).  The safeguard belongs to the Anderson mixer only.
 
+Opt-in schemes of the mixers from the literature are environment switches (rows in the switch table of
+`acceleration/README.md`; every value off by default and refused before the SCF where unknown):
+`PARSEC_ANDERSON_PERIOD` (periodic Pulay: the Anderson extrapolation every `k`-th iteration only),
+`PARSEC_ANDERSON_DEPTH=adaptive` (an adaptive history depth), `PARSEC_MAGNETIZATION_MIXING` (a mixing parameter of
+the magnetization of its own, `s x Mixing_Param`, for spin and non-collinear loops),
+`PARSEC_MAGNETIZATION_ROTATION_MIXING` (the rotation of a non-collinear field) and
+`PARSEC_MIXING_STALL=magnetization` (that parameter only from the iteration where a loop stalls).  None changes a
+fixed point; each changes the path to it, and a magnetic loop can end in another state.
+
 ### Bulk cells: the SUBSPACE lower bound
 
 The later-SCF Chebyshev filter (SUBSPACE) damps the unwanted interval `[l, u]`.  PARSEC's rule, this code's
@@ -700,34 +740,86 @@ rules (`Subspace_Lower_Bound`: 10 iterations each at 216 and 512 atoms, smart 10
 spin-polarized SCAN Si2 cell with two k-points: 25 each, where the smart rule needed 54 against 28 with the offset).
 Bulk cells keep the smart rule.
 
-### Kerker preconditioner of the mixing (periodic cells)
+### Preconditioners of the mixing (Kerker, LDOS)
 
-`Mixing_Preconditioner: kerker` (PARSEC.py; Fortran PARSEC has no preconditioner of its mixers) filters the
-potential residual `R = V_out - V_in` of a 3-D periodic cell in G-space before the mixer of `Mixing_Method` sees it
-(`Mixer/preconditioner.py`):
+`Mixing_Preconditioner: kerker` and `ldos` (PARSEC.py; Fortran PARSEC has no preconditioner of its mixers) change the
+potential residual `R = V_out - V_in` before the mixer of `Mixing_Method` sees it (`Mixer/preconditioner.py`,
+`Mixer/ldos_preconditioner.py`):
 
 ```text
-R -> P R,   P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2) for G != 0,   P(0) = 1
-Mixing_Preconditioner: kerker        # auto (default) = none here; none
+kerker:  R -> P R,   P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2) for G != 0,   P(0) = 1
+ldos:    R -> (1 - v_c chi0)^-1 R,   chi0 x = -D x + D <D, x>/<D, 1>,   D(r) = sum_i w_i f_i (1 - f_i)/s |psi_i(r)|^2
+Mixing_Preconditioner: kerker        # auto (default) = none; none; ldos
 Kerker_Wavevector: 1.0               # q0, bohr^-1 (or ang^-1), default 1.0
 Kerker_Dielectric_Constant: 5.7      # eps, default infinite (Kerker's G^2/(G^2 + q0^2))
 ```
 
 The linear response of the output potential gives `R = -eps e` for an input error `e` (`eps = 1 - (v_H + f_xc)
-chi0` acting on potentials), so the ideal step is `eps^-1 R`; Kerker's `P` is `eps^-1` of Thomas-Fermi screening
-(a metal), the finite `eps` the model of an insulator whose `eps(G -> 0)` is its dielectric constant.  The mean of
-`V_in` is a gauge of the periodic cell (it shifts every eigenvalue and changes neither the density nor the energy),
-so the mean of the residual passes unchanged.  The mixer works on the preconditioned fixed-point problem `P R = 0`
-(left preconditioning; `P` is invertible, so the converged potential is that of the run without it), and the SCF
-test still reads `R` itself.  Two spin channels have the charge part of their residual filtered.  Oblique cells go
-through the reciprocal metric.  Clusters, wires and slabs are refused, as are meta-GGAs, hybrids, spin-orbit
-coupling, non-collinear magnetism and FDET (untested there).  The FFT runs with NumPy on the host fields of the
-mixer (CuPy for device arrays).  Measured on bulk diamond (one A100): with PARSEC's SUBSPACE bound the energy at
+chi0` acting on potentials), so the ideal step is `eps^-1 R`.  Kerker's `P` is `eps^-1` of Thomas-Fermi screening
+(a metal) everywhere, the finite `eps` the model of an insulator whose `eps(G -> 0)` is its dielectric constant.  The
+LDOS preconditioner of M. F. Herbst and A. Levitt (J. Phys.: Condens. Matter 33, 085503 (2021), DFTK's default)
+takes `chi0` from the local density of states `D` at the Fermi level of the run's own orbitals (spin degeneracy,
+k-point weights and the partners of weighted sector states included, the group average of the density applied) and
+the Hartree kernel `v_c = 8 pi/G^2`: vacuum and gapped regions, where `D` vanishes, keep the identity, a metal gets a
+Kerker-like filter with its own screening, and there is no parameter.  The step is solved as `x = R + u`, `(1 - v_c
+chi0) u = v_c chi0 R`, by GMRES (relative tolerance 1e-6, at most 20 Krylov vectors; DFTK stops at 1e-2, which
+loses the strongly screened modes: their step is far smaller than their residual and the right-hand side far larger,
+so a loose solve leaves an error larger than the step, and an Al(001) slab took 104 iterations instead of 39; some 10
+Krylov vectors per SCF step and 0.4 to 1.2 s per run were measured); two spin channels with one Fermi level take the
+same correction `u` of the total density (the magnetization residual passes).  The weights `f(1 - f)/s` are Fermi-Dirac occupations
+at the width `s = max(kT, min(100 kT, 0.2 Ry))` of `Fermi_Temp` (DFTK's rule; `PARSEC_LDOS_TEMPERATURE` sets it in
+Kelvin) for the electron count of the SCF occupations, so that a gap wide against `s` keeps `D` near 0 wherever the
+SCF placed its Fermi level; at `Fermi_Temp` 0 and with `occup.in` the step is the identity.  Both run on the index box
+of the grid by FFT, on the device where CuPy finds one (`PARSEC_LDOS_DEVICE`): a 3-D cell exactly; a slab, wire or
+cluster periodic through the vacuum of its box, the Kerker filter as the real-space form `(-lap + q0^2)^-1 (-lap)` of
+Kumar, Xu and Suryanarayana (Chem. Phys. Lett. 739, 136983 (2020)) with periodic vacuum, and the Coulomb kernel of
+the LDOS step with the dipole term of the isolated slab (and of a cluster in a cubic box) added.
+
+The mean of `V_in` is a gauge (it shifts every eigenvalue and changes neither the density nor the energy), so the
+mean of the residual passes unchanged.  The mixer works on the preconditioned fixed-point problem `P R = 0` (left
+preconditioning; both steps are invertible, so the converged potential is that of the run without them), and the
+SCF test still reads `R` itself.  Two spin channels have the charge part of their residual filtered.  Oblique cells
+go through the reciprocal metric.  Meta-GGAs, hybrids, spin-orbit coupling, non-collinear magnetism and FDET are
+refused (untested there), and so is the LDOS step on the MPI full-SCF route of clusters and Gamma-point cells (its
+density builder gives one density per solve); `--mpi` with k-points takes it (Al + vacuum cell on two ranks: 16
+iterations as in one process, the energy within 2e-11 Ry).  Measured on bulk diamond (one A100): with PARSEC's SUBSPACE bound the energy at
 iteration k is the same for every mixer and the iteration count follows the eigensolver; with `Smart_Subspace` the
 plain Anderson mixer takes 8, 10 and 16 iterations for 64, 216 and 512 atoms, Kerker's form (q0 = 1 bohr^-1) 10, 14
 and 27 (it damps the long wavelengths of an insulator too much), the dielectric form (q0 = 1, eps = 5.7) 9, 9 and 11
 (512 atoms: 16.6 s instead of 19.2 s, but it stops 0.0014 mRy/atom above the converged energy, the plain mixer
-0.00001).  The preconditioner therefore stays opt-in.
+0.00001).
+
+First runs on one A100 each (CA, Anderson 0.3, criterion 1e-6 Ry; iterations, in brackets where the weighted SRE
+first fell below the default 2e-4; the converged energies of a case agree within 3e-7 Ry):
+
+| system | none | kerker | ldos |
+|---|---|---|---|
+| fcc Al 256 atoms, Gamma, 500 K | 60 (30), 26.8 s | 31 (7), 20.5 s | 29 (7), 22.9 s |
+| Al 1x1x6 cubes (45.9 bohr), 4x4x1, 500 K | 14 (3) | 9 (4) | 10 (4) |
+| Al 1x1x12 / 1x1x24 cubes (91.8 / 183.6 bohr, atoms shaken by 0.03 bohr), 4x4x1, 500 K | diverge (SRE 6e2, 7e2 at 150) | 15 (7) / 14 (9) | 12 (7) / 14 (9) |
+| 10 Al(001) layers + 10 of vacuum, 3-D cell, 6x6x1 | 26 (14) | 97 (54) | 16 (10) |
+| Al(001) slab, 13 layers, 6x6x1, h 0.5 (the Fortran-derived routines, the default of a slab) | 34 (21) | 86 (50) | 39 (19) |
+| the same slab as the default routines' slab (`Use_Fortran_Routines: .false.`, h 0.42) | 86 (60), 112.7 s | 150 (78) | 28 (14), 58.0 s |
+| Cu(001) / Au(001) slab, 7 layers, 6x6x1 | 20 (14) / 18 (12) | 36 / 37 | 30 (17) / 19 (13) |
+| Al(001) 5 layers on NaCl(001) 4 layers, 4x4x1 | 16 (10) | 36 (25) | 25 (12) |
+| Al55 / Na55 / Au13 clusters, 500 K | 39 (24) / 30 (16) / 18 (10) | 50 / 59 / 27 | 20 (14) / 26 (15) / 23 (15) |
+| Si8 3x3x3, Si64 Gamma, 80 K | 11 (4), 19 (12) | - | 11 (6), 24 (17) |
+| benzene, h-BN slab, 80 K; Si28H36 500 K | 16, 14; 22 (12) | -, 31; - | 16, 14; 23 (13) |
+
+Kerker's filter damps the vacuum of a slab or a cluster too (as reported for DFTK's aluminium + vacuum) and helps only
+the bulk cells without vacuum (the long and the large ones).  The LDOS step converges the long Al cells, which diverge
+without a preconditioner (charge sloshing along the cell), as Kerker's filter does, cuts the iterations by 38 to 67 %
+on the large metal cell, the metal with vacuum in a 3-D cell, the default routines' slab and Al55, keeps molecules,
+wide-gap cells and the Al and Au slabs of the Fortran-derived routines about as they are, and is slower on the Cu
+slab, the Al/NaCl stack, Au13 and Si64.  Its own cost (the LDOS of the states, one more density, and the GMRES FFTs, 6
+to 14 Krylov vectors) adds 20 to 65 % to a later SCF step and 0.3 to 0.9 s to the first, so that the wall time of the
+first run falls only where the iterations fall by much (Al256 26.8 -> 22.9 s, the default routines' slab 112.7 -> 58.0
+s, whereas Al55 takes 12.2 s for 20 iterations against 10.1 s for 39).  Of the magnetic SCFs that stall with the
+default mixing (Max_Iter 300), the LDOS step converges the Fe2 cube at 2e-4 (83 iterations; without it none) and at
+1e-6 (96 against 220, the same state), Fe16 with LDA+U at 2e-4 (156) and Ni4 at 2e-4 (213 against 244), but not CoO8
+(85 without it) nor the Fe atom (which a GMRES tolerance of 1e-2 had converged); spin channels of a metal take it as
+the unpolarized loop (Al55 with two channels 109 -> 35 iterations, the Al + vacuum cell 27 -> 17).  Both
+preconditioners therefore stay opt-in.
 
 ### Energy refinement by a hybrid functional
 
@@ -905,6 +997,9 @@ the input sets them).
    (`PARSEC_FOCK_SPIN_STABILITY=auto`; an H3 chain with Hartree-Fock at
    6000 K: the symmetric state 0.21 Ry above the doublet the test reaches; a
    stable Na4 cluster with PBE0 at 3000 K: three outer iterations more).
+   Cells on meshes of several k-points are tested only under the opt-in
+   `PARSEC_FOCK_SPIN_STABILITY_MESH=auto` (their levels counted with the
+   weights of the k-points).
 5. **Fock-loop controls** (where the loop goes is set by `Exx_Tolerance`
    and `Convergence_Criterion`; these keywords set how it gets there, see
    [SCF/fock_controls.py](SCF/fock_controls.py) and
@@ -1017,6 +1112,17 @@ the weighted kernel. `Exx_Pair_Solver: cg` uses the conjugate gradients of
 the Hartree solver on the domain itself, with the multipole (sphere) or
 direct (box) boundary of each pair density and the boundary harmonics
 formed once.
+
+**Interpolated pair densities (opt-in).** With `PARSEC_FOCK_ISDF=on` (or
+a number of points per electron) the device Fock loop of one process
+interpolates the pair densities through grid points chosen by a weighted
+K-means instead of solving each pair (interpolative separable density
+fitting; Hu, Lin and Yang, J. Chem. Theory Comput. 13, 5420 (2017); Dong,
+Hu and Lin, J. Chem. Theory Comput. 14, 1311 (2018)): one solve per point
+instead of one per pair, and the results move by the interpolation error.
+What it changes and where it pays: the row of the switch in
+[acceleration/README.md](acceleration/README.md) and its section "Hybrid
+functionals".
 
 ### Command lines and GPUs
 

@@ -64,9 +64,12 @@ with weights (``PARSEC_ORBITAL_GROUP_HYBRID=auto``, :class:`WeightedExchange`)
 hold one partner of some degenerate levels.  The density matrix of their
 weighted, ``G``-averaged density is ``sum_s (o_s/[G:H]) sum_c F_cs F_cs^T``
 (``o_s`` the occupation times the weight, ``F_cs(r) = phi_s(c r)`` for the
-right coset representatives ``c``, :mod:`..Symmetry.exchange_partners`); a
-sector whose levels have all their partners among the solved states takes
-``o_s phi_s phi_s^T`` instead.  The coset images are blocks of their own
+right coset representatives ``c``, :mod:`..Symmetry.exchange_partners`), for
+every solved sector (``PARSEC_WEIGHTED_EXCHANGE_IMAGES=on``, and ``auto`` for a
+periodic cell: the average over ``G`` of ``o_s phi_s phi_s^T`` for any state of
+the sector); under ``off`` (``auto`` for a cluster) a sector whose levels have
+all their partners among the solved states takes ``o_s phi_s phi_s^T`` instead,
+which is that average for pure partners only.  The coset images are blocks of their own
 (:class:`ImageExpansion`): partners of every target (tiles of kind
 ``image``, the ``W`` of the target only), never targets, since ``K``
 commutes with ``G`` and ``W`` of a solved state lies in its sector.  Their
@@ -481,6 +484,12 @@ class WeightedExchange:
 
         self.reduction = reduction
         self.partners = exchange_partners(reduction)
+        # PARSEC_WEIGHTED_EXCHANGE_IMAGES: every sector through the coset images of its states (exact for any sector
+        # states) under on, and under auto for the weighted sectors of a periodic cell; the self form of the sectors
+        # whose representations are complete under off, and under auto for a cluster, as before
+        setting = weighted_exchange_images_setting()
+        periodic = hasattr(getattr(reduction, "grid", None), "cell")
+        self.every_image = setting == "on" or (setting == "auto" and periodic)
         self._images: dict = {}
         self._lock = Lock()
 
@@ -488,7 +497,7 @@ class WeightedExchange:
         return float(self.partners.weights[int(representation)])
 
     def stands_for_images(self, representation: int) -> bool:
-        return bool(self.partners.images[int(representation)])
+        return self.every_image or bool(self.partners.images[int(representation)])
 
     def image_expansion(self, representation: int, expansion: SectorExpansion, coset: int) -> ImageExpansion:
         key = (int(representation), int(coset))
@@ -551,6 +560,32 @@ class WeightedExchange:
 #: the plan of the group takes them (its exchange through the coset images of the weighted states,
 #: :class:`WeightedExchange`); ``off``: a hybrid keeps the abelian group, as before.
 WEIGHTED_HYBRID_SWITCH = "PARSEC_ORBITAL_GROUP_HYBRID"
+
+#: The form of the solved sectors in the exchange of weighted sectors (:class:`WeightedExchange`).
+WEIGHTED_EXCHANGE_IMAGES_SWITCH = "PARSEC_WEIGHTED_EXCHANGE_IMAGES"
+
+
+def weighted_exchange_images_setting() -> str:
+    """``PARSEC_WEIGHTED_EXCHANGE_IMAGES``: ``auto`` (default, since 2026-11-28), ``on`` or ``off``.
+
+    ``on``: every solved sector of weighted sectors enters the exchange through the coset images of its states,
+    ``(o_s/[G:H]) sum_c F_cs F_cs^T``, the average over ``G`` of ``o_s phi_s phi_s^T`` for any state of the sector, so
+    the operator and ``E_x`` of an SCF step are those of the weighted, ``G``-averaged density matrix of its states.
+    ``off``: a sector whose representations have all their partners among the solved states takes ``o_s phi_s
+    phi_s^T`` (the "self" form, :mod:`..Symmetry.exchange_partners`), as before: the same density matrix only where
+    the states are pure partners of their levels, the converged eigenstates; for the states of an SCF step that mix
+    representations of one sector it is not invariant under ``G``, which puts an error of first order in that mixing
+    into the estimated exchange error of the Fock loop (measured: it turns negative, about -1e-9 to -1e-8 Ry, and the
+    one-sided stop test ends the loop early, its energy some 1e-9 to 1e-8 Ry from the exact one).  ``auto``: ``on``
+    for the weighted sectors of a periodic cell (``PARSEC_ORBITAL_GROUP_HYBRID_CELL``, whose builds combine the images
+    of a state onto the columns they span, :func:`compressed_images`), ``off`` for a cluster, whose images take more
+    pair solves than its abelian sectors (bit for bit as before).  A wrong value is refused when the device exchange
+    is set up (:func:`parsec_python.acceleration.SCF.hybrid.device_exchange_for`)."""
+
+    value = os.environ.get(WEIGHTED_EXCHANGE_IMAGES_SWITCH, "auto").strip().lower() or "auto"
+    if value not in {"auto", "on", "off"}:
+        raise ValueError(f"{WEIGHTED_EXCHANGE_IMAGES_SWITCH} must be auto, on or off, not {value!r}")
+    return value
 
 
 def weighted_hybrid_enabled() -> bool:
@@ -1087,6 +1122,7 @@ def planned_exchange_bytes(
     channels: int,
     batch_size: int,
     parity: dict | None = None,
+    pair_tiles: bool = True,
 ) -> dict[int, int]:
     """Device bytes the exchange of a hybrid keeps or takes beside the orbitals, by device.
 
@@ -1104,6 +1140,12 @@ def planned_exchange_bytes(
     ``parity`` (:func:`planned_parity`) plans the path of the parity classes
     instead: the class plans, the coset maps (32 bytes per grid point in all)
     and the tile of :func:`parity_tile_bytes`.
+
+    ``pair_tiles=False`` plans the exchange of interpolated pair densities
+    (``PARSEC_FOCK_ISDF``, which forms no pair tiles): ``xi``, the expansions
+    and plans stay, a tile keeps the densities and the solve of a batch but
+    not the two blocks and their ``W`` (the build of the interpolation is
+    :func:`.exchange_isdf.isdf_planned_bytes`).
 
     The pooled block of the sector orbitals of a periodic cell
     (``PARSEC_CUPY_EXCHANGE_POOL``, :func:`pooled_exchange_bytes`) is not
@@ -1124,7 +1166,8 @@ def planned_exchange_bytes(
     kind = "screened" if screened else "coulomb"
     if parity is None:
         plan = _PLAN_BYTES_PER_BOX_POINT[kind] * int(box_points)
-        work = 8 * int(batch_size) * (_TILE_ARRAYS * int(full_size) + _WORK_PER_DENSITY * int(box_points))
+        work = 8 * int(batch_size) * ((_TILE_ARRAYS * int(full_size) if pair_tiles else 0)
+                                      + _WORK_PER_DENSITY * int(box_points))
         expansions = 32 * int(full_size) * sum(1 for key in sector_rows if key is not None)
     else:
         box = int(parity["box_points"])
@@ -1139,6 +1182,8 @@ def planned_exchange_bytes(
             batch_size=int(batch_size),
             densities_per_solve=parity_densities_per_solve(int(batch_size), box, octant_box, cosets),
         )
+        if not pair_tiles:
+            work -= 8 * 4 * cosets * int(parity["octant_points"]) * int(batch_size)
         expansions = 32 * int(full_size)
     for device in devices:
         counts[int(device)] = counts.get(int(device), 0) + plan + work + expansions
@@ -2480,8 +2525,73 @@ def pooled_exchange_applies(orbitals: ChannelOrbitals, solvers) -> bool:
 POOL_MEMORY_MARGIN = 0.02
 
 
-def _whole_channel(orbitals: ChannelOrbitals, device: int, vectors) -> ChannelOrbitals:
-    """The channel of the pooled block: one full-grid sector of every state, ``vectors`` on ``device``."""
+def _image_columns(orbitals: ChannelOrbitals) -> list[tuple[int, np.ndarray]]:
+    """``(image, positions)`` of the occupied columns of every coset image of weighted sectors (none otherwise)."""
+
+    if not orbitals.images:
+        return []
+    partner = orbitals.partner_occupations()
+    threshold = exchange_occupation_threshold()
+    found = []
+    for number, image in enumerate(orbitals.images):
+        occupied = np.flatnonzero(partner[image.states] > threshold)
+        if occupied.size:
+            found.append((number, occupied))
+    return found
+
+
+#: Eigenvalues of the overlap of the coset images of one state below this share of the largest are dropped
+#: (:func:`compressed_images`: the round-off of the images of an exact multiplet, which span fewer dimensions).
+IMAGE_RANK_TOLERANCE = 1.0e-14
+
+
+def compressed_images(cp, values, states: np.ndarray):
+    """The coset images of every state among the columns ``values`` (``states[j]`` the state of column ``j``), ``F``,
+    replaced by ``F V`` for the eigenvectors ``V`` of their overlap ``F^T F`` whose eigenvalues exceed
+    :data:`IMAGE_RANK_TOLERANCE` of the largest: ``F V V^T F^T = F F^T``, so the pair terms of the state's images, ``f F
+    F^T`` with the share ``f`` of the state, are those of the fewer columns.  The ``[G:H] - 1`` images of a state of a
+    ``d``-dimensional level span at most ``d`` dimensions (a weight-3 state of a diamond cell: three of five, a
+    one-dimensional level: one).  Used by the images of the weighted sectors of a cell (the translation classes and the
+    pooled block); one overlap of all the columns and one product with the block-diagonal ``V``.  ``(values,
+    states)`` of the kept columns, in the order of the states."""
+
+    states = np.asarray(states, dtype=np.int64)
+    width = int(states.size)
+    if width < 2 or np.unique(states).size == width:
+        return values, states
+    overlap = cp.asnumpy(values.T @ values)
+    order = np.argsort(states, kind="stable")
+    sorted_states = states[order]
+    starts = np.flatnonzero(np.concatenate(([True], sorted_states[1:] != sorted_states[:-1])))
+    ends = np.concatenate((starts[1:], [width]))
+    blocks, kept = [], []
+    for begin, end in zip(starts, ends):
+        columns = order[begin:end]
+        part = overlap[np.ix_(columns, columns)]
+        eigenvalues, vectors = np.linalg.eigh(0.5 * (part + part.T))
+        keep = eigenvalues > IMAGE_RANK_TOLERANCE * max(float(eigenvalues.max(initial=0.0)), 0.0)
+        if np.any(keep):
+            blocks.append((columns, vectors[:, keep]))
+            kept.append(np.full(int(np.count_nonzero(keep)), int(sorted_states[begin]), dtype=np.int64))
+    count = int(sum(vectors.shape[1] for _columns, vectors in blocks))
+    transform = np.zeros((width, count), dtype=np.float64)
+    column = 0
+    for columns, vectors in blocks:
+        transform[columns, column : column + vectors.shape[1]] = vectors
+        column += vectors.shape[1]
+    result = cp.asfortranarray(values @ cp.asarray(transform))
+    return result, (np.concatenate(kept) if kept else np.zeros(0, dtype=np.int64))
+
+
+def _whole_channel(
+    orbitals: ChannelOrbitals, device: int, vectors, image_vectors=None, image_states=None
+) -> ChannelOrbitals:
+    """The channel of the pooled block: one full-grid sector of every state, ``vectors`` on ``device``.
+
+    Weighted sectors (``orbitals.images``): the unfolded images of their occupied states, ``image_vectors``, are one
+    full-grid source block of their own (``images``), with the weights and shares of the states (``image_states``: the
+    state of each of its columns, where :func:`compressed_images` has combined them; else those of
+    :func:`_image_columns`)."""
 
     count = int(orbitals.state_count)
     whole = OrbitalSector(
@@ -2492,9 +2602,37 @@ def _whole_channel(orbitals: ChannelOrbitals, device: int, vectors) -> ChannelOr
         states=np.arange(count, dtype=np.int64),
         expansion=None,
     )
+    if orbitals.partner_counts is None:
+        return ChannelOrbitals(
+            (whole,), orbitals.occupations, float(orbitals.spin_weight), int(orbitals.full_size),
+            float(orbitals.volume_element),
+        )
+    columns = _image_columns(orbitals)
+    if image_states is not None:
+        states = np.asarray(image_states, dtype=np.int64)
+    else:
+        states = (
+            np.concatenate([np.asarray(orbitals.images[number].states[positions], dtype=np.int64)
+                            for number, positions in columns])
+            if columns
+            else np.zeros(0, dtype=np.int64)
+        )
+    images = (
+        OrbitalSector(
+            representation=None,
+            device=int(device),
+            vectors=image_vectors,
+            local=np.arange(states.size, dtype=np.int64),
+            states=states,
+            expansion=None,
+        ),
+    ) if states.size else ()
     return ChannelOrbitals(
         (whole,), orbitals.occupations, float(orbitals.spin_weight), int(orbitals.full_size),
         float(orbitals.volume_element),
+        partner_counts=orbitals.partner_counts,
+        pair_shares=orbitals.pair_shares,
+        images=images,
     )
 
 
@@ -2537,11 +2675,15 @@ def pooled_exchange_bytes(orbitals: ChannelOrbitals, solvers, devices, *, column
         fold = max(fold, 8 * count * (full + 3 * rows))
         if not sector.expansion.on_device(home):
             expansions += int(sector.expansion.device_bytes())
+    # the unfolded coset images of the occupied states of weighted sectors (sources only, no W)
+    images = 8 * full * int(sum(int(positions.size) for _number, positions in _image_columns(orbitals)))
     needed = {device: count for device, count in parts.items() if device != home}
     for device in builders:
         if device != home:
             needed[device] = needed.get(device, 0) + tile
-    needed[home] = block + expansions + max(unfold, block + tile + received, block + fold + parts.get(home, 0))
+    needed[home] = block + images + expansions + max(
+        unfold, block + tile + received, block + fold + parts.get(home, 0)
+    )
     return needed
 
 
@@ -2576,6 +2718,7 @@ def _pooled_orbitals(cp, orbitals: ChannelOrbitals, device: int) -> ChannelOrbit
     """The orbitals of every sector unfolded into one full-grid block on ``device`` (columns in state order)."""
 
     count = int(orbitals.state_count)
+    images = None
     with cp.cuda.Device(int(device)):
         full = cp.zeros((int(orbitals.full_size), count), dtype=cp.float64, order="F")
         for sector in orbitals.sectors:
@@ -2584,8 +2727,25 @@ def _pooled_orbitals(cp, orbitals: ChannelOrbitals, device: int) -> ChannelOrbit
             block = sector.full_columns(cp, np.arange(sector.local.size, dtype=np.int64))
             full[:, cp.asarray(sector.states)] = block
             del block
+        # Weighted sectors: the coset images of their occupied states, unfolded through the row maps of the cosets.
+        columns = _image_columns(orbitals)
+        width = int(sum(int(positions.size) for _number, positions in columns))
+        states = None
+        if width:
+            images = cp.empty((int(orbitals.full_size), width), dtype=cp.float64, order="F")
+            start = 0
+            for number, positions in columns:
+                block = orbitals.images[number].full_columns(cp, positions)
+                images[:, start : start + positions.size] = block
+                start += int(positions.size)
+                del block
+            states = np.concatenate(
+                [np.asarray(orbitals.images[number].states[positions], dtype=np.int64) for number, positions in columns]
+            )
+            # the images of each state on as few columns as they span (compressed_images)
+            images, states = compressed_images(cp, images, states)
         cp.cuda.get_current_stream().synchronize()
-    return _whole_channel(orbitals, device, full)
+    return _whole_channel(orbitals, device, full, images, states)
 
 
 def _apply_pooled_exchange(
@@ -2649,9 +2809,10 @@ def _apply_pooled_exchange(
         pooled=inner if keep else None,
     )
     if not keep:
-        # The full-grid W (inner.applied is known.pooled.applied where it completed one) and the unfolded orbitals.
+        # The full-grid W (inner.applied is known.pooled.applied where it completed one) and the unfolded orbitals
+        # (and the unfolded coset images of weighted sectors).
         inner.applied[:] = [None] * len(inner.applied)
-        for sector in pooled.sectors:
+        for sector in pooled.all_sources():
             sector.vectors = None
     return result
 

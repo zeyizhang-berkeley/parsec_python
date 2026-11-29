@@ -112,15 +112,19 @@ def _number_of_states(system: PreparedSinglePointSystem) -> int:
 
 
 def _eigval_settings(
-    system: PreparedSinglePointSystem, filter_degree: int, tolerance: float | None = None
+    system: PreparedSinglePointSystem,
+    filter_degree: int,
+    tolerance: float | None = None,
+    occupied_level: float | None = None,
 ) -> EigvalSettings:
     # ``tolerance`` replaces Diag_Tolerance (Dynamic_Diag_Tol); CHEBFF and
-    # SUBSPACE use none, ARPACK and DIAGLA do.
+    # SUBSPACE use none, ARPACK and DIAGLA do.  ``occupied_level``: the highest
+    # occupied level of the step before (PARSEC_FILTER_DEGREE_PLAN).
     eigensolver_settings = system.input.eigensolver
     if tolerance is None:
         tolerance = eigensolver_settings.tolerance
     chebff_options, chebdav_options, subspace_options = solver_option_fields(
-        eigensolver_settings, tolerance, filter_degree
+        eigensolver_settings, tolerance, filter_degree, occupied_level
     )
     if eigensolver_settings.method in ("arpack", "diagla"):
         # The complex ARPACK (znaupd) and zdiagla_diag paths.
@@ -366,6 +370,7 @@ def run_self_consistent_soc(
             system,
             first_iteration_degree(warm_start, filter_degree, iteration),
             diagonalization_tolerance if dynamic_tolerance else None,
+            degree_schedule.occupied_level,
         )
         used_potential = input_potential  # what enters this eigenproblem (the mixed one replaces it below)
 
@@ -483,6 +488,8 @@ def run_self_consistent_soc(
         filter_degree = degree_schedule.after_iteration(
             iteration, metrics.weighted, settings.approach_criterion, settings.degree_decrease_after
         )
+        # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py): the occupied level the next filter's plan reads
+        degree_schedule.note_levels(eigenvalues, occupations)
         if iteration_state_callback is not None:
             from .single_point import SpinorIterationFields
 

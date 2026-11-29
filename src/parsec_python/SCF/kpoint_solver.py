@@ -64,6 +64,13 @@ class KPointJob:
     # multicollinear frame of a non-collinear loop on the device of its XC), for the memory rules of the device
     # solvers; None: nothing counted.
     resident_device_bytes: dict | None = None
+    # Whether the tasks are two-component spinors of the whole grid (twice the grid points of ``problem_size`` as
+    # rows: the spin-orbit and non-collinear drivers), for the solvers of an MPI run.
+    spinor: bool = False
+    # Whether ``accumulate`` takes ``columns=`` (the indices of the columns of ``vectors`` among the states of the
+    # task), so that the ranks of the MPI k-point pools can each sum their columns of a part that is not a function
+    # of the occupations of those columns alone (the Kramers partners of the spinor sectors).
+    accumulate_by_columns: bool = False
 
 
 def task_states(job: "KPointJob", task: int) -> int:

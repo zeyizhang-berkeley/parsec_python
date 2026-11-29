@@ -21,6 +21,8 @@ loop of ``parsec.F90`` is that of the unpolarized case with these changes:
   channels (``totnrg.f90``).
 
 The first potentials come from the starting densities of
+:func:`spin_scf_start_densities` (``PARSEC_SPIN_SCF_START``): those of the
+collinear k-point loop (``PARSEC_SPIN_START``), or PARSEC 1.5's of
 :func:`parsec_python.SCF.single_point.initial_spin_densities`.
 
 The module also holds :func:`run_scf_spin_polarized`, the collinear
@@ -38,6 +40,7 @@ from typing import Callable, Union
 
 import numpy as np
 
+from .spin_residual import spin_loop_residual_metrics
 from ..Eigensolvers import (
     EigvalSettings,
     EigvalState,
@@ -52,6 +55,8 @@ from ..Mixer import (
     preconditioned_mixer,
     spin_potential_residual_metrics,
 )
+from ..Mixer.schemes import mixer_note, scheme_mixer
+from ..Mixer.ldos_preconditioner import refresh_ldos
 from ..Occupations import (
     density_from_orbitals,
     fermi_occupations,
@@ -916,6 +921,144 @@ def _late_flip_record(flip, *, switched: bool, iteration: int, lines):
     )
 
 
+#: PARSEC_SPIN_FLIP_LATE_CHECK=auto: a loop of the route whose best residual over this many iterations after its switch
+#: is still worse than at the switch has moved away from it; it runs again from its start as off, with the iterations
+#: it has left (the mixer starts again at the switch, so its first iterations may rise above the residual there).
+LATE_CHECK_AWAY_ITERATIONS = 10
+
+
+def _late_check_wanted() -> bool:
+    """``PARSEC_SPIN_FLIP_LATE_CHECK`` is ``auto`` (``acceleration.SCF.spin_flip.spin_flip_late_check_setting``)."""
+
+    from ..acceleration.SCF.spin_flip import spin_flip_late_check_setting
+
+    return spin_flip_late_check_setting() == "auto"
+
+
+class _LateFlipUnconfirmed(Exception):
+    """The test of a loop of ``PARSEC_SPIN_FLIP_SYMMETRY=late`` (``PARSEC_SPIN_FLIP_LATE_CHECK=auto``,
+    :func:`_late_flip_check`) did not confirm its state.  With ``start`` (the full-grid input potentials ``(up, down)``:
+    the converged state with the part the switch removed restored, ``hartree`` the last Hartree potential and
+    ``states`` the eigensolver states of the two channels) :func:`run_spin_scf` continues without the flip from it;
+    without (a loop that moved away from its switch) it runs the loop again from its start as off, for ``left``
+    iterations."""
+
+    def __init__(self, report, why: str, *, start, hartree, states, left=None) -> None:
+        super().__init__(why)
+        self.report = report
+        self.why = why
+        self.start = start
+        self.hartree = hartree
+        self.states = states
+        self.left = left
+
+
+def _late_check_lines(report) -> tuple[str, ...]:
+    """What :func:`_late_flip_check` measured, for the note of ``parsec.out``."""
+
+    return (
+        f"Rayleigh quotient {report.largest:.4f} of the SCF response along the part of the potentials the switch "
+        f"removed (grows from {report.bound:g}); the down channel solved at the converged potential first, its levels "
+        f"{report.first_deviation:.2e} Ry from the up channel's after {report.first_passes} passes (equal by the "
+        f"operation: how far its solve converged); {report.passes} passes of the down channel, {report.seconds:.2f} s",
+    )
+
+
+def _late_flip_check(report) -> str | None:
+    """Why the test of a converged loop of ``late`` (:func:`_flip_stability` with one probe along the part of the
+    potentials its switch removed) does not confirm the state, or ``None`` where it does: that part must not grow under
+    the SCF map of two solved channels (Rayleigh quotient of the response below ``FLIP_STABILITY_BOUND``).  The part is
+    what the iterations of ``off`` before the switch left of the perturbations that break the operation; they damp each
+    mode of the response at its own rate, so what is left is mostly the slowest modes, those of the largest
+    eigenvalues.  The levels of the down channel at the converged potential are not tested: on the route its
+    Hamiltonian is the image of the up channel's, so they differ only by how far its solve converged."""
+
+    if report.unstable:
+        return (
+            f"the part of the potentials that the switch removed grows under the SCF map of two solved channels "
+            f"(Rayleigh quotient {report.largest:.4f} of the response along it)"
+        )
+    return None
+
+
+#: The attributes of the chronological predictors of the Hartree solvers (the resident chain of the device, the native
+#: Poisson solver, the variational solves of a slab or cluster): what the solves of a stability probe must not move.
+_PREDICTOR_ATTRIBUTES = (
+    "history",
+    "_previous_rhs",
+    "_previous_previous_rhs",
+    "_previous_solution",
+    "_previous_previous_solution",
+    "chronological_prediction_calls",
+    "last_chronological_alpha",
+    "last_poisson",
+)
+
+
+def _predictor_snapshot(system) -> list:
+    """The predictor state of the Hartree solvers that ``system`` reaches: ``(object, {name: value})`` pairs whose
+    restoring (:func:`_restore_predictors`) makes the next SCF solve start as if no probe had been solved.
+
+    The walk starts from the system's ``hartree_solver`` (on a full-grid device cluster and on the native CPU backend a
+    closure over the solver), its variational solves, its ``backend`` (``poisson_solver``, ``native_poisson_solver``)
+    and the reference system, and goes through the attributes of the objects of this package and the cells of the
+    closures and bound methods it meets, five levels deep (as ``acceleration/SCF/full_grid_stability.py`` reaches the
+    predictors of its stability test)."""
+
+    found: list = []
+    seen: set[int] = set()
+    stack = [
+        (getattr(system, name, None), 0)
+        for name in ("hartree_solver", "hartree_variational", "backend", "reference")
+    ]
+    while stack:
+        item, depth = stack.pop()
+        if item is None or id(item) in seen or depth > 5 or isinstance(item, (np.ndarray, str, bytes, int, float)):
+            continue
+        seen.add(id(item))
+        bound = getattr(item, "__self__", None)
+        function = getattr(item, "__func__", item)
+        closure = getattr(function, "__closure__", None)
+        if bound is not None or closure is not None:
+            # (a solve written as a closure or a bound method: what it holds)
+            if bound is not None:
+                stack.append((bound, depth + 1))
+            for cell in closure or ():
+                try:
+                    stack.append((cell.cell_contents, depth + 1))
+                except ValueError:  # an empty cell
+                    pass
+            continue
+        module = getattr(type(item), "__module__", "") or ""
+        if not module.startswith("parsec_python"):
+            continue
+        state = getattr(item, "__dict__", None)
+        if not isinstance(state, dict):
+            continue
+        # (a list is kept with its elements: an append in place is undone in place)
+        kept = {
+            name: ((state[name], list(state[name])) if isinstance(state[name], list) else (state[name], None))
+            for name in _PREDICTOR_ATTRIBUTES
+            if name in state
+        }
+        if kept:
+            found.append((item, kept))
+        for value in state.values():
+            if callable(value) or getattr(type(value), "__module__", "").startswith("parsec_python"):
+                stack.append((value, depth + 1))
+    return found
+
+
+def _restore_predictors(snapshot) -> None:
+    """The predictor state of :func:`_predictor_snapshot` again (the same objects where nothing moved them)."""
+
+    for item, kept in snapshot:
+        for name, (value, elements) in kept.items():
+            if elements is not None:
+                value[:] = elements
+            setattr(item, name, value)
+
+
 def _mirrored_levels(base, base_labels, levels, labels) -> np.ndarray | None:
     """The levels of the up channel under the opposite perturbation, to first order: ``2 e0 - e`` sector by sector
     (``base`` and ``levels`` the down channel's levels at the converged and at the perturbed potential, ``labels``
@@ -939,7 +1082,19 @@ def _mirrored_levels(base, base_labels, levels, labels) -> np.ndarray | None:
     return mirrored
 
 
-def _flip_stability(
+def _flip_stability(system, flip, **keywords) -> FlipStabilityReport:
+    """:func:`_flip_stability_probes` with the chronological predictors of the Hartree solvers kept as the loop left
+    them (:func:`_predictor_snapshot`): the Hartree solves of the probes do not move the start of the next structure's
+    solves (a relaxation or dynamics run)."""
+
+    snapshot = _predictor_snapshot(system)
+    try:
+        return _flip_stability_probes(system, flip, **keywords)
+    finally:
+        _restore_predictors(snapshot)
+
+
+def _flip_stability_probes(
     system,
     flip,
     *,
@@ -957,9 +1112,14 @@ def _flip_stability(
     adapter,
     orbital_density_builder,
     volume_element: float,
+    start_vector=None,
+    steps: int = FLIP_STABILITY_STEPS,
+    down_state=None,
+    first_passes: int = FLIP_STABILITY_FIRST_PASSES,
 ) -> FlipStabilityReport:
     """The stability of the converged state of a flip loop against perturbations that break the operation
-    (``PARSEC_SPIN_FLIP_STABILITY=auto``).
+    (``PARSEC_SPIN_FLIP_STABILITY=auto``; with ``start_vector``, ``steps``, ``down_state`` and ``first_passes`` the
+    test of a loop of ``PARSEC_SPIN_FLIP_SYMMETRY=late``, :func:`_late_flip_check`).
 
     At a state of the route the down potential is the image of the up potential, ``d = g u``.  A perturbation
     ``(du, dd)`` breaks the operation where ``w = dd - g du`` is not zero; the SCF map ``(u, d) -> (U, D)`` commutes
@@ -1077,9 +1237,11 @@ def _flip_stability(
     # The down channel at the converged potential of the route: its levels are those of the up channel.
     base_down = flip.down_field(up_potential)
     restart = getattr(solve, "start_new_scf_loop", None)
-    state = restart() if callable(restart) else None
+    # (a device solver keeps the subspace of its last solve: under late that of the down channel at the switch;
+    # ``down_state`` is that subspace for a solver that keeps none)
+    state = restart() if callable(restart) else down_state
     first_started = time.perf_counter()
-    base = solve_down(base_down, state, None, FLIP_STABILITY_FIRST_PASSES)
+    base = solve_down(base_down, state, None, first_passes)
     first_passes, first_seconds = passes_total, time.perf_counter() - first_started
     state = base.state
     base_levels = np.asarray(base.eigenvalues, dtype=np.float64)
@@ -1105,12 +1267,16 @@ def _flip_stability(
         + 0.5 * moment / scale
         + 0.25 * rng.standard_normal(moment.shape) * total / max(float(np.max(np.abs(total), initial=0.0)), 1.0e-30)
     )
+    if start_vector is not None:
+        given = np.asarray(start_vector, dtype=np.float64).reshape(start.shape)
+        if float(dot(given, given)) > 0.0:
+            start = given
     basis = [start / np.sqrt(dot(start, start))]
-    hessenberg = np.zeros((FLIP_STABILITY_STEPS + 1, FLIP_STABILITY_STEPS), dtype=np.float64)
+    hessenberg = np.zeros((int(steps) + 1, int(steps)), dtype=np.float64)
     history: list[float] = []
     ritz = np.zeros(0)
     probes = 0
-    for step in range(FLIP_STABILITY_STEPS):
+    for step in range(int(steps)):
         direction = basis[step]
         size = FLIP_STABILITY_KICK / max(float(np.max(np.abs(direction), initial=0.0)), 1.0e-30)
         solution = solve_down(
@@ -1232,8 +1398,13 @@ def run_spin_scf(
     record = None
     taken: list[str] = []
     continuation = None
+    unconfirmed = None
     try:
         return _run_spin_loop(system, flip_taken=taken, **keywords)
+    except _LateFlipUnconfirmed as found:
+        # PARSEC_SPIN_FLIP_LATE_CHECK=auto: the state of a loop of late was not confirmed (only what the exception holds
+        # leaves this block)
+        unconfirmed = found.with_traceback(None)
     except _SpinFlipContinue as found:
         # PARSEC_SPIN_FLIP_CONTINUATION=auto: a start lies below the state of the route (only what the exception holds
         # leaves this block, not the frames of the flip loop)
@@ -1255,9 +1426,76 @@ def run_spin_scf(
             raise
         record = _spin_flip_guard_record(error)
         why = f"a test of the spin sectors failed in a flip loop after {error.stage} ({error.report.reason})"
+    if unconfirmed is not None and unconfirmed.start is None:
+        # (a loop of late that moved away from its switch: the loop of off from its start, for the iterations left)
+        from ..models import SpinSectorFallbackRecord
+
+        left = int(unconfirmed.left)
+        record = SpinSectorFallbackRecord(
+            stage="the SCF loop after its switch",
+            largest_fractional_occupation=float("nan"),
+            tolerance=FLIP_STABILITY_BOUND,
+            multiplets=(),
+            reason=(
+                f"{unconfirmed.why}; the loop starts again from its start, solving both channels, for the {left} "
+                "iterations it has left"
+            ),
+            measure="",
+            route="spin_flip_late",
+        )
+        return _rerun_without_flip(
+            system,
+            {**keywords, "give_up": lambda iteration, free, residual: iteration >= left},
+            record,
+            f"the test after the switch of late: {unconfirmed.why}",
+        )
+    if unconfirmed is not None:
+        return _continue_late_without_flip(system, keywords, unconfirmed, callback)
     if continuation is not None:
         return _continue_without_flip(system, keywords, continuation, callback)
     return _rerun_without_flip(system, keywords, record, why)
+
+
+def _continue_late_without_flip(system, keywords: dict, found: _LateFlipUnconfirmed, callback):
+    """The loop of ``off`` from the converged state of a loop of ``late`` that its test did not confirm
+    (:func:`_late_flip_check`), with the part of the potentials its switch removed restored: what two solved channels
+    do from the switch on.  Both channels are solved for the rest of the run (:func:`leave_spin_flip`)."""
+
+    from ..models import SpinSectorFallbackRecord
+
+    leave_spin_flip(system, f"the test after the switch of late: {found.why}")
+    report = found.report
+    if callback is not None:
+        callback(
+            SpinSectorFallbackRecord(
+                stage="the test after the SCF loop",
+                largest_fractional_occupation=float(report.largest),
+                tolerance=float(report.bound),
+                multiplets=_late_check_lines(report),
+                reason=(
+                    f"{found.why}; the loop continues without the flip from its converged state with that part "
+                    "restored, solving both channels"
+                ),
+                measure="",
+                route="spin_flip_late",
+            )
+        )
+    original = keywords.get("warm_start")
+    warm = SCFWarmStart(input_potential=found.start, hartree_potential=found.hartree, eigensolver_state=found.states)
+    if original is not None:
+        warm = replace(warm, level_tolerance=getattr(original, "level_tolerance", None))
+    started = time.perf_counter()
+    continued = _run_spin_loop(system, **{**keywords, "warm_start": warm})
+    continued.timings.detail.update(
+        {
+            "spin_flip_late_continuation_iterations": float(continued.iterations),
+            "spin_flip_late_continuation_seconds": float(time.perf_counter() - started),
+            "spin_flip_late_check_largest": float(report.largest),
+            "spin_flip_late_check_levels": float(report.first_deviation),
+            "spin_flip_late_check_seconds": float(report.seconds),
+        }
+    )
+    return continued
 
 
 def _rerun_without_flip(system, keywords: dict, record, why: str):
@@ -1413,8 +1651,9 @@ def _run_spin_loop(
 
     # 1. First potentials.  The Hartree potential is that of the normalized
     # total starting density; the exchange-correlation potentials are those
-    # of the two starting channels, which initchrg.f90 builds so that they
-    # add up to twice that density (see initial_spin_densities).
+    # of the two starting channels (spin_scf_start_densities: those of the
+    # k-point loop, or PARSEC 1.5's, which initchrg.f90 builds so that they
+    # add up to twice that density, see initial_spin_densities).
     eigval_states: list[object | None] = [None, None]
     # PARSEC_STATES_CLOSE_MULTIPLET: the Ritz values of the working subspace of each channel's last solve.
     channel_levels: list[np.ndarray | None] = [None, None]
@@ -1426,7 +1665,8 @@ def _run_spin_loop(
         initial_hartree_seconds = time.perf_counter() - stage_start
         hartree_potential = initial_hartree.potential
         stage_start = time.perf_counter()
-        start_densities = tuple(to_internal(density) for density in system.initial_spin_densities)
+        # PARSEC_SPIN_SCF_START: the start of the k-point loop (PARSEC_SPIN_START), or PARSEC 1.5's
+        start_densities = spin_scf_start_densities(system, to_internal)
         xc = (
             system.evaluate_spin_xc(*start_densities)
             if meta is None
@@ -1488,6 +1728,12 @@ def _run_spin_loop(
     if flip is not None and warm_start is None and getattr(flip, "mode", "auto") == "late":
         pending_flip, flip = flip, None
     late_switched = None
+    # PARSEC_SPIN_FLIP_LATE_CHECK=auto: the test of the converged state of a loop of late after its switch
+    late_check = pending_flip is not None and flip_test and _late_check_wanted()
+    late_removed = None
+    late_down_state = None
+    # (PARSEC_SPIN_FLIP_LATE_CHECK=auto: the residual at the switch and the best one after it)
+    late_residuals: list[float] = []
     late_asymmetries: list[float] = []
     # (the ratios of the potential deviation to the residual where the other conditions of the switch held)
     late_ratios: list[float] = []
@@ -1505,12 +1751,21 @@ def _run_spin_loop(
     mixer = warm_start_mixer(
         warm_start,
         (
-            lambda: preconditioned_mixer(
-                build_mixer(system.input.mixing), system, adapter=scalar_field_adapter, channels=2
+            lambda: scheme_mixer(
+                preconditioned_mixer(
+                    build_mixer(system.input.mixing), system, adapter=scalar_field_adapter, channels=2
+                ),
+                channels=2,
             )
         )
         if meta is None
         else (lambda: meta.mixer(build_mixer, system.input.mixing)),
+    )
+    # PARSEC_SPIN_CONSTRAINED_START (SCF/moment_constraint.py): the local moments held in the first iterations
+    from .moment_constraint import MomentConstraint, constraint_record
+
+    constraint = MomentConstraint.for_loop(
+        system, warm_start=warm_start, exchange_term=exchange_term, adapter=scalar_field_adapter
     )
     if reduced:
         # The orbit values of both channels, up first, and back.
@@ -1574,6 +1829,7 @@ def _run_spin_loop(
             filter_degree,
             tolerance=diagonalization_tolerance,
             neighbors=neighbors,
+            occupied_level=degree_schedule.occupied_level,
         )
 
         # 2. One eigenproblem per channel, each with the potential and the
@@ -1651,12 +1907,18 @@ def _run_spin_loop(
                     "level_change": max(float(change), (level_detail or {}).get("level_change", 0.0)),
                 }
             else:
+                first_solve = eigval_states[spin] is None
                 eigensolution = solvers[spin](
                     hamiltonian_operator,
                     number_of_states,
                     settings=eigval_settings,
                     state=eigval_states[spin],
                 )
+                if first_solve:
+                    # PARSEC_SPIN_FIRST_SOLVE: a CHEBDAV first solve converged as the k-point solver converges it
+                    eigensolution = converged_spin_first_solve(
+                        solvers[spin], hamiltonian_operator, number_of_states, eigval_settings, eigensolution
+                    )
             eigval_states[spin] = eigensolution.state
             channel_levels[spin] = working_levels(eigensolution)
             solver_counts.append(getattr(eigensolution, "iterative_counts", None))
@@ -1844,6 +2106,44 @@ def _run_spin_loop(
                     meta.symmetrize_gradient(spin, density_symmetry)
             symmetrization = tuple(reports)
         density = densities[0] + densities[1]
+        if not refining:
+            # Mixing_Preconditioner: ldos (Mixer/ldos_preconditioner.py): the LDOS of each channel at the one
+            # Fermi level, the channel's density with the LDOS weights in place of the occupations.
+            def ldos_fields(target):
+                fields = [None, None]
+                # (the levels of both channels pooled: one Fermi level)
+                pooled = target.state_weights(
+                    np.concatenate([eigenvalues[0], eigenvalues[1]]),
+                    fermi_level,
+                    None if weights is None else np.concatenate([weights[0], weights[1]]),
+                    multiply=True,
+                )
+                if pooled is None:
+                    return fields
+                channel_weights = [pooled[: eigenvalues[0].size], pooled[eigenvalues[0].size :]]
+                for spin in range(2):
+                    if spin == 1 and flip is not None:
+                        # (the image of the up channel, as its density)
+                        fields[1] = None if fields[0] is None else flip.down_field(fields[0])
+                        continue
+                    ldos_weights = channel_weights[spin]
+                    if not np.any(ldos_weights > 0.0):
+                        continue
+                    if orbital_density_builder is None:
+                        fields[spin] = spin_density_from_orbitals(wavefunctions[spin], ldos_weights, volume_element)
+                    else:
+                        built = orbital_density_builder(wavefunctions[spin], 0.5 * ldos_weights, volume_element)
+                        fields[spin] = built if reduced else np.asarray(built, dtype=np.float64)
+                    if density_symmetry is not None:
+                        # (Symmetrize_Charge_Density: the group average, as for the density of the channel)
+                        fields[spin] = (
+                            symmetrize_own(fields[spin], volume_element)
+                            if callable(symmetrize_own)
+                            else symmetrize_density(fields[spin], density_symmetry, volume_element)
+                        )[0]
+                return fields
+
+            refresh_ldos(mixer, ldos_fields)
         occupations_density_seconds = time.perf_counter() - occupations_density_start
         occupations_density_total += occupations_density_seconds
 
@@ -1919,10 +2219,13 @@ def _run_spin_loop(
 
         # 6. Mix the two potentials as one vector, up first, and test the
         # larger residual of the two channels.
+        mixer_outputs = (
+            output_potentials if constraint is None else constraint.outputs_for_mixer(output_potentials, densities)
+        )
         if meta is None:
             mixed = mixer.mix(
                 join_channels(input_potentials),
-                join_channels(output_potentials),
+                join_channels(mixer_outputs),
                 iteration=iteration,
             )
             mixed_potentials = split_channels(mixed)
@@ -1937,7 +2240,7 @@ def _run_spin_loop(
             mixed_potentials = meta.mix(
                 mixer,
                 input_potentials,
-                output_potentials,
+                mixer_outputs,
                 xc.kinetic_potentials,
                 iteration=iteration,
                 join=join_channels,
@@ -1952,11 +2255,16 @@ def _run_spin_loop(
         filter_degree = degree_schedule.after_iteration(
             iteration, metrics.weighted, settings.approach_criterion, settings.degree_decrease_after
         )
+        # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py): the occupied level of both channels
+        degree_schedule.note_levels(eigenvalues, occupation_result.occupations)
         if iteration == 1:
             first_residual = selected_residual
         iteration_converged = selected_residual < criterion_scale * loop_criterion(
             warm_start, settings.convergence_criterion, first_residual
         )
+        if constraint is not None and constraint.holds():
+            # (no iteration converges while the penalty on the moments is held)
+            iteration_converged = False
         if eigensolver_settings.dynamic_tolerance:
             # The smaller weighted SRE of the two channels (minval(sre)).
             diagonalization_tolerance = dynamic_diagonalization_tolerance(
@@ -1974,7 +2282,7 @@ def _run_spin_loop(
         diagnostic = SCFIteration(
             iteration=iteration,
             # PARSEC_FILTER_DEGREE_STALL: the NOTE of a restoration (once)
-            filter_degree_note=degree_schedule.take_note(),
+            filter_degree_note=degree_schedule.take_note() + mixer_note(mixer),
             weighted_residual=metrics.weighted,
             plain_residual=metrics.plain,
             eigen_residual_max=eigen_residual_max,
@@ -2094,6 +2402,23 @@ def _run_spin_loop(
                 continue
             converged = True
             break
+        if late_check and late_switched is not None and flip is not None:
+            # PARSEC_SPIN_FLIP_LATE_CHECK=auto: a loop whose best residual after its switch stays worse than at the
+            # switch has moved away from it (LATE_CHECK_AWAY_ITERATIONS): the loop of off from its start, for the
+            # iterations left
+            late_residuals.append(float(selected_residual))
+            after = iteration - late_switched
+            if after == LATE_CHECK_AWAY_ITERATIONS and min(late_residuals[1:]) > late_residuals[0]:
+                raise _LateFlipUnconfirmed(
+                    None,
+                    f"the best residual of the {after} iterations after the switch at iteration {late_switched}, "
+                    f"{min(late_residuals[1:]):.3e} Ry, is worse than the residual there, {late_residuals[0]:.3e} Ry: "
+                    "the loop moved away from its switch",
+                    start=None,
+                    hartree=None,
+                    states=None,
+                    left=max(1, int(settings.max_iterations) - iteration),
+                )
         late_deviation: list[float] = []
 
         def deviation_of_inputs():
@@ -2107,17 +2432,30 @@ def _run_spin_loop(
             late_ratios.append(late_deviation[-1] / max(float(selected_residual), 1.0e-300))
             return late_deviation[-1]
 
-        if pending_flip is not None and _late_flip_switch(
+        if pending_flip is not None and (constraint is None or not constraint.holds()) and _late_flip_switch(
             eigenvalues, occupation_result.occupations, fermi_level, selected_residual, settings, late_asymmetries,
             deviation=deviation_of_inputs,
         ):
             # PARSEC_SPIN_FLIP_SYMMETRY=late: the two solved channels are images of each other within the residual;
             # the next input is that of the route, which takes the down channel from the up channel from here on.
+            unsymmetric = mixed_potentials
             mixed_potentials = list(
                 _flip_symmetric(pending_flip, mixed_potentials[0], mixed_potentials[1], scalar_field_adapter)
             )
+            if late_check:
+                # PARSEC_SPIN_FLIP_LATE_CHECK=auto: the part of the next input that the switch removes, which the test
+                # after the loop probes (_late_flip_check), and the subspace of the down channel at the switch
+                late_removed = tuple(
+                    np.asarray(getattr(before, "values", before), dtype=np.float64)
+                    - np.asarray(getattr(after, "values", after), dtype=np.float64)
+                    for before, after in zip(unsymmetric, mixed_potentials)
+                )
+                late_down_state = eigval_states[1]
+            del unsymmetric
             flip, pending_flip = pending_flip, None
             late_switched = iteration
+            if late_check:
+                late_residuals = [float(selected_residual)]
             if LATE_FLIP_MIXER == "project":
                 _project_mixer_history(mixer, flip)
             elif LATE_FLIP_MIXER == "reset":
@@ -2148,6 +2486,9 @@ def _run_spin_loop(
             )
             if give_up(iteration, free, float(selected_residual)):
                 break
+        if constraint is not None and constraint.after_iteration(iteration, float(metrics.weighted), mixer):
+            if callback is not None:
+                callback(constraint_record(constraint))
         input_potentials = mixed_potentials
         if meta is not None:
             meta.advance()
@@ -2181,30 +2522,35 @@ def _run_spin_loop(
 
         temperature = float(settings.fermi_temperature_kelvin)
         reference = float(energies.total) + entropy_term(occupation_result.occupations, weights, temperature)
-        safety = flip_state_safety(
-            FlipLoopState(
-                system=system,
-                flip=flip,
-                solve=solvers[1],
-                number_of_states=number_of_states,
-                eigensolver_settings=eigensolver_settings,
-                neighbors=neighbors,
-                settings=settings,
-                up_potential=last_input_potentials[0],
-                up_eigenvalues=eigenvalues[0],
-                fermi_level=float(fermi_level),
-                ionic_potential=ionic_potential,
-                hartree_potential=hartree_potential,
-                reduced=reduced,
-                adapter=scalar_field_adapter,
-                orbital_density_builder=orbital_density_builder,
-                volume_element=volume_element,
-                total_energy=evaluate_total_energy,
-                reference=reference,
-                temperature=temperature,
-                alpha_z_energy=float(getattr(system, "alpha_z_energy", 0.0) or 0.0),
+        # (the Hartree solves of its probes and starts leave the chronological predictors as the loop left them)
+        snapshot = _predictor_snapshot(system)
+        try:
+            safety = flip_state_safety(
+                FlipLoopState(
+                    system=system,
+                    flip=flip,
+                    solve=solvers[1],
+                    number_of_states=number_of_states,
+                    eigensolver_settings=eigensolver_settings,
+                    neighbors=neighbors,
+                    settings=settings,
+                    up_potential=last_input_potentials[0],
+                    up_eigenvalues=eigenvalues[0],
+                    fermi_level=float(fermi_level),
+                    ionic_potential=ionic_potential,
+                    hartree_potential=hartree_potential,
+                    reduced=reduced,
+                    adapter=scalar_field_adapter,
+                    orbital_density_builder=orbital_density_builder,
+                    volume_element=volume_element,
+                    total_energy=evaluate_total_energy,
+                    reference=reference,
+                    temperature=temperature,
+                    alpha_z_energy=float(getattr(system, "alpha_z_energy", 0.0) or 0.0),
+                )
             )
-        )
+        finally:
+            _restore_predictors(snapshot)
         if safety.pays:
             best = safety.best
             restart = getattr(solvers[0], "start_new_scf_loop", None)
@@ -2250,6 +2596,72 @@ def _run_spin_loop(
         )
         if stability.unstable:
             raise _SpinFlipUnstable(stability)
+    late_report = None
+    if late_check and late_switched is not None and flip is not None and converged:
+        # PARSEC_SPIN_FLIP_LATE_CHECK=auto: the down channel once at the converged potential of the route (from its
+        # subspace at the switch) and one probe of its response along the part the switch removed (_late_flip_check)
+        late_report = _flip_stability(
+            system,
+            flip,
+            solve=solvers[1],
+            number_of_states=number_of_states,
+            eigensolver_settings=eigensolver_settings,
+            neighbors=neighbors,
+            settings=settings,
+            up_potential=last_input_potentials[0],
+            up_eigenvalues=eigenvalues[0],
+            fermi_level=fermi_level,
+            ionic_potential=ionic_potential,
+            hartree_potential=hartree_potential,
+            reduced=reduced,
+            adapter=scalar_field_adapter,
+            orbital_density_builder=orbital_density_builder,
+            volume_element=volume_element,
+            start_vector=late_removed[1],
+            steps=1,
+            down_state=late_down_state,
+            first_passes=FLIP_STABILITY_PASSES,
+        )
+    late_why = None if late_report is None else _late_flip_check(late_report)
+    if late_why is not None:
+        field_of = scalar_field_adapter.field if reduced else (lambda values: values)
+        up = np.asarray(getattr(last_input_potentials[0], "values", last_input_potentials[0]), dtype=np.float64)
+        down = np.asarray(
+            getattr(flip.down_field(last_input_potentials[0]), "values", flip.down_field(last_input_potentials[0])),
+            dtype=np.float64,
+        )
+        restart = getattr(solvers[0], "start_new_scf_loop", None)
+        up_state = restart() if callable(restart) else eigval_states[0]
+        restart = getattr(solvers[1], "start_new_scf_loop", None)
+        down_state = restart() if callable(restart) else late_down_state
+        raise _LateFlipUnconfirmed(
+            late_report,
+            late_why,
+            start=(
+                np.asarray(to_public(field_of(up + late_removed[0])), dtype=np.float64),
+                np.asarray(to_public(field_of(down + late_removed[1])), dtype=np.float64),
+            ),
+            hartree=np.asarray(to_public(hartree_potential), dtype=np.float64),
+            states=(up_state, down_state),
+        )
+    if late_report is not None and callback is not None:
+        from ..models import SpinSectorFallbackRecord
+
+        callback(
+            SpinSectorFallbackRecord(
+                stage="the test after the SCF loop",
+                largest_fractional_occupation=float(late_report.largest),
+                tolerance=float(late_report.bound),
+                multiplets=_late_check_lines(late_report),
+                reason=(
+                    "the test after the switch (PARSEC_SPIN_FLIP_LATE_CHECK=auto) confirms the state of the route: "
+                    "the down channel at the converged potential has the levels of the up channel, and the part "
+                    "of the potentials the switch removed decays under the SCF map of two solved channels"
+                ),
+                measure="",
+                route="spin_flip_late",
+            )
+        )
     output_potentials = [
         ionic_potential + hartree_potential + xc_potential
         for xc_potential in xc_potentials
@@ -2357,6 +2769,16 @@ def _run_spin_loop(
         callback(_spin_flip_stable_record(stability))
     if late_switched is not None:
         result.timings.detail["spin_flip_switch_iteration"] = float(late_switched)
+    if late_report is not None:
+        # (PARSEC_SPIN_FLIP_LATE_CHECK=auto: what the test of the state measured)
+        result.timings.detail.update(
+            {
+                "spin_flip_late_check_largest": float(late_report.largest),
+                "spin_flip_late_check_levels": float(late_report.first_deviation),
+                "spin_flip_late_check_passes": float(late_report.passes),
+                "spin_flip_late_check_seconds": float(late_report.seconds),
+            }
+        )
     if pending_flip is not None and callback is not None:
         # (PARSEC_SPIN_FLIP_SYMMETRY=late: a loop that never switched says so)
         callback(
@@ -2482,10 +2904,13 @@ def spin_start_setting() -> str:
       single fraction keeps the sign of the pattern; bit for bit as before);
     * ``initchrg``: PARSEC 1.5's start for every input (``initchrg.f90``: ``p_fac = 1 +/- spol`` of each atom's
       species, the channels scaled by the factor of the total density, so that they add up to twice it;
-      :func:`initchrg_spin_start`), as :func:`run_spin_scf` and the accelerated driver start; with one value it changes
-      only the path (the same energies; one more iteration for V- in diamond, 72 against 33 for the SCAN silicon cell
-      of the meta-GGA tests);
+      :func:`initchrg_spin_start`), as :func:`run_spin_scf` and the accelerated driver start under
+      ``PARSEC_SPIN_SCF_START=off``; with one value it changes only the path (the same energies; one more iteration
+      for V- in diamond, 72 against 33 for the SCAN silicon cell of the meta-GGA tests);
     * ``weighted``: the former start for every input, bit for bit.
+
+    Under the opt-in ``PARSEC_SPIN_SCF_START=auto`` (:func:`spin_scf_start_setting`) :func:`run_spin_scf` follows
+    this rule too.
 
     PARSEC 1.5's start takes the first Hartree potential of the normalized total starting density (``rho(:,1)``); the
     k-point loop takes that one also for the channel pair a hybrid's Fock loop hands in under ``initchrg`` (their
@@ -2510,6 +2935,107 @@ def initchrg_start_needed(system: _PreparedSystem) -> bool:
     if setting != "auto":
         return setting == "initchrg"
     return opposite_spin_starts(system)
+
+
+SPIN_SCF_START_ENV = "PARSEC_SPIN_SCF_START"
+
+
+def spin_scf_start_setting() -> str:
+    """``PARSEC_SPIN_SCF_START``: ``off`` (the default) or ``auto``; any other value is an error.
+
+    ``off``: :func:`run_spin_scf` (the collinear loop of clusters, of the accelerated driver's Gamma cells in their
+    sectors and on the full grid, of slabs and wires) starts as PARSEC 1.5 does for every input (``initchrg.f90``:
+    the channels ``(1 +/- p)`` times the superposed atomic densities, which add up to twice the starting density,
+    and their exchange-correlation potentials begin the loop; the comment of ``initchrg.f90`` names
+    ``p_fac(1) = p_fac(2) + p_fac(3)``, which holds for ``(1 +/- p)/2``).  Opt-in ``auto``: it starts as the collinear
+    k-point loop does under ``PARSEC_SPIN_START`` (:func:`initchrg_start_needed`): PARSEC 1.5's start where that rule
+    takes it (starting polarizations of both signs under ``auto``, every input under ``initchrg``), elsewhere both
+    channels from ``(1 +/- p)/2`` of the normalized starting density, ``p`` the ionic-charge weighted mean of the
+    species' ``Initial_Spin_Polarization`` (:func:`_weighted_initial_polarization`), channels that add up to that
+    density (:func:`spin_scf_start_densities`).  Not the default: it reaches other states (A100, first runs, 1e-6 Ry:
+    a bcc Fe2 cube at 100 K 56 mRy above the state of ``off``; a dimer of Ni and one of Fe that ``off`` converges in 24
+    and 21 iterations not converged in 300; an fcc Ni4 cube at 1000 K another moment), although it speeds up the
+    ferromagnetic cubes at the Gamma point of the slow spin loop (fcc Ni4 at 1500 K, 1e-6 Ry: 143 -> 67 iterations).
+    """
+
+    import os
+
+    value = os.environ.get(SPIN_SCF_START_ENV, "off").strip().lower() or "off"
+    if value not in ("auto", "off"):
+        raise ValueError(f"{SPIN_SCF_START_ENV} must be auto or off, got {value!r}")
+    return value
+
+
+SPIN_FIRST_SOLVE_ENV = "PARSEC_SPIN_FIRST_SOLVE"
+
+
+def spin_first_solve_setting() -> str:
+    """``PARSEC_SPIN_FIRST_SOLVE``: ``off`` (the default) or ``auto``; any other value is an error.
+
+    Opt-in ``auto``: in :func:`run_spin_scf` on an eigensolver that offers it (``refine_first_solve``: the one-device
+    eigensolver of the accelerated driver's full grid, :class:`parsec_python.acceleration.backends.cupy_runtime.
+    CuPySCFEigensolver`), the CHEBDAV first solve of each channel (``Eigensolver: chebdav``, the default) is followed
+    by SUBSPACE passes of the same Hamiltonian until its ``States_Num`` pairs meet the test of the k-point solver's
+    converged first solve: the largest residual at most ``Diag_Tolerance`` times the largest ``|e|``, at most
+    ``PARSEC_KPOINT_EXTRA_CYCLES`` (24) passes (:func:`converged_spin_first_solve`).  CHEBDAV locks a pair below its
+    tolerance (relative to the largest Ritz value it met, 1.2-1.6e-5 Ry at a ``Diag_Tolerance`` of 1e-6 in these
+    cells), but it stops at PARSEC's cap of outer restarts (``max_outer_restarts``) or at its iteration limit and
+    returns the pairs it has not locked from its last Rayleigh-Ritz step: residuals of 2.5-5.3e-2 Ry in an fcc Ni4
+    cube (25 of 37 working pairs locked) and 51.7 Ry in fcc Ni32 (98 of 216 locked; that pair at 99.8 Ry), where the
+    k-point solver's first solve reached 6.0e-7.  Not the default: on
+    the fcc Ni4 cube at 280 to 330 K (PBE, 2e-4 Ry), which ``off`` converges at every temperature (51 to 97
+    iterations), it converges once in six.  ``off``: the first solve as it comes, as before; the sector eigensolvers
+    and the reference solver's loop have no such passes under either value.
+    """
+
+    import os
+
+    value = os.environ.get(SPIN_FIRST_SOLVE_ENV, "off").strip().lower() or "off"
+    if value not in ("auto", "off"):
+        raise ValueError(f"{SPIN_FIRST_SOLVE_ENV} must be auto or off, got {value!r}")
+    return value
+
+
+def converged_spin_first_solve(solver, operator, states: int, settings, result):
+    """``result`` (the first solve of a channel of :func:`run_spin_scf`) continued as ``PARSEC_SPIN_FIRST_SOLVE``
+    says (:func:`spin_first_solve_setting`); unchanged for a solver without ``refine_first_solve``, a first solve that
+    is not CHEBDAV, or ``off``."""
+
+    refine = getattr(solver, "refine_first_solve", None)
+    if not callable(refine) or getattr(settings, "initial_method", None) != "chebdav":
+        return result
+    if spin_first_solve_setting() != "auto":
+        return result
+    from ..Eigensolvers.eigval import first_solve_extra_cycles
+
+    refined, _ = refine(
+        operator,
+        states,
+        settings=settings,
+        result=result,
+        tolerance=float(settings.chebdav.convergence_tolerance),
+        limit=first_solve_extra_cycles(),
+    )
+    return refined
+
+
+def spin_scf_start_densities(system: _PreparedSystem, to_internal=lambda values: values) -> tuple:
+    """The starting densities of the two channels of :func:`run_spin_scf` (``PARSEC_SPIN_SCF_START``).
+
+    ``system.initial_spin_densities`` (PARSEC 1.5's start) under ``off`` and where :func:`initchrg_start_needed`
+    asks for it; otherwise ``(1 + p)/2`` and ``(1 - p)/2`` times ``system.initial_density`` with ``p`` from
+    :func:`_weighted_initial_polarization`, the start of the collinear k-point loop.  ``to_internal`` brings a
+    full-grid field to the loop's representation (the orbit values of a reduced adapter).
+    """
+
+    if spin_scf_start_setting() == "auto" and not initchrg_start_needed(system):
+        polarization = _weighted_initial_polarization(system)
+        total = system.initial_density
+        return (
+            to_internal(0.5 * (1.0 + polarization) * total),
+            to_internal(0.5 * (1.0 - polarization) * total),
+        )
+    return tuple(to_internal(density) for density in system.initial_spin_densities)
 
 
 def opposite_spin_starts(system: _PreparedSystem) -> bool:
@@ -2614,6 +3140,7 @@ def _eigval_settings(
     *,
     tolerance: float | None = None,
     neighbors: np.ndarray | None = None,
+    occupied_level: float | None = None,
 ) -> EigvalSettings:
     """The policy of :func:`eigval_settings_for` (the same for every solver)."""
 
@@ -2622,6 +3149,7 @@ def _eigval_settings(
         filter_degree,
         tolerance=tolerance,
         neighbors=neighbors,
+        occupied_level=occupied_level,
     )
 
 
@@ -2687,7 +3215,11 @@ def run_scf_spin_polarized(
     # One mixer history over the concatenated (V_up, V_down) vector, the
     # spin-polarized analog of mixing a single scalar field -- PARSEC treats
     # vnew(:,1:2) as one combined potential for mixing purposes.
-    mixer = preconditioned_mixer(make_mixer(system.input.mixing), system, channels=2)
+    mixer = scheme_mixer(preconditioned_mixer(make_mixer(system.input.mixing), system, channels=2), channels=2)
+    # PARSEC_SPIN_CONSTRAINED_START (SCF/moment_constraint.py): the local moments held in the first iterations
+    from .moment_constraint import MomentConstraint, constraint_record
+
+    constraint = MomentConstraint.for_loop(system)
     filter_degree = system.input.eigensolver.filter_degree
     minimum_filter_degree = max(10, system.input.eigensolver.filter_degree_delta + 1)
     degree_schedule = LaterFilterDegree.for_loop(filter_degree, minimum_filter_degree)
@@ -2712,6 +3244,7 @@ def run_scf_spin_polarized(
             filter_degree,
             tolerance=diagonalization_tolerance,
             neighbors=neighbors,
+            occupied_level=degree_schedule.occupied_level,
         )
 
         hubbard_terms_now = {}
@@ -2794,6 +3327,25 @@ def run_scf_spin_polarized(
             system.grid.volume_element,
             degeneracy=1.0,
         )
+
+        def ldos_fields(target):
+            # Mixing_Preconditioner: ldos (Mixer/ldos_preconditioner.py): the LDOS of each channel at the Fermi level
+            pooled = target.state_weights(np.concatenate([eigenvalues_up, eigenvalues_down]), fermi_level)
+            if pooled is None:
+                return [None, None]
+            fields = []
+            for vectors, ldos_weights in (
+                (wavefunctions_up, pooled[: eigenvalues_up.size]),
+                (wavefunctions_down, pooled[eigenvalues_up.size :]),
+            ):
+                fields.append(
+                    None
+                    if not np.any(ldos_weights > 0.0)
+                    else density_from_orbitals(vectors, ldos_weights, system.grid.volume_element, degeneracy=1.0)
+                )
+            return fields
+
+        refresh_ldos(mixer, ldos_fields)
         symmetrization = ()
         density_symmetry = getattr(system, "density_symmetry", None)
         if density_symmetry is not None:
@@ -2822,7 +3374,7 @@ def run_scf_spin_polarized(
         input_combined = np.concatenate([input_potential_up, input_potential_down])
         output_combined = np.concatenate([output_potential_up, output_potential_down])
         density_combined = np.concatenate([density_up, density_down])
-        metrics = potential_residual_metrics(
+        metrics = spin_loop_residual_metrics(
             input_combined,
             output_combined,
             density_combined,
@@ -2851,6 +3403,11 @@ def run_scf_spin_polarized(
             **hubbard_terms_now,
         )
 
+        if constraint is not None:
+            # PARSEC_SPIN_CONSTRAINED_START: the outputs the mixer takes while the moments are held
+            output_combined = np.concatenate(constraint.outputs_for_mixer(
+                [output_combined[: system.grid.size], output_combined[system.grid.size :]], [density_up, density_down]
+            ))
         mixed_combined = mixer.mix(input_combined, output_combined, iteration=iteration)
         input_potential_up = mixed_combined[: system.grid.size]
         input_potential_down = mixed_combined[system.grid.size :]
@@ -2862,7 +3419,7 @@ def run_scf_spin_polarized(
             # This loop measures one weighted SRE over both channels.
             diagonalization_tolerance = dynamic_diagonalization_tolerance(
                 diagonalization_tolerance,
-                (metrics.weighted,),
+                metrics.tolerance_residuals,
                 eigensolver_settings.tolerance,
             )
         if callback is not None:
@@ -2870,7 +3427,7 @@ def run_scf_spin_polarized(
                 SpinPolarizedSCFIteration(
                     iteration=iteration,
                     # PARSEC_FILTER_DEGREE_STALL: the NOTE of a restoration (once)
-                    filter_degree_note=degree_schedule.take_note(),
+                    filter_degree_note=degree_schedule.take_note() + mixer_note(mixer),
                     weighted_residual=metrics.weighted,
                     plain_residual=metrics.plain,
                     energies=energies,
@@ -2925,9 +3482,14 @@ def run_scf_spin_polarized(
         filter_degree = degree_schedule.after_iteration(
             iteration, metrics.weighted, settings.approach_criterion, settings.degree_decrease_after
         )
-        if selected_residual < settings.convergence_criterion:
+        # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py): the occupied level of both channels
+        degree_schedule.note_levels([eigenvalues_up, eigenvalues_down], [occupations_up, occupations_down])
+        if selected_residual < settings.convergence_criterion and (constraint is None or not constraint.holds()):
             converged = True
             break
+        if constraint is not None and constraint.after_iteration(iteration, float(metrics.weighted), mixer):
+            if callback is not None:
+                callback(constraint_record(constraint))
 
     dispersion = None
     if dispersion_wanted(settings, converged):

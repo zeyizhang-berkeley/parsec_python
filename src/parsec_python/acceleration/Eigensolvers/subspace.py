@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from parsec_python.Eigensolvers.filter_plan import later_filter_blocks
 from parsec_python.Eigensolvers.spectral_bounds import bound_request
 from parsec_python.Eigensolvers.subspace import SubspaceSettings, _adapt_polynomial_degree, subspace_filter_bounds
 
@@ -212,11 +213,10 @@ def run_subspace_filter(
         else:
             upper_bound = float(lower_bound + max(abs(lower_bound), 1.0))
     degree = filter_degree(settings, state, lower_bound, upper_bound)
-    blocks = subspace_filter_blocks(
-        state.working_states,
-        settings.block_size,
-        degree,
-        settings.degree_delta,
+    # PARSEC's split, or the degrees of the Ritz values (PARSEC_FILTER_DEGREE_PLAN=rate).
+    blocks = later_filter_blocks(
+        settings, state.eigenvalues, lower_bound, upper_bound, degree, state.working_states,
+        ritz_columns=state.handover is None, first_pass=state.first_filter,
     )
     # A consumed state may be filtered in place when the following Ritz solve
     # needs no second tall array either (see ``streaming_ritz_requested``).
@@ -236,6 +236,7 @@ def run_subspace_filter(
             block_size=settings.block_size,
             reset_recurrence_per_block=settings.reset_recurrence_per_block,
             out=state.vectors if filter_in_place else None,
+            blocks=blocks,
         )
     use_generalized_ritz = bool(
         not state.generalized_ritz_failed

@@ -715,9 +715,11 @@ eigenvalues lay tens of Ry below 0 with this code's periodic potential before it
 diamond: -37 Ry at 64 atoms, -84 Ry at 216; [Averages of the potential of a periodic cell](#averages-of-the-potential-of-a-periodic-cell)): the filter then barely separates the occupied states from the conduction band, and the SCF test is met
 while the energy is still far off (512 atoms: 65 iterations, 4.9 mRy/atom high; 1,000 atoms: 104 iterations, 13.9
 mRy/atom high).  PARSEC 1.5's smart bound gives 8, 10, 16 and 17 iterations for 64, 216, 512 and 1,000 atoms, within
-0.002 mRy/atom of the converged energy.  A Kerker-type preconditioner of the
-mixing (`Mixing_Preconditioner: kerker`, opt-in) is available for periodic cells; see
-[the package README](src/parsec_python/README.md#bulk-cells-the-subspace-lower-bound) for both.
+0.002 mRy/atom of the converged energy (see
+[the package README](src/parsec_python/README.md#bulk-cells-the-subspace-lower-bound)).  Preconditioners of the
+mixing, Kerker's filter and the LDOS step of Herbst and Levitt (`Mixing_Preconditioner: kerker` or `ldos`, opt-in),
+are available for cells, slabs, wires and clusters; see
+[the package README](src/parsec_python/README.md#preconditioners-of-the-mixing-kerker-ldos).
 
 ## Parallel k-points, band paths and GPUs (periodic systems)
 
@@ -756,7 +758,9 @@ stays on its device and each later SCF step (the SUBSPACE step: filter, QR, Rayl
 there; the first solve is CHEBFF on the device, and for `Eigensolver: chebdav` it is CHEBFF with extra cycles
 until CHEBDAV's residual test (`Diag_Tolerance`, relative to the largest Ritz value) is met or
 `PARSEC_KPOINT_EXTRA_CYCLES` (default 24) extra cycles were made: the device counterpart of CHEBDAV
-(`PARSEC_KPOINT_FIRST_SOLVE=chebdav` runs the host CHEBDAV with the device filter instead). The same
+(`PARSEC_KPOINT_FIRST_SOLVE=chebdav` runs the host CHEBDAV with the device filter instead). The same cap bounds
+the later SUBSPACE passes with which the opt-in `PARSEC_SPIN_FIRST_SOLVE=auto` continues the CHEBDAV first solve
+of each channel of a spin loop on the one-device full grid of the accelerated driver, to the same test. The same
 converged first solve serves every k-point of a band path, with the existing retry from another random
 start when the residual stays above the band tolerance. The eigenvectors come to the host only to form
 the density. If the subspaces of a worker's k-points would take more than 75% of the device memory they
@@ -810,7 +814,9 @@ block, so a spinor application makes one exchange and one projector sum. Orthono
 of the summed Gram matrix, the Rayleigh-Ritz projection and the residuals are summed `states x states`
 matrices, and the root's eigenvalues and rotations go to every rank. The SCF driver is replicated on
 every rank (the ranks compare a checksum of the potentials every iteration and stop with a message
-should they ever diverge); the density is formed from the local rows and joined on every rank, and only
+should they ever diverge; ranks that compute on different kinds of device, a GPU on some and the CPU on others,
+would diverge in the last bits of their sums, so the command line stops such a launch before it reads the
+input, `acceleration/Parallel/device_agreement.py`); the density is formed from the local rows and joined on every rank, and only
 rank 0 writes the log and the archive. Wavefunctions are not gathered. The tasks of a job (k-points,
 spin channels) are solved one after the other, each over all the ranks; the independent points of a band
 path are dealt out to the ranks instead.
@@ -1147,9 +1153,10 @@ collinear-spin orbitals, not a hybrid's, whose flags break the group takes the w
 fixed atoms onto fixed atoms and the grid's finite-difference operators onto themselves,
 `PARSEC_MOVE_FLAG_SPACE_GROUP`, and since 2026-11-22 so does one of the spinors of non-magnetic spin-orbit coupling,
 `PARSEC_SPINOR_MOVE_FLAG_SUBGROUP`) run the full mesh as its pairs `k`, `-k`
-(`PARSEC_KPOINT_TIME_REVERSAL`); non-collinear magnetism and spin-polarized spin-orbit coupling keep the full mesh of
-equal weights (time reversal flips their moments, and the group found from the atoms ignores them), as every input
-with `.false.` did before 8 November 2026. Without `Use_Fortran_Routines` a shifted mesh still selects the
+(`PARSEC_KPOINT_TIME_REVERSAL`); non-collinear magnetism and spin-polarized spin-orbit coupling are not reduced by
+the group of the atoms (time reversal flips their moments, and that group ignores them): a single point of theirs
+takes the wedge of the magnetic group of its initial moments (`PARSEC_MAGNETIC_KPOINT_WEDGE`), forces and moving
+atoms the full mesh of equal weights, as every input with `.false.` did before 8 November 2026. Without `Use_Fortran_Routines` a shifted mesh still selects the
 Fortran-derived routines (above).
 
 A `Monkhorst_Pack_Grid` without a `Monkhorst_Pack_Shift` block (more than one point) is, since 18 November 2026,
@@ -1284,6 +1291,89 @@ shift moves the energies of this code by CH4 +5.2, H2 +1.5, H2O +46.5, NH4 +36.1
 h 0.4: 33,552 points with the shift, 33,377 without). To compare with a 1.5 result of an input without the line,
 write `Ignore_Symmetry: .true.` (the full grid) or a `Grid_Shift` block of zeros (the same grid, with the symmetry
 sectors) here, or a `Grid_Shift` block of 0.5 in the 1.5 input.
+
+### Generalized regular k-point grids
+
+`Kpoint_Method: generalized` with `Kpoint_Min_Distance` (a length) asks for the k-point grid with the fewest
+irreducible points whose Born-von Karman superlattice has no vector shorter than that distance, among the grids whose
+superlattice (any integer matrix in Hermite normal form, not only the diagonal one of `Monkhorst_Pack_Grid`) the
+operations of the run map onto themselves, Gamma-centred or shifted by half a generating vector
+(`Kpoint_Include_Gamma`: `auto`, the default, both; `true` Gamma-centred only; `false` shifted only). This is the
+selection of Wisesa, McGill and Mueller (Phys. Rev. B 93, 155109 (2016)) and Wang et al. (Comput. Mater. Sci. 187,
+110100 (2021)), implemented here from the equations (`Grid/generalized_kgrid.py`): the superlattices are enumerated
+from the densest-packing bound `n >= r^3/(sqrt(2) V)` upwards, pruned by their one- and two-dimensional sublattices
+and by the images of their basis under the group, the irreducible points of each grid are counted exactly, and the
+search ends where no grid of more points can have fewer irreducible ones. Ties go to the longer effective distance
+(the shortest superlattice vector whose orbit under the crystal's point group keeps a nonzero sum of the shift's
+phases; Moreno and Soler, Phys. Rev. B 45, 13891 (1992)), then to the longer shortest vector and to more points: on
+the 12 operations of the default routines' primitive fcc grid a lattice of the same index, shortest vector and
+shells as the shifted 6x6x6 mesh but invariant under those 12 operations only gave 0.445 mRy/atom against 0.0023 for
+Si, which this order avoids. The search takes 0.2-6 s on one CPU core for distances up to 60 bohr in the cells below,
+and as little for groups of one or two operations (`Ignore_Symmetry`, triclinic cells, moved atoms; the silicon cell
+under the identity at 45 bohr 0.17 s and 0.16 GB, a triclinic cell at 58 bohr 0.23 s), whose lattices a short vector
+excludes by the congruences it sets on the superlattice instead of a test against every lattice; under MPI rank 0
+searches and the others receive the grid. parsec.out names the grid (points, irreducible points, distances, shift,
+superlattice) and the lines that give it again.
+
+The grid runs through the machinery of a weighted `Kpoint_List` (`Input/generalized_kpoints.py`). A single point of
+scalar or collinear-spin orbitals of a bulk cell runs the irreducible points with the weights of their orbits and the
+density averaged over the operations, those of the `Monkhorst_Pack_Shift` wedge of each set of routines (on the
+default routines the operations that keep their grid and its finite-difference operators, 12 of the 48 of the
+primitive fcc cell, `PARSEC_SCALAR_KPOINT_WEDGE`; the space group on the Fortran-derived routines). Forces, moving
+atoms, spinors, slabs and wires, `Create_DOS` and `Output_GW` run every point of the grid (forces of the default
+routines as its time-reversal pairs). A hybrid functional is refused: its exchange needs a Monkhorst-Pack mesh. The
+wedge gives the energy of the same grid written out as a `Kpoint_List` within 1e-10 Ry where the operations keep the
+grid's operators (primitive Si and fcc Cu on the default routines, the 8-atom Si cube and the 4-atom Al cube on the
+Fortran-derived ones; Si 10 against 64 k-points, 11.5 against 29.4 s), spin-polarized bcc Fe on the default routines
+within its criterion of 1e-6 Ry (1.3e-6 Ry; 16 against 92 k-points, 24 against 337 s), and a grid that is a
+Monkhorst-Pack mesh gives that mesh's energy to every printed digit. On the oblique grids of the Fortran-derived
+routines the wedge differs from the written-out grid as their Monkhorst-Pack wedge does (Si 1.2e-5 Ry against 1.7e-5
+for the 4x4x4 mesh, hcp Mg 1.6e-5 against 1.6e-5 for 5x5x4, spin-polarized bcc Fe 2.5e-4 against 8.9e-4 for 4x4x4). A
+coarse grid of a magnetic metal written out without the density average may not converge at all (bcc Fe on 27
+points, as its 3x3x3 Monkhorst-Pack mesh written out), where the wedge does. LDA+U completes the stars of the wedge
+by the group average of its occupation matrices, as for a `Monkhorst_Pack_Shift` mesh (`SCF/kpoint_hubbard.py`,
+`reduced_kpoint_set`: a k-point list whose density the run averages and whose weights differ or which the group does
+not map onto itself; since 2026-11-28 also a written weighted `Kpoint_List`, which before summed the occupation
+matrices of its own points alone: the Cu cube at U = 4 eV 1.5e-3 Ry off its mesh, bcc Fe on a generalized wedge
+2.2e-2 Ry). Where the Fortran-derived routines refuse the density average of the wedge (a fractional translation that
+no grid spacing near `Grid_Spacing` takes: an atom moved off its site) and the input did not write
+`Symmetrize_Charge_Density`, the grid runs as its time-reversal pairs without the average, as a `Monkhorst_Pack_Grid`
+without a shift block does there, on the grid chosen again for the fewest pairs (fcc Al with its atom off the origin
+at 30 bohr: 216 points and 112 pairs instead of the wedge's 256 points and 128 pairs).
+
+The grid follows the symmetry of the structure, so a structure of lower symmetry (an atom moved, a frozen phonon, a
+restart from a relaxed structure) can take another grid for the same distance: hcp Mg with an atom moved by 0.06 bohr
+took 120 points of 8 operations instead of the 100 of 24 of the symmetric cell, which moved its energy by 3.3e-3 Ry
+against 7.3e-5 Ry for the move on one grid. `begin Kpoint_Superlattice` (three rows: the superlattice vectors in
+lattice coordinates) and `begin Kpoint_Superlattice_Shift` (0 or 0.5 of each generating vector of the k lattice, the
+dual basis of those rows) with `Kpoint_Method: generalized`, the lines parsec.out prints, take a grid as it is, reduced
+by the operations of the run that keep it: displaced structures and restarts then share one grid. The routes that run
+the whole grid (forces and moving atoms, spinors, slabs, wires, `Create_DOS`, `Output_GW`) take the grid of the
+fewest points (of the fewest time-reversal pairs for the forces of the default routines) instead of the fewest
+irreducible points: the moved hcp Mg 84 points instead of 120, the moved 8-atom Si cube 16 instead of 32. On an oblique
+cell of the default routines those points are counted as the run solves them, a point of the zone boundary as each
+of its equally short images (`Grid.generalized_kgrid.solved_points`): primitive Si with an atom moved, at 29 bohr,
+takes the 4x4x4 grid shifted along the first generating vector (32 pairs, 32 solves) instead of the one shifted along
+the other two (32 pairs, 42 solves).
+
+Accuracy against the points solved: PBE, |F - F_ref| per atom against a dense Gamma-centred mesh of the same routines
+(Si 12x12x12 at 300 K, the metals and graphene at 1000 K), "k" the points the run solves:
+
+| cell (routines, operations) | Gamma-centred mesh | shifted mesh | generalized grid (Kpoint_Min_Distance) |
+|---|---|---|---|
+| Si, h 0.45 (default, 12) | 4^3 14 k 6.9, 6^3 34 k 0.88, 8^3 71 k 0.14 mRy | 4^3 10 k 0.10, 6^3 28 k 0.0023 | 21: 8 k 0.70, 29: 10 k 0.10 (the shifted 4^3), 36: 23 k 0.014, 43: 28 k 0.0023 (the shifted 6^3) |
+| Si, h 0.45 (Fortran, 48) | 4^3 8 k 6.9, 6^3 16 k 0.88, 8^3 29 k 0.14 | 4^3 10 k 0.099, 6^3 28 k 0.0022 | 29: 6 k 0.66, 36: 10 k 0.096, 58: 28 k 0.0013 |
+| fcc Al, h 0.4 (Fortran, 48) | 6^3 16 k 4.9, 8^3 29 k 0.35, 12^3 72 k 0.57 | 8^3 60 k 0.28, 12^3 182 k 0.045 | 30: 10 k 2.95, 40: 28 k 0.49, 60: 60 k 0.29 |
+| fcc Cu, h 0.3 (default, 12) | 8^3 71 k 2.4, 10^3 124 k 0.95, 12^3 202 k 0.27 | 4^3 10 k 4.1, 8^3 60 k 0.14 | 20: 12 k 0.51, 30: 50 k 0.27, 40: 80 k 0.12, 50: 158 k 0.042 |
+| hcp Mg, h 0.45 (Fortran, 24) | 6x6x4 21 k 2.1, 8x8x5 30 k 1.0, 10x10x6 56 k 0.098 | 6x6x4 24 k 0.48, 8x8x5 60 k 0.56 | 30: 10 k 0.53, 40: 24 k 0.11 |
+| graphene slab, h 0.35 (D6h, 24) | 9x9 12 irreducible 0.41, 12x12 19 irr. 0.18, 15x15 27 irr. 0.056 | 6x6 12 k 0.36, 12x12 42 k 0.054 | 45: 10x10 14 irr. 0.19, 60: 13x13 21 irr. 0.097, 75: 17x17 33 irr. 0.038 |
+
+Against the Gamma-centred meshes that a `Monkhorst_Pack_Grid` without a shift block gives, the generalized grid
+reaches the same error with 2 to 10 times fewer points solved in Si, Cu and hcp Mg (Cu below 1 mRy/atom: 12 against
+124 points); against the best shifted mesh it is as good in Si, better at the coarse end in Cu (12 against 60 points
+for 0.5 mRy/atom) and hcp Mg (10 against 24 points), and no better in fcc Al, whose error at this smearing is not
+monotonic in the distance. A hexagonal slab keeps only Gamma-centred n x n grids (half a shift breaks the six-fold
+axis), so graphene gains nothing, and a slab runs every point of its grid (its Monkhorst-Pack wedge is not used).
 
 ## Modular Python API
 

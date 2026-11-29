@@ -27,10 +27,15 @@ group (``symm_scalar``) before the Hartree potential.
 :func:`run_self_consistent_soc_kpoints_spin_polarized` adds collinear spin
 polarization (spin along z): a diagonal ``+/-xc_delta`` Zeeman-like term in
 each k-point's spinor Hamiltonian and separately mixed up/down potentials, as
-in the cluster :mod:`self_consistent_soc_spin_polarized`.  This port's own
-grid is the full unreduced Monkhorst-Pack grid; Fortran's reduced grid (an
-input with ``Monkhorst_Pack_Shift``) identifies ``k`` and ``-k`` here too, as
-``irrbz.f90`` does for every calculation but a non-collinear one.
+in the cluster :mod:`self_consistent_soc_spin_polarized`.  The default
+routines reduce its mesh to the wedge of the magnetic group of the initial
+moments (``PARSEC_MAGNETIC_KPOINT_WEDGE``; the spin densities averaged over it,
+an element that turns the moments over exchanging the two channels,
+:func:`parsec_python.Grid.magnetic_group.symmetrize_collinear_channels`), or
+keep the whole mesh; Fortran's reduced grid (an input with
+``Monkhorst_Pack_Shift`` on the Fortran-derived routines) identifies ``k`` and
+``-k`` here too, as ``irrbz.f90`` does for every calculation but a
+non-collinear one.
 
 Not included: non-collinear magnetism (an off-diagonal ``B_xc.sigma`` term).
 """
@@ -41,6 +46,7 @@ from typing import Callable
 
 import numpy as np
 
+from .spin_residual import spin_loop_residual_metrics
 from ..Eigensolvers import (
     ChebDavSettings,
     ChebFFSettings,
@@ -61,6 +67,7 @@ from .kpoint_weights import KPointWeights, validated_kpoint_weights
 from .orbital_density import weighted_square_sum
 from .stage_timer import StageTimer, solver_residual_max, solver_timings
 from ..Mixer import make_mixer, potential_residual_metrics
+from ..Mixer.schemes import mixer_note, scheme_mixer
 from ..SCF.pbc import PeriodicPreparedSinglePointSystem
 from .self_consistent_soc import first_iteration_degree, initial_spinor_potentials
 from .filter_degree import LaterFilterDegree
@@ -95,6 +102,8 @@ def _eigval_settings(
     system: PeriodicPreparedSinglePointSystem,
     filter_degree: int,
     tolerance: float | None = None,
+    *,
+    occupied_level: float | None = None,
 ) -> EigvalSettings:
     """First-solver and later-filter policy for the complex (k-point) drivers.
 
@@ -106,6 +115,8 @@ def _eigval_settings(
     run as in :func:`parsec_python.Eigensolvers.solve_eigval`.
     ``tolerance`` replaces ``Diag_Tolerance`` (``Dynamic_Diag_Tol``: the
     tolerance of the SCF iteration, parsec.F90:1106-1111, 1302-1311).
+    ``occupied_level`` is the highest occupied level of the step before
+    (``PARSEC_FILTER_DEGREE_PLAN=rate``, :mod:`parsec_python.Eigensolvers.filter_plan`).
     """
     eigensolver_settings = system.input.eigensolver
     if eigensolver_settings.method not in ("chebff", "chebdav", "arpack", "diagla"):
@@ -117,7 +128,7 @@ def _eigval_settings(
     if tolerance is None:
         tolerance = eigensolver_settings.tolerance
     chebff_options, chebdav_options, subspace_options = solver_option_fields(
-        eigensolver_settings, tolerance, filter_degree
+        eigensolver_settings, tolerance, filter_degree, occupied_level
     )
     return EigvalSettings(
         **iterative_solver_fields(
@@ -186,6 +197,32 @@ def _state_sz(spinors_by_k: list[np.ndarray], xp=np) -> np.ndarray:
     return np.concatenate(moments)
 
 
+def _placed(values: np.ndarray, columns, states: int) -> np.ndarray:
+    """``values`` of the states ``columns`` of a task placed among its ``states`` states (zeros elsewhere): the part of
+    a rank of the MPI k-point pools, which the sum over the ranks completes."""
+
+    placed = np.zeros(int(states), dtype=np.float64)
+    placed[np.asarray(columns, dtype=np.int64)] = values
+    return placed
+
+
+class SpinorMomentExtras:
+    """The ``extras`` of a spinor k-point job without forces: the ``<S_z>`` of the states of a task (:func:`_state_sz`),
+    or with ``columns`` (the ranks of the MPI k-point pools, ``KPointJob.extras_by_columns``) those of the states
+    ``columns`` among the ``states`` of the task, zeros elsewhere."""
+
+    compute_forces = False
+
+    def __init__(self, states: int) -> None:
+        self.states = int(states)
+
+    def __call__(self, task, vectors, xp=np, columns=None) -> np.ndarray:
+        moments = _state_sz([vectors], xp)
+        if columns is None:
+            return moments
+        return _placed(moments, columns, self.states)
+
+
 def _validated_k_points(
     k_points: np.ndarray, weights: np.ndarray, caller: str
 ) -> tuple[np.ndarray, KPointWeights]:
@@ -213,6 +250,16 @@ def _symmetrized(system, densities: dict[str, np.ndarray], spin: bool):
     if group is None:
         return densities, ()
     volume_element = system.grid.volume_element
+    from ..Grid.magnetic_group import magnetic_group_of, symmetrize_collinear_channels
+
+    magnetic = magnetic_group_of(system) if spin else None
+    if magnetic is not None:
+        # the wedge of the magnetic group of the moments along z (PARSEC_MAGNETIC_KPOINT_WEDGE): an element that
+        # exchanges the spin channels averages the magnetization with the opposite sign
+        up, down, reports = symmetrize_collinear_channels(
+            densities["up"], densities["down"], group, magnetic, volume_element
+        )
+        return {"up": up, "down": down}, reports
     if not spin:
         density, report = symmetrize_density(densities["density"], group, volume_element)
         return {"density": density}, (report,)
@@ -269,6 +316,11 @@ class SpinorForceExtras:
     device; the overlaps are formed there and only the ``(atoms, 3)`` result comes back.  The occupations of a
     k-point are weighted by ``weight``, or by its own entry of ``k_weights`` where the weights differ (an irreducible
     wedge or the time-reversal pairs of a mesh, ``PARSEC_SOC_KPOINT_WEDGE``), as its density is.
+
+    Both are sums over the states: with ``columns`` (the indices of the columns of ``vectors`` among the ``states`` of
+    the k-point: a rank of the MPI k-point pools, ``KPointJob.extras_by_columns``) the moments of those states are
+    placed among the ``states`` (zeros elsewhere) and the force is that of those states, so that the sum over the ranks
+    gives the whole.
     """
 
     def __init__(
@@ -279,6 +331,7 @@ class SpinorForceExtras:
         operators_for,
         compute_forces: bool,
         k_weights: np.ndarray | None = None,
+        states: int | None = None,
     ) -> None:
         self.system = system
         self.k_points = k_points
@@ -288,17 +341,23 @@ class SpinorForceExtras:
         self.compute_forces = bool(compute_forces)
         self.atom_count = len(system.atoms)
         self.final_occupations: dict[int, np.ndarray] = {}
+        # the states of a k-point (the length of the moments of a task by columns)
+        self.states = None if states is None else int(states)
 
     def set_occupations(self, occupations_by_k) -> None:
         self.final_occupations.update(enumerate(occupations_by_k))
 
-    def __call__(self, task, vectors, xp=np) -> np.ndarray:
+    def __call__(self, task, vectors, xp=np, columns=None) -> np.ndarray:
         moments = _state_sz([vectors], xp)
+        if columns is not None:
+            if self.states is None:
+                raise ValueError("the moments of a task by columns need the states of a k-point (states)")
+            moments = _placed(moments, columns, self.states)
         if not self.compute_forces:
             return moments
-        return np.concatenate((moments, self._force(task, vectors, xp).ravel()))
+        return np.concatenate((moments, self._force(task, vectors, xp, columns).ravel()))
 
-    def _force(self, task, vectors, xp) -> np.ndarray:
+    def _force(self, task, vectors, xp, columns=None) -> np.ndarray:
         system = self.system
         nonlocal_k, soc_k = self.operators_for(task)
         atoms = system.cell_atoms
@@ -315,16 +374,21 @@ class SpinorForceExtras:
             if soc_k
             else None
         )
+        occupations = np.asarray(self.final_occupations[task], dtype=float)
+        if columns is not None:
+            occupations = occupations[np.asarray(columns, dtype=np.int64)]
         return spinor_nonlocal_forces(
             nonlocal_k,
             gradients,
             spin_orbit,
             vectors,
-            (self.weight if self.k_weights is None else float(self.k_weights[task]))
-            * np.asarray(self.final_occupations[task], dtype=float),
+            (self.weight if self.k_weights is None else float(self.k_weights[task])) * occupations,
             self.atom_count,
             xp=xp,
         )
+
+    #: The force terms of the extras, each ``(atoms, 3)`` (the nonlocal force here).
+    terms = 1
 
     def collect(self, solver) -> tuple[np.ndarray, np.ndarray | None]:
         """``(state moments of every k-point, nonlocal force or None)`` once the solver has run its last pass."""
@@ -332,10 +396,37 @@ class SpinorForceExtras:
         parts = solver.extras()
         if not self.compute_forces:
             return np.concatenate(parts), None
-        width = 3 * self.atom_count
+        width = 3 * self.terms * self.atom_count
         moments = np.concatenate([part[:-width] for part in parts])
-        forces = np.sum([part[-width:] for part in parts], axis=0).reshape(self.atom_count, 3)
-        return moments, forces
+        forces = np.sum([part[-width:] for part in parts], axis=0)
+        if self.terms == 1:
+            return moments, forces.reshape(self.atom_count, 3)
+        return moments, forces.reshape(self.terms, self.atom_count, 3)
+
+
+class FortranSpinorForceExtras(SpinorForceExtras):
+    """The extras of a spinor k-point job whose forces are those of the Fortran-derived routines
+    (:func:`parsec_python.Forces.spin_orbit_fortran.compute_spin_orbit_forces`): the moments of the states and the
+    Kleinman-Bylander and spin-orbit terms of :func:`parsec_python.Forces.spin_orbit_fortran.kpoint_spinor_force_terms`,
+    by columns where asked (the ranks of the MPI k-point pools, which gather no spinors of the k-points for those
+    forces), the orbitals of a device on the host.  :meth:`collect` returns the two terms summed over the k-points,
+    ``(2, atoms, 3)``."""
+
+    terms = 2
+
+    def _force(self, task, vectors, xp, columns=None) -> np.ndarray:
+        from ..Forces.spin_orbit_fortran import kpoint_spinor_force_terms
+
+        occupations = np.asarray(self.final_occupations[task], dtype=float)
+        if columns is not None:
+            occupations = occupations[np.asarray(columns, dtype=np.int64)]
+        get = getattr(vectors, "get", None)
+        host = np.asarray(get() if get is not None else vectors)
+        weight = self.weight if self.k_weights is None else float(self.k_weights[task])
+        separable, spin_orbit = kpoint_spinor_force_terms(
+            self.system, np.asarray(self.k_points[task], dtype=float), weight, host, occupations
+        )
+        return np.concatenate((np.ravel(separable), np.ravel(spin_orbit)))
 
 
 def import_subspaces(solver, warm_start) -> None:
@@ -351,7 +442,13 @@ def export_subspaces(solver):
     """The ``{k-point: state}`` eigensubspaces of a k-point solver, or ``None`` where it cannot export them."""
 
     exporter = getattr(solver, "export_states", None)
-    return exporter() if exporter is not None else None
+    if exporter is None:
+        return None
+    try:
+        return exporter()
+    except NotImplementedError:
+        # the MPI k-point pools keep the Ritz states on their ranks: the next structure starts afresh
+        return None
 
 
 def _spinor_hamiltonian(
@@ -386,11 +483,14 @@ def _spinor_solver(
     compute_forces: bool = False,
     k_weights: np.ndarray | None = None,
     geometry: dict | None = None,
+    levels=None,
 ) -> tuple[object, SpinorForceExtras]:
     """Parallel solver of the spinor Bloch problems, one task per k-point, and its ``extras`` (see
     :class:`SpinorForceExtras`; ``k_weights`` are the weights of unequally weighted k-points for the force).
     ``geometry``: what a solver that splits the k-points into double-group sectors needs (``spinor``, the grid, the
     atoms, the k-points and their weights, the lattice and the density group; :func:`_sector_geometry`), or ``None``.
+    ``levels`` (the loop's :class:`~parsec_python.SCF.filter_degree.LaterFilterDegree`) gives the settings of each
+    solve the occupied level of the step before (``PARSEC_FILTER_DEGREE_PLAN``); ``None``: none.
 
     The Bloch-phase nonlocal and spin-orbit projectors of a k-point are built
     once, by the worker that owns it.  ``potentials`` carries ``V`` (the local
@@ -416,26 +516,42 @@ def _spinor_solver(
             xc_field=potentials.get("field"),
         )
 
-    extras = SpinorForceExtras(system, k_points, weight, operators_for, compute_forces, k_weights)
+    # (compute_forces "fortran": the terms of the Fortran-derived routines, FortranSpinorForceExtras)
+    extras = (FortranSpinorForceExtras if compute_forces == "fortran" else SpinorForceExtras)(
+        system, k_points, weight, operators_for, bool(compute_forces), k_weights, states=number_of_states
+    )
     solver = make_kpoint_solver(
         KPointJob(
             k_points.shape[0] if tasks is None else tasks,
             number_of_states,
             # Dynamic_Diag_Tol hands the tolerance of the iteration as well.
-            lambda degree, tolerance=None: _eigval_settings(system, degree, tolerance),
+            lambda degree, tolerance=None: _eigval_settings(
+                system, degree, tolerance, occupied_level=None if levels is None else levels.occupied_level
+            ),
             make_hamiltonian,
             accumulate,
             extras=extras,
             geometry=geometry,
+            # the moments and forces sum over the states (the MPI k-point pools, PARSEC_MPI_SPINOR_POOLS)
+            extras_by_columns=True,
+            spinor=True,
         ),
         problem_size=system.grid.size,
     )
+    _refuse_row_forces(solver, compute_forces)
+    return solver, extras
+
+
+def _refuse_row_forces(solver, compute_forces: bool) -> None:
+    """Stop a force run on the row-distributed MPI k-point solver (``PARSEC_MPI_SPINOR_POOLS=off``), whose extras are
+    sums over blocks of rows: a product of overlaps is not."""
+
     if compute_forces and type(solver).__name__ == "MPIKPointSolver":
         raise NotImplementedError(
             "the nonlocal force of the row-distributed MPI k-point solver is not implemented: its extras are "
-            "sums over row blocks, which does not apply to a product of overlaps"
+            "sums over row blocks, which does not apply to a product of overlaps (PARSEC_MPI_SPINOR_POOLS=auto "
+            "solves the spinors on the MPI k-point pools, which form it)"
         )
-    return solver, extras
 
 
 def _sector_geometry(
@@ -451,7 +567,8 @@ def _sector_geometry(
     """What the solver of the double-group sectors of the k-points of a spin-orbit loop needs
     (``PARSEC_SOC_KPOINT_SECTORS``, :mod:`parsec_python.acceleration.SCF.kpoint_spinor_sectors`), ``None`` under
     ``off`` (the job of before) or where the accelerated package is not installed.  ``magnetic``: the loop of a
-    collinear magnetization along z, which takes them under ``PARSEC_SOC_SPIN_KPOINT_SECTORS=on`` only.
+    collinear magnetization along z, which takes them under ``PARSEC_SOC_SPIN_KPOINT_SECTORS`` (``auto``: the
+    operations its spin densities are averaged over alone).
     ``noncollinear``: the non-collinear loop (``PARSEC_NONCOLLINEAR_KPOINT_SECTORS``, with or without spin-orbit
     species), with the initial moment of every atom (``initial_spin_polarization`` of its species times its
     ``initial_moment``) and ``field``, the exchange-correlation field ``B_xc`` of its first eigenproblem."""
@@ -469,10 +586,24 @@ def _sector_geometry(
             return None
     elif soc_kpoint_sectors_setting() == "off":
         return None
-    if magnetic and soc_spin_kpoint_sectors_setting() == "off":
+    spin_setting = soc_spin_kpoint_sectors_setting() if magnetic else None
+    if magnetic and spin_setting == "off":
         return None
     n_kpoints = int(np.asarray(k_points).reshape(-1, 3).shape[0])
     atoms = tuple(system.cell_atoms)
+    density_symmetry = getattr(system, "density_symmetry", None)
+    if magnetic:
+        from ..Grid.magnetic_group import channel_signs, magnetic_group_of
+
+        group = magnetic_group_of(system)
+        if group is not None and np.any(channel_signs(group) < 0):
+            # (the wedge of the magnetic group of an antiferromagnet: its elements that exchange the spin channels keep
+            # the density, not the potential of a channel; the sectors count the others alone)
+            from ..Grid.magnetic_group import element_subset
+            from ..Grid.space_group import periodic_grid_symmetry
+
+            kept = [index for index, sign in enumerate(channel_signs(group)) if sign > 0]
+            density_symmetry = periodic_grid_symmetry(system.grid, element_subset(group, kept))
     geometry = {
         "spinor": True,
         "grid": system.grid,
@@ -480,9 +611,11 @@ def _sector_geometry(
         "k_points": np.asarray(k_points, dtype=np.float64),
         "weights": np.asarray([weighting.of_k(task) for task in range(n_kpoints)], dtype=np.float64),
         "lattice": np.asarray(system.input.periodic_cell.lattice_vectors, dtype=np.float64),
-        "density_symmetry": getattr(system, "density_symmetry", None),
+        "density_symmetry": density_symmetry,
         "forces": bool(compute_forces),
         "magnetic": bool(magnetic),
+        # PARSEC_SOC_SPIN_KPOINT_SECTORS=auto: the operations the spin densities are averaged over alone
+        "magnetic_strict": spin_setting == "auto",
     }
     if noncollinear:
         specifications = system.input.pseudopotentials
@@ -592,6 +725,9 @@ def run_self_consistent_soc_kpoints(
     # on the default routines, PARSEC_SOC_KPOINT_WEDGE) weight the force of every k-point by its own weight, as its
     # density; the forces of a wedge are completed over its group afterwards
     # (Forces.periodic.reduced_kpoint_operations).
+    filter_degree = system.input.eigensolver.filter_degree
+    minimum_filter_degree = max(10, system.input.eigensolver.filter_degree_delta + 1)
+    degree_schedule = LaterFilterDegree.for_loop(filter_degree, minimum_filter_degree)
     solver, extras = _spinor_solver(
         system,
         k_points,
@@ -602,11 +738,9 @@ def run_self_consistent_soc_kpoints(
         k_weights=None if weighting.uniform else weighting.weights,
         # the double-group sectors of the k-points (PARSEC_SOC_KPOINT_SECTORS; None under off: the job of before)
         geometry=_sector_geometry(system, k_points, weighting, compute_forces),
+        levels=degree_schedule,
     )
     mixer = make_mixer(system.input.mixing)
-    filter_degree = system.input.eigensolver.filter_degree
-    minimum_filter_degree = max(10, system.input.eigensolver.filter_degree_delta + 1)
-    degree_schedule = LaterFilterDegree.for_loop(filter_degree, minimum_filter_degree)
     # Dynamic_Diag_Tol: 0.1 for the first iteration (parsec.F90:1106-1111).
     dynamic_tolerance = system.input.eigensolver.dynamic_tolerance
     diagonalization_tolerance = first_diagonalization_tolerance(system.input.eigensolver)
@@ -755,6 +889,8 @@ def run_self_consistent_soc_kpoints(
             filter_degree = degree_schedule.after_iteration(
                 iteration, metrics.weighted, settings.approach_criterion, settings.degree_decrease_after
             )
+            # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py): the occupied level of every k-point
+            degree_schedule.note_levels(pooled_eigenvalues, pooled_occupations)
             if selected_residual < settings.convergence_criterion:
                 converged = True
                 break
@@ -928,25 +1064,28 @@ def run_self_consistent_soc_kpoints_spin_polarized(
             "down": (weight_k / dV) * weighted[rows:],
         }
 
-    if compute_forces and not weighting.uniform:
+    if compute_forces and compute_forces != "fortran" and not weighting.uniform:
         raise NotImplementedError(
             "the nonlocal force of a spinor k-point run accumulated in the SCF step (compute_forces, Andrew "
             "Grieder's ionic loops) needs equal k-point weights"
         )
+    filter_degree = system.input.eigensolver.filter_degree
+    minimum_filter_degree = max(10, system.input.eigensolver.filter_degree_delta + 1)
+    degree_schedule = LaterFilterDegree.for_loop(filter_degree, minimum_filter_degree)
     solver, extras = _spinor_solver(
         system,
         k_points,
         number_of_states,
         accumulate,
         weight=weighting.weight if weighting.uniform else 1.0,
+        # (the terms of the Fortran-derived routines weight every k-point by its own weight, as its density)
+        **({"k_weights": weighting.weights} if compute_forces == "fortran" and not weighting.uniform else {}),
         compute_forces=compute_forces,
-        # the sectors about z of the magnetization (PARSEC_SOC_SPIN_KPOINT_SECTORS=on, opt-in; None: the job of before)
+        # the sectors about z of the magnetization (PARSEC_SOC_SPIN_KPOINT_SECTORS; None: the job of before)
         geometry=_sector_geometry(system, k_points, weighting, compute_forces, magnetic=True),
+        levels=degree_schedule,
     )
-    mixer = make_mixer(system.input.mixing)
-    filter_degree = system.input.eigensolver.filter_degree
-    minimum_filter_degree = max(10, system.input.eigensolver.filter_degree_delta + 1)
-    degree_schedule = LaterFilterDegree.for_loop(filter_degree, minimum_filter_degree)
+    mixer = scheme_mixer(make_mixer(system.input.mixing), channels=2)
     # Dynamic_Diag_Tol: 0.1 for the first iteration (parsec.F90:1106-1111).
     dynamic_tolerance = system.input.eigensolver.dynamic_tolerance
     diagonalization_tolerance = first_diagonalization_tolerance(system.input.eigensolver)
@@ -1011,7 +1150,7 @@ def run_self_consistent_soc_kpoints_spin_polarized(
             output_combined = np.concatenate([output_potential_up, output_potential_down])
             density_combined = np.concatenate([density_up_out, density_down_out])
             with timer.stage("mixing_energy"):
-                metrics = potential_residual_metrics(
+                metrics = spin_loop_residual_metrics(
                     input_combined,
                     output_combined,
                     density_combined,
@@ -1047,14 +1186,14 @@ def run_self_consistent_soc_kpoints_spin_polarized(
             if dynamic_tolerance:
                 # parsec.F90:1302-1311 with this loop's SRE.
                 diagonalization_tolerance = next_diagonalization_tolerance(
-                    system.input.eigensolver, diagonalization_tolerance, (metrics.weighted,)
+                    system.input.eigensolver, diagonalization_tolerance, metrics.tolerance_residuals
                 )
             if callback is not None:
                 callback(
                     SelfConsistentSOCIteration(
                         iteration=iteration,
                         # PARSEC_FILTER_DEGREE_STALL: the NOTE of a restoration (once)
-                        filter_degree_note=degree_schedule.take_note(),
+                        filter_degree_note=degree_schedule.take_note() + mixer_note(mixer),
                         weighted_residual=metrics.weighted,
                         plain_residual=metrics.plain,
                         energies=energies,
@@ -1098,6 +1237,8 @@ def run_self_consistent_soc_kpoints_spin_polarized(
             filter_degree = degree_schedule.after_iteration(
                 iteration, metrics.weighted, settings.approach_criterion, settings.degree_decrease_after
             )
+            # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py): the occupied level of every k-point
+            degree_schedule.note_levels(pooled_eigenvalues, pooled_occupations)
             if selected_residual < settings.convergence_criterion:
                 converged = True
                 break

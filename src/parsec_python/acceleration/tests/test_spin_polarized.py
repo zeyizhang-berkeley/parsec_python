@@ -450,7 +450,9 @@ class CuPyBackendTests(_BackendCases, unittest.TestCase):
                 self.assertIn("sectors", details["spin_symmetry_sectors"])
             else:
                 self.assertTrue(details["orbital_symmetry"].startswith("full grid (spin-polarized"))
-                self.assertIn("local spin density", details["xc_implementation"])
+                # (the device spin CA-LDA of a cluster since 2026-11-28; "vectorized NumPy CA/PZ local spin density"
+                # under PARSEC_DEVICE_SPIN_XC_CLUSTERS=off, test_cluster_spin_xc.py)
+                self.assertEqual(details["xc_implementation"], "CuPy float64 spin-polarized CA-LDA")
                 self.assertIsNone(system.scalar_field_adapter)
             totals[mode] = result.energies.total
         _, plain_system, plain = _solve("h2o_nospin_ca", self.backend)

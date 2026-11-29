@@ -7,7 +7,10 @@ Every rank holds rows ``[start, stop)`` of the Ritz subspace of every task, appl
 its rows (:mod:`..Hamiltonian.distributed_bloch`: halo rows from the neighbours, projector overlaps
 summed over the ranks) and takes part in the orthonormalization, the Rayleigh-Ritz projection and
 the residuals, whose reductions are ``count x count`` matrices
-(:mod:`..Eigensolvers.chebff_spinor`).  The tasks are solved one after the other.
+(:mod:`..Eigensolvers.chebff_spinor`).  The tasks are solved one after the other.  The jobs of the spinor drivers
+take it under ``PARSEC_MPI_SPINOR_POOLS=off`` only (by default they run on the k-point pools of
+:mod:`.kpoint_pools`, which also share a basis too large for one device by columns over the ranks of a pool), and a
+job whose extras do not sum over the states.
 
 The SCF driver is replicated on every rank (see :mod:`..Parallel.mpi`): all ranks receive the same
 eigenvalues, so the Fermi level and the occupations agree; the densities are formed from the local

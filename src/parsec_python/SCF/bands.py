@@ -322,6 +322,30 @@ def load_scf_for_bands(archive_path, problem, system, mode: str):
         if "run_states_per_kpoint" in files:
             # the states of a k-point of the run (a mesh solved as its supercell lists fewer levels at some)
             number_of_states = int(archive["run_states_per_kpoint"])
+        elif mode == "scalar" and k_count == 1:
+            # A Gamma SCF in the sectors of the point group lists every weighted level for each partner, so that its
+            # last level may complete a multiplet past States_Num (782 levels for States_Num 778 of an Ag108 cell under
+            # PARSEC_WEIGHTED_STATE_COUNT=off): the bands take the States_Num lowest levels and the Fermi level of
+            # those, as the band stage after that SCF does (acceleration/Output/post_scf.py, band_hand_over).  Only
+            # that surplus is cut (the levels past States_Num equal to the last one kept, to 1e-8 Ry), and only where
+            # States_Num holds the occupied levels; an archive with more levels of its own (a run with another
+            # States_Num) keeps its count and Fermi level.
+            from .single_point import _number_of_states
+
+            count = _number_of_states(system)
+            levels = np.asarray(archive[eigenvalue_key], dtype=np.float64).reshape(-1)
+            surplus = levels[count:] if levels.size > count > 0 else levels[:0]
+            if (
+                surplus.size
+                and np.all(np.abs(surplus - levels[count - 1]) <= 1.0e-8 * max(1.0, abs(float(levels[count - 1]))))
+                and 2 * count >= float(system.electron_count)
+            ):
+                from ..Occupations import fermi_occupations
+
+                fermi_level = fermi_occupations(
+                    levels[:count], system.electron_count, problem.scf.fermi_temperature_kelvin
+                ).fermi_level
+                return potentials, float(fermi_level), count
         return potentials, float(archive["fermi_level_ry"]), number_of_states
 
 

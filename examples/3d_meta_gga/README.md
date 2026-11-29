@@ -47,7 +47,11 @@ QE at 200 Ry, dual 8. PBE:
 | 2x2x2 | -15.57491210 | -15.57491928 | +7.18e-06 | 0.6102 | 0.6102 | -0.0 |
 | 4x4x4 | -15.74871176 | -15.74871754 | +5.78e-06 | 0.7002 | 0.7002 | -0.0 |
 
-The logs are of 24 November 2026. Their defaults integrate the Kleinman-Bylander energies exactly on the logarithmic
+The logs are of 28 November 2026. Their k-point loop takes the Rayleigh-Ritz step of the filtered block itself
+(`PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES=all`, the default since 28 November 2026; the route line of the logs reads
+"filter and Rayleigh-Ritz on the device"): every total, level and iteration count is that of the logs of 24 November
+2026, and of `PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES=block` (a QR in every pass, as before), to the printed digits.
+Their defaults integrate the Kleinman-Bylander energies exactly on the logarithmic
 mesh (Simpson's value to 1e-12 relative, as QE) and Fourier-filter the local potential and the projectors to the grid
 (`PARSEC_LOCAL_FILTER=all`, the default since 23 November 2026): the PBE totals lie 7.2e-6 and 5.8e-6 Ry per cell
 above QE's. With the tables of the file (`PARSEC_LOCAL_FILTER=off`, the logs of 23 November 2026, reproduced to the
@@ -82,23 +86,27 @@ In a cell sampled at the Gamma point alone, every occupied orbital can have a ze
 (`z = tau_W/tau`; the density form of the gradient under `auto`) may then stall or diverge, whatever
 `LibXC_Tau_Threshold` and `LibXC_Enforce_FHC` say, and the orbital form (`PARSEC_META_GGA_GRADIENT=orbital`) does
 not converge reliably either. The `tpss` input of `Si_k222` with `Monkhorst_Pack_Grid 1 1 1` (`main.py`, `Max_Iter
-200`, `Convergence_Criterion 1e-6 Ry`; A100, 24 November 2026):
+200`, `Convergence_Criterion 1e-6 Ry`; A100, 28 November 2026; SRE the charge-weighted one of the log):
 
-- density form: at h = 0.25 bohr the SCF stalls (SRE between 4.5e-3 and 1.7e-1 in the last 100 of 200 iterations);
-  at h = 0.40 it converges in 21 iterations.
-- orbital form: not converged in 200 iterations at h = 0.25 bohr (SRE 1.7e-5 to 3.6e-4 in the last 100) nor at
-  h = 0.16 (3.1e-6 to 6.7e-5); at the last iteration E - E_PBE lies +0.18 and -0.25 mRy from QE's
-  (-43.673 mRy, QE 7.5 at Gamma) and the gap 43 and 6 meV below QE's 3.801 eV.
+- density form: at h = 0.25 bohr the SCF stalls (SRE between 2.8e-2 and 1.7e-1 in the last 100 of 200 iterations);
+  at h = 0.40 it converges in 22 iterations.
+- orbital form: not converged in 200 iterations at h = 0.25 bohr (SRE 2.3e-5 to 3.9e-4 in the last 100); at
+  h = 0.16 it converges only in iteration 194 (SRE 7.3e-7 to 7.5e-5 in the last 100; with
+  `PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES=block` it ends 200 iterations unconverged, 1.7e-6 to 3.9e-5). At the last
+  iteration E - E_PBE lies +0.21 and -0.25 mRy from QE's (-43.673 mRy, QE 7.5 at Gamma) and the gap 41 and 5 meV
+  below QE's 3.801 eV.
 
 The k-point loop of the check script below (`--kmesh 1 --functional tpss`, the same settings) behaves alike: the
 density form stalls at h = 0.25 and diverges at h = 0.40 (the energy jumps to some +200 Ry within ten iterations),
-the orbital form ends its 200 iterations at an SRE of 1.2e-4 (h = 0.25) and 4.4e-6 (h = 0.16, after transient
-blow-ups of the energy). The same holds with the tables of the file (`PARSEC_LOCAL_FILTER=off`), and for the code of
-8 November 2026, with which this section was first written: on both routes its orbital form also ended 200
-iterations unconverged (at h = 0.25 the check script reached an SRE of 1.8e-6, E - E_PBE within 0.05 mRy of QE's and
-the gap 25 meV below it), so the iteration counts given then (125 and 173) are not reproduced; small numerical
-changes move such a loop between stalling and converging. Use a k-mesh: the 2x2x2 and 4x4x4 rows above converge in
-17 and 18 iterations. SCAN and r2SCAN, written with `alpha`, are not affected.
+the orbital form ends its 200 iterations at an SRE of 2.3e-4 (h = 0.25) and 1.1e-5 (h = 0.16, after transient
+blow-ups of the energy). The loops repeat to the last digit from run to run, but small numerical changes move them
+between stalling and converging: on the code of 24 November 2026 the orbital form on `main.py` ended unconverged at
+both spacings (SRE 1.7e-5 to 3.6e-4 and 3.1e-6 to 6.7e-5 in the last 100), the check script at 1.2e-4 and 4.4e-6;
+the tables of the file (`PARSEC_LOCAL_FILTER=off`) gave the same behaviour then; and the code of 8 November 2026,
+with which this section was first written, also ended 200 iterations of the orbital form unconverged on both routes
+(at h = 0.25 the check script reached an SRE of 1.8e-6, E - E_PBE within 0.05 mRy of QE's and the gap 25 meV below
+it), so the iteration counts given then (125 and 173) are not reproduced. Use a k-mesh: the 2x2x2 and 4x4x4 rows
+above converge in 17 and 18 iterations. SCAN and r2SCAN, written with `alpha`, are not affected.
 
 ## Costs
 
@@ -108,24 +116,30 @@ memory of the process):
 
 | mesh | irreducible k-points | functional | SCF iterations | wall (s) | peak device memory (GiB) |
 |---|---|---|---|---|---|
-| 2x2x2 | 3 | PBE | 12 | 6.3 | 0.7 |
-| 2x2x2 | 3 | SCAN | 18 | 14.0 | 0.9 |
-| 2x2x2 | 3 | r2SCAN | 15 | 12.3 | 0.9 |
-| 2x2x2 | 3 | TPSS | 18 | 13.0 | 0.9 |
-| 4x4x4 | 8 | PBE | 11 | 9.9 | 0.9 |
-| 4x4x4 | 8 | SCAN | 17 | 21.2 | 1.0 |
-| 4x4x4 | 8 | r2SCAN | 16 | 19.6 | 1.0 |
-| 4x4x4 | 8 | TPSS | 17 | 19.6 | 1.0 |
+| 2x2x2 | 3 | PBE | 12 | 5.7 | 0.7 |
+| 2x2x2 | 3 | SCAN | 18 | 12.9 | 0.8 |
+| 2x2x2 | 3 | r2SCAN | 15 | 11.4 | 0.8 |
+| 2x2x2 | 3 | TPSS | 18 | 11.6 | 0.8 |
+| 4x4x4 | 8 | PBE | 11 | 7.4 | 0.9 |
+| 4x4x4 | 8 | SCAN | 17 | 18.2 | 1.0 |
+| 4x4x4 | 8 | r2SCAN | 16 | 16.2 | 1.0 |
+| 4x4x4 | 8 | TPSS | 17 | 17.3 | 1.0 |
 
 The orbital terms of a meta-GGA (`tau` of the orbitals of every k-point and `-div(vtau grad)` in every Bloch
-Hamiltonian) and the evaluation of libxc on the GPU make a meta-GGA run 2.0 to 2.2 times as long as PBE here. The
-logs (24 November 2026) are 1.3 to 3.2 s shorter than those of 23 November 2026 (8.9 to 22.6 s): the finiteness
-checks on the device no longer compile CUB reductions on a first run, and the kernels of a run are compiled ahead on
-background threads (`PARSEC_CUPY_COMPILE_AHEAD=auto`, since 24 November 2026; with `off` these inputs take 0.3 to
-1.2 s longer, A100, 24 November 2026), while the projectors filtered to the grid (`PARSEC_LOCAL_FILTER=all`) make
-each application of a Bloch Hamiltonian a little dearer. The k-point loop of these meta-GGAs takes no symmetry
-sectors: since 23 November 2026 a meta-GGA may solve them (`PARSEC_KPOINT_SECTOR_META_GGA=auto`), but they need a
-bulk orthorhombic box of points, and the grid of this fcc cell is not one (the logs say so).
+Hamiltonian) and the evaluation of libxc on the GPU make a meta-GGA run 2.0 to 2.5 times as long as PBE here. The
+logs (28 November 2026) are 0.7 to 3.5 s shorter than those of 24 November 2026 (6.3 to 21.2 s), most of it from
+other changes of the code: the Rayleigh-Ritz step of the filtered block, whose kernels are compiled ahead on
+background threads with the others of a run (`PARSEC_CUPY_COMPILE_AHEAD=auto`), takes 0.1 to 0.3 s less eigensolver
+time than `PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES=block` on every input. On one node, with this protocol and two
+runs of each input, the program walls are 0.1 to 0.4 s shorter on average (PBE 2x2x2 5.1 to 5.2 against 5.2 to
+5.3 s, SCAN 4x4x4 16.9 to 17.0 against 17.2 to 17.3 s); with a warm kernel cache the eigensolver takes 0.0 to 0.4 s
+less (program wall PBE 2x2x2 2.4 against 2.5 to 2.6 s, SCAN 4x4x4 14.1 to 14.2 s on both routes; A100, 28
+November 2026). The logs ran on another node, 0.4 to 1.7 s slower for the same input. With
+`PARSEC_CUPY_COMPILE_AHEAD=off` these inputs took 0.3 to 1.2 s longer (A100, 24 November 2026), and the projectors
+filtered to the grid (`PARSEC_LOCAL_FILTER=all`) make each application of a Bloch Hamiltonian a little dearer. The
+k-point loop of these meta-GGAs takes no symmetry sectors: since 23 November 2026 a meta-GGA may solve them
+(`PARSEC_KPOINT_SECTOR_META_GGA=auto`), but they need a bulk orthorhombic box of points, and the grid of this fcc
+cell is not one (the logs say so).
 
 ## The check script
 

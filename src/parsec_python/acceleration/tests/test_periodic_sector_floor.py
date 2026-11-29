@@ -119,7 +119,8 @@ class SpinFloorTests(unittest.TestCase):
         self.assertIsNone(
             decide(spin, None, spin_polarized=True, floor=0, spin_floor=basis + 1, sector_forces=True)[0]
         )
-        with mock.patch.object(driver, "periodic_sector_refusal", return_value="LDA+U"):
+        # (TS, LDA+U, a meta-GGA, libxc: told from the input, driver._spin_floor_features, since 2026-11-28)
+        with mock.patch.object(driver, "_spin_floor_features", return_value=True):
             self.assertIsNone(decide(spin, None, spin_polarized=True, floor=0, spin_floor=basis + 1)[0])
 
     def test_opposite_starts_keep_their_route(self) -> None:

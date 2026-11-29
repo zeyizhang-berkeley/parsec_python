@@ -22,6 +22,7 @@ import numpy as np
 
 from parsec_python.Mixer import make_mixer
 from parsec_python.Mixer.anderson import safeguard_anderson_candidate
+from parsec_python.Mixer.anderson_schedule import anderson_schedule, weighted_norm
 from parsec_python.models import CorrectedEnergyBreakdown, EnergyBreakdown, MixingSettings
 
 from ..Symmetry.axis_reflection import AxisReflectionReduction
@@ -635,7 +636,9 @@ class SymmetryAndersonMixer:
             iteration = self._calls + 1
         if iteration < 1:
             raise ValueError("SCF iteration numbers start at one")
-        if (iteration - 1) % self.settings.restart == 0:
+        # PARSEC_ANDERSON_PERIOD / PARSEC_ANDERSON_DEPTH (Mixer/anderson_schedule.py); off: anderson.f90
+        schedule = anderson_schedule()
+        if schedule.clears(iteration, self.settings.restart):
             self._clear_history()
 
         buffered = scf_buffers_requested()
@@ -647,11 +650,20 @@ class SymmetryAndersonMixer:
             )
         else:
             residual = output_wedge - input_wedge
-        if not self._residuals:
+        previous_inputs = self._inputs[-self.settings.memory :]
+        previous_residuals = self._residuals[-self.settings.memory :]
+        if schedule.adaptive and self._residuals:
+            weights = self.reducer.weights
+            count = schedule.window(
+                [weighted_norm(previous, weights) for previous in self._residuals],
+                weighted_norm(residual, weights),
+                self.settings.memory,
+            )
+            previous_inputs = self._inputs[len(self._inputs) - count :] if count else []
+            previous_residuals = self._residuals[len(self._residuals) - count :] if count else []
+        if not previous_residuals or not schedule.extrapolates(iteration):
             mixed = input_wedge + self.settings.parameter * residual
         else:
-            previous_inputs = self._inputs[-self.settings.memory :]
-            previous_residuals = self._residuals[-self.settings.memory :]
             if buffered:
                 differences, weighted_differences, weighted_residual = (
                     self._weighted_differences(residual, previous_residuals)
@@ -669,6 +681,10 @@ class SymmetryAndersonMixer:
                 rhs = differences.T @ (
                     self.reducer.reduction.multiplicities * residual
                 )
+            drop = schedule.conditioned(gram, rhs)
+            if drop:
+                gram, rhs = gram[drop:, drop:], rhs[drop:]
+                previous_inputs, previous_residuals = previous_inputs[drop:], previous_residuals[drop:]
             if self.settings.regularization:
                 scale = max(float(np.trace(gram)) / max(gram.shape[0], 1), 1.0)
                 gram = gram + self.settings.regularization * scale * np.eye(
@@ -728,7 +744,7 @@ class SymmetryAndersonMixer:
         else:
             self._inputs.append(input_wedge.copy())
             self._residuals.append(residual.copy())
-        if len(self._inputs) > self.settings.memory:
+        if len(self._inputs) > schedule.capacity(self.settings.memory):
             left = [self._inputs.pop(0), self._residuals.pop(0)]
             self._spare = left if buffered else []
         self._calls = iteration

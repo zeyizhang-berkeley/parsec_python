@@ -376,7 +376,9 @@ def oblique_reciprocal_lattice(reciprocal, *, tolerance: float = 1.0e-12) -> boo
     return bool(np.max(np.abs(metric - np.diag(np.diag(metric)))) > tolerance * scale)
 
 
-def shortest_images(fractions, reciprocal, *, tolerance: float = SHORTEST_FOLD_TOLERANCE) -> list[np.ndarray]:
+def shortest_images(
+    fractions, reciprocal, *, tolerance: float = SHORTEST_FOLD_TOLERANCE, all_ties: bool = False
+) -> list[np.ndarray]:
     """Every shortest representative of each point modulo the reciprocal lattice, the ties on the zone boundary
     included.
 
@@ -393,14 +395,16 @@ def shortest_images(fractions, reciprocal, *, tolerance: float = SHORTEST_FOLD_T
 
     On a lattice of mutually orthogonal reciprocal vectors (:func:`oblique_reciprocal_lattice` false) the folded point
     alone is returned, as :func:`fold_to_shortest` gives it: a component ``1/2`` keeps its tie with ``-1/2`` there
-    (the points of these lattices before 2026-11-21, bit for bit).
+    (the points of these lattices before 2026-11-21, bit for bit), except with ``all_ties``: the wedge of magnetic
+    spinors (``PARSEC_MAGNETIC_KPOINT_WEDGE``), whose levels at ``k`` and ``-k`` no time reversal relates, takes every
+    tie on such a lattice too (``(1/2, 0, 0)`` and ``(-1/2, 0, 0)``).
     """
 
     values = np.atleast_2d(fold_to_centered_zone(fractions))
     if values.shape[0] == 0:
         return []
     basis = np.asarray(reciprocal, dtype=np.float64).reshape(3, 3)
-    if not oblique_reciprocal_lattice(basis):
+    if not oblique_reciprocal_lattice(basis) and not all_ties:
         return [row[None, :].copy() for row in values]
     first = np.atleast_2d(fold_to_shortest(values, basis, tolerance=tolerance))
     metric = basis @ basis.T
@@ -556,7 +560,8 @@ def negation_closed_written(k_points, lattice_vectors) -> np.ndarray:
 
 
 def tie_shared_points(
-    k_points, weights, lattice_vectors, *, tolerance: float = SHORTEST_FOLD_TOLERANCE, written: bool = False
+    k_points, weights, lattice_vectors, *, tolerance: float = SHORTEST_FOLD_TOLERANCE, written: bool = False,
+    all_ties: bool = False,
 ):
     """``(k_points, weights)`` with every point that has several shortest images (:func:`shortest_images`) replaced
     by all of them, each with an equal share of its weight; the other points keep their bits.
@@ -566,7 +571,8 @@ def tie_shared_points(
     not depend on which image a tie would keep, and the set of a whole mesh
     is closed under ``k -> -k`` exactly (the images of ``-f`` are the negatives of those of ``f``), so its
     time-reversal pairs are exact.  ``written``: the points of a ``Kpoint_List``, whose ties are found up to the
-    precision of the input (:func:`written_tie_images`).
+    precision of the input (:func:`written_tie_images`).  ``all_ties``: the ties of a lattice of orthogonal vectors
+    too (:func:`shortest_images`; the whole mesh that the wedge of magnetic spinors gives).
     """
 
     k_points = np.atleast_2d(np.asarray(k_points, dtype=np.float64))
@@ -575,7 +581,9 @@ def tie_shared_points(
     if written:
         images = written_tie_images(k_points @ np.linalg.inv(reciprocal), reciprocal)
     else:
-        images = shortest_images(k_points @ np.linalg.inv(reciprocal), reciprocal, tolerance=tolerance)
+        images = shortest_images(
+            k_points @ np.linalg.inv(reciprocal), reciprocal, tolerance=tolerance, all_ties=all_ties
+        )
     if all(group.shape[0] == 1 for group in images):
         return k_points.copy(), weights.copy()
     rows, shares = [], []
@@ -590,7 +598,8 @@ def tie_shared_points(
     return np.asarray(rows, dtype=np.float64), np.asarray(shares, dtype=np.float64)
 
 
-def _exact_image_stars(fractional, counts, ekin, grid_map, dims, shifts, rotations, time_reversal, b_rows):
+def _exact_image_stars(fractional, counts, ekin, grid_map, dims, shifts, rotations, time_reversal, b_rows,
+                       all_ties=False):
     """The stars of a wedge of shortest representatives made of exact images only, or ``None`` where they are.
 
     ``irrbz`` counts a mesh point to a star where it is an image of the representative modulo the reciprocal lattice.
@@ -618,7 +627,7 @@ def _exact_image_stars(fractional, counts, ekin, grid_map, dims, shifts, rotatio
         dtype=np.float64,
     )
     basis = np.asarray(b_rows, dtype=np.float64)
-    images = shortest_images(full, basis)
+    images = shortest_images(full, basis, all_ties=all_ties)
     stars = np.asarray(grid_map, dtype=np.int64).reshape(-1)
     matrices = np.asarray(rotations, dtype=np.float64).reshape(-1, 3, 3)
     signs = (1.0, -1.0) if time_reversal else (1.0,)
@@ -921,10 +930,12 @@ def irreducible_monkhorst_pack(
     if fold and shortest:
         # the shortest image of each representative (the Wigner-Seitz cell; the folded point where it is one)
         fractional = fold_to_shortest(fractional, np.asarray(b_rows, dtype=np.float64))
-        if ties and oblique_reciprocal_lattice(np.asarray(b_rows, dtype=np.float64)):
+        # (on an orthogonal lattice too without time reversal: the wedge of magnetic spinors)
+        if ties and (oblique_reciprocal_lattice(np.asarray(b_rows, dtype=np.float64)) or not time_reversal):
             # the stars of exact images (the ties on the zone boundary shared among their images)
             split = _exact_image_stars(
-                fractional, counts, ekin, grid_map, dims, shifts, rotations, time_reversal, b_rows
+                fractional, counts, ekin, grid_map, dims, shifts, rotations, time_reversal, b_rows,
+                all_ties=not time_reversal,
             )
             if split is not None:
                 fractional, count_values, split_ekin, grid_map = split
@@ -1237,17 +1248,26 @@ def kpoint_sampling_details(problem) -> MonkhorstPackSampling | None:
         tuple(float(value) for value in row)
         for row in np.asarray(problem.periodic_cell.lattice_vectors, dtype=float)
     )
+    time_reversal = not problem.scf.noncollinear
+    matrices = None if group is None else group.reciprocal_rotations
+    from .magnetic_group import MagneticSpaceGroup
+
+    if isinstance(group, MagneticSpaceGroup):
+        # the magnetic group of magnetic spinors (PARSEC_MAGNETIC_KPOINT_WEDGE): an element g T maps k onto -R k, and
+        # time reversal alone belongs to the group only where every moment is zero
+        matrices = group.kpoint_rotations()
+        time_reversal = bool(group.time_reversal)
     rotations = (
         None
         if group is None
-        else tuple(tuple(tuple(int(v) for v in row) for row in matrix) for matrix in group.reciprocal_rotations)
+        else tuple(tuple(tuple(int(v) for v in row) for row in matrix) for matrix in matrices)
     )
     return _cached_irreducible_monkhorst_pack(
         lattice,
         tuple(problem.monkhorst_pack_dimensions),
         tuple(float(value) for value in shift),
         rotations,
-        not problem.scf.noncollinear,
+        time_reversal,
         bool(getattr(problem, "kpoint_shortest_representatives", False)),
         bool(getattr(problem, "kpoint_tie_images", False)) and not _hybrid(problem),
     )
@@ -1524,7 +1544,8 @@ def unshifted_mesh_setting() -> str:
     true by default);
     a hybrid functional takes the time-reversal pairs of the mesh (its exchange sums over the whole mesh), molecular
     dynamics and manual movements the whole mesh as its time-reversal pairs, and non-collinear magnetism and
-    spin-polarized spin-orbit coupling the whole mesh.  ``port``: this port's former unreduced grid
+    spin-polarized spin-orbit coupling the wedge of the magnetic group of their initial moments in a single point
+    (``PARSEC_MAGNETIC_KPOINT_WEDGE``, :mod:`parsec_python.Grid.magnetic_group`), the whole mesh otherwise.  ``port``: this port's former unreduced grid
     ``(2i-n-1)/(2n)`` of equal weights (:func:`monkhorst_pack_grid`), bit for bit.  A mesh of one point
     (``1 1 1``) is the Gamma point under both.  The parser's note says which of these a run takes."""
 
@@ -1623,8 +1644,9 @@ def soc_kpoint_wedge_setting() -> str:
     take under ``PARSEC_SCALAR_KPOINT_WEDGE=grid`` (fewer points on an oblique grid, at a discretization error: fcc
     Au 1.2e-4 Ry, hcp Au 7.7e-3 Ry at 0.3 bohr).  ``off`` keeps the
     whole mesh of equal weights, as before, bit for bit.  Non-collinear magnetism and collinear spin with spin-orbit
-    coupling keep the whole mesh under every value (the moments are not part of the group found from the atoms, and
-    time reversal flips them)."""
+    coupling are not reduced by it under any value (the moments are not part of the group found from the atoms, and
+    time reversal flips them): their single points take the wedge of the magnetic group of their initial moments
+    (``PARSEC_MAGNETIC_KPOINT_WEDGE``)."""
 
     import os
 

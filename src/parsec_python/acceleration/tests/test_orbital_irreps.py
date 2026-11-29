@@ -176,14 +176,78 @@ class UnitPlanTests(unittest.TestCase):
                             self.assertAlmostEqual(unit.projection[0], unit.share * len(members))
 
     def test_the_switch_is_validated(self):
-        from parsec_python.acceleration.Symmetry.axis_reflection import orbital_irreps_setting
+        from parsec_python.acceleration.Symmetry import axis_reflection
+        from parsec_python.acceleration.Symmetry.axis_reflection import orbital_irreps_setting, resolved_orbital_irreps
 
-        for value, expected in (("", "off"), ("off", "off"), ("ONCE", "once"), ("split", "split")):
+        self.assertEqual(axis_reflection.ORBITAL_IRREPS_DEFAULT, "auto")
+        for value, expected in (("", "auto"), ("off", "off"), ("ONCE", "once"), ("split", "split"), ("Auto", "auto")):
             with patch.dict(os.environ, {"PARSEC_ORBITAL_IRREPS": value}):
                 self.assertEqual(orbital_irreps_setting(), expected)
         with patch.dict(os.environ, {"PARSEC_ORBITAL_IRREPS": "on"}):
             with self.assertRaises(ValueError):
                 orbital_irreps_setting()
+        # auto: the units of once where one process solves on one GPU from the floor of the basis on, off with several
+        # GPUs or ranks, below the floor and where the layout or the basis is not known; the other values as they are
+        floor = axis_reflection.ORBITAL_IRREPS_MINIMUM_ENTRIES
+        self.assertEqual(floor, 12_000_000_000)
+        self.assertEqual(resolved_orbital_irreps("auto", devices=1, basis=floor), "once")
+        for devices, ranks, basis in ((1, 1, floor - 1), (2, 1, floor), (4, 1, 10 * floor), (1, 2, floor),
+                                      (None, 1, floor), (1, 1, None)):
+            self.assertEqual(resolved_orbital_irreps("auto", devices=devices, ranks=ranks, basis=basis), "off")
+        for value in ("off", "once", "split"):
+            self.assertEqual(resolved_orbital_irreps(value, devices=4, ranks=8, basis=1), value)
+        with patch.dict(os.environ, {"PARSEC_ORBITAL_IRREPS": "auto"}):
+            # (the detection without a layout: auto is off)
+            self.assertEqual(resolved_orbital_irreps(), "off")
+
+    def test_the_inputs_auto_takes(self):
+        # driver._orbital_irreps_mode: auto takes once for an unpolarized cluster with a local or semilocal functional and
+        # a CHEBFF first solve on one GPU of one process above the floor, off for every other input and layout
+        from types import SimpleNamespace
+
+        from parsec_python.acceleration import driver
+        from parsec_python.acceleration.Symmetry import axis_reflection
+
+        states = 1000
+        # (the fewest points whose basis reaches the floor)
+        grid = SimpleNamespace(size=-(-axis_reflection.ORBITAL_IRREPS_MINIMUM_ENTRIES // states))
+
+        def problem(**changes):
+            scf = dict(spin_polarized=False, noncollinear=False, self_consistent_spin_orbit=False, is_hybrid=False,
+                       is_meta_gga=False, fixed_occupations=None, number_of_states=states)
+            scf.update(changes.pop("scf", {}))
+            values = dict(scf=SimpleNamespace(**scf), periodic_cell=None, pseudopotentials={},
+                          eigensolver=SimpleNamespace(method="chebff"))
+            values.update(changes)
+            return SimpleNamespace(**values)
+
+        with patch.dict(os.environ, {"PARSEC_ORBITAL_IRREPS": "auto"}):
+            self.assertEqual(driver._orbital_irreps_mode(problem(), None, grid, 1), "once")
+            refused = (
+                (problem(), object(), grid, 1),  # an MPI run
+                (problem(), None, grid, 4),  # four GPUs
+                (problem(), None, grid, None),  # no GPU
+                (problem(), None, SimpleNamespace(size=grid.size - 1), 1),  # below the floor
+                (problem(periodic_cell=object()), None, grid, 1),
+                (problem(eigensolver=SimpleNamespace(method="chebdav")), None, grid, 1),
+                (problem(eigensolver=SimpleNamespace(method="arpack")), None, grid, 1),
+                (problem(pseudopotentials={"Ag": SimpleNamespace(has_hubbard=True)}), None, grid, 1),
+            ) + tuple(
+                (problem(scf={name: True}), None, grid, 1)
+                for name in ("spin_polarized", "noncollinear", "self_consistent_spin_orbit", "is_hybrid",
+                             "is_meta_gga")
+            ) + ((problem(scf={"fixed_occupations": object()}), None, grid, 1),)
+            for arguments in refused:
+                self.assertEqual(driver._orbital_irreps_mode(*arguments), "off")
+        for value in ("off", "once", "split"):
+            with patch.dict(os.environ, {"PARSEC_ORBITAL_IRREPS": value}):
+                self.assertEqual(driver._orbital_irreps_mode(problem(scf={"is_hybrid": True}), object(), None, 4), value)
+        # a hybrid keeps its weighted sectors under auto (its units only under once and split)
+        hybrid = problem(scf={"is_hybrid": True})
+        with patch.dict(os.environ, {"PARSEC_ORBITAL_IRREPS": "auto"}):
+            self.assertNotIn("PARSEC_ORBITAL_IRREPS", driver._weighted_hybrid_refusal(hybrid, None) or "")
+        with patch.dict(os.environ, {"PARSEC_ORBITAL_IRREPS": "once"}):
+            self.assertIn("PARSEC_ORBITAL_IRREPS", driver._weighted_hybrid_refusal(hybrid, None) or "")
 
 
 class TdUnitSpectrumTests(unittest.TestCase):

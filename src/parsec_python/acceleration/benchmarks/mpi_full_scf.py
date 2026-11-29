@@ -876,7 +876,12 @@ def _require_same_domain(parsed):
 def _prepared_cell_grid(system):
     """The grid that this rank prepared of a periodic cell: point counts, step and shift as bit patterns."""
     grid = system.grid
-    return (tuple(int(value) for value in grid.points_per_axis), int(grid.size), float(grid.spacing).hex(),
+    try:
+        step = float(grid.spacing).hex()
+    except AttributeError:
+        # the general grid of the Fortran-derived routines (a slab, an oblique cell): one step per lattice direction
+        step = tuple(float(value).hex() for value in grid.spacings)
+    return (tuple(int(value) for value in grid.points_per_axis), int(grid.size), step,
             float(grid.volume_element).hex(), tuple(float(value).hex() for value in grid.shift))
 
 
@@ -1015,7 +1020,10 @@ def _refuse_unsupported_periodic(translation, *, supercell: bool = False) -> Non
     # in one process on the ranks (driver._mpi_periodic_hybrid, SCF/hybrid_mpi.py, PARSEC_MPI_EXCHANGE_POOL; since
     # 2026-11-22, refused before); a spin-polarized one and the kpoint value of PARSEC_GAMMA_HYBRID_SECTORS stay refused.
     hybrid = bool(getattr(problem.scf, 'is_hybrid', False))
-    reason = periodic_sector_refusal(problem, hybrid_sectors=hybrid and _mpi_periodic_hybrid(problem, True) is not None)
+    # (since 2026-11-28 also an oblique cell, a wire and a slab in their sectors, PARSEC_OBLIQUE_SECTORS and
+    # PARSEC_SLAB_WIRE_SECTORS, under the rules of one process: unpolarized, a native LDA or GGA)
+    reason = periodic_sector_refusal(problem, hybrid_sectors=hybrid and _mpi_periodic_hybrid(problem, True) is not None,
+                                     ranks=True)
     if reason is not None:
         where = 'parsec_python/main.py --mpi' if 'k-point' in reason else 'parsec_python/main.py'
         raise ValueError(f'{reason} of a periodic cell is not available in the full-SCF runner, which solves a bulk '
@@ -1029,6 +1037,10 @@ def _refuse_unsupported_periodic(translation, *, supercell: bool = False) -> Non
               or getattr(translation, 'molecular_dynamics', None) is not None)
     if not (getattr(translation, 'compute_forces', False) or moving):
         return
+    if int(getattr(problem.grid, 'periodicity', 3)) != 3:
+        # (the forces of a wire or slab stay with the reference solver of main.py, in one process as well)
+        raise ValueError('forces, relaxation and molecular dynamics of a wire or slab are not available in the '
+                         'full-SCF runner, which runs its SCF: run them with parsec_python/main.py')
     if hybrid:
         # (the SCF of a periodic hybrid runs here; its forces, which main.py computes, have not been built on the ranks)
         raise ValueError('forces, relaxation and molecular dynamics of a periodic cell with a hybrid functional are '
@@ -1642,6 +1654,15 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
                          'CUDA_VISIBLE_DEVICES set per rank (scripts/run_multi_gpu_scf.sh --rank-per-gpu)')
 
     translation = parse_parsec_input(args.input, pseudopotential_directory=args.pp_dir)
+    if getattr(translation.problem.mixing, 'preconditioner', 'none') == 'ldos':
+        # Mixing_Preconditioner: ldos needs a second density of the states of every solve, which the density command
+        # of this runner does not give (it releases the results of the solve): an input error on every rank alike,
+        # before any preparation (Mixer/ldos_preconditioner.py).
+        if comm.rank == 0:
+            print('Input error: Mixing_Preconditioner: ldos is not implemented on the MPI full-SCF runner (its '
+                  'density builder gives one density per solve); run it in one process, or with k-points under '
+                  '--mpi of the command line', file=sys.stderr, flush=True)
+        return 2
     if args.mlff is not None:
         from parsec_python.MLFF import apply_mlff_option
         translation = apply_mlff_option(translation, args.mlff)
@@ -1829,6 +1850,29 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
     from parsec_python.SCF.filter_degree import filter_degree_stall_setting
 
     filter_degree_stall_setting()
+    # The mixer switches (Mixer/schemes.py) likewise: every rank mixes alike.
+    from parsec_python.Mixer.schemes import validate_mixer_switches
+
+    validate_mixer_switches()
+    # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py) likewise: every rank plans the filter degrees alike.
+    from parsec_python.Eigensolvers.filter_plan import (
+        filter_degree_plan_setting,
+        first_solve_locking_setting,
+        kpoint_filter_merge_setting,
+    )
+
+    filter_degree_plan_setting()
+    first_solve_locking_setting()
+    kpoint_filter_merge_setting()
+    # PARSEC_SPIN_SCF_START and PARSEC_SPIN_FIRST_SOLVE (SCF/spin_polarized.py) likewise: every rank starts alike.
+    from parsec_python.SCF.spin_polarized import spin_first_solve_setting, spin_scf_start_setting
+
+    spin_scf_start_setting()
+    spin_first_solve_setting()
+    # PARSEC_SPIN_SRE_TEST (SCF/spin_residual.py) likewise: an unknown value is refused on every rank before the SCF.
+    from parsec_python.SCF.spin_residual import spin_sre_test_setting
+
+    spin_sre_test_setting()
     # PARSEC_GGA_NUCLEAR_GRADIENT (V_xc/nuclear_gradient.py) likewise: every rank corrects the density gradient alike.
     from parsec_python.V_xc.nuclear_gradient import forces_refusal, nuclear_gradient_setting
 

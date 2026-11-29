@@ -169,7 +169,11 @@ grid filter of 24 November 2026 by the egg-box term of their placement,
 typically 1e-5 to 4e-4 Ry per atom on the grids of the examples, more for a
 species far from resolved, such as Au at h 0.5 bohr) and add lines such as
 the Kleinman-Bylander quadrature and the Fourier filter of each species to
-`parsec.out`.
+`parsec.out`. The defaults of 28 November 2026 move the totals of the k-point
+and Gamma-cell hybrid examples only at round-off and change the eigensolver
+line of k-point logs; the pseudo-atomic start of the CHEBFF first solve (a
+basis of 1e7 grid points times states or more on one device) takes fewer SCF
+steps and moves totals within the SCF criterion.
 
 Reference timings are hardware-specific; energies and convergence histories
 are the portable validation quantities. Ordinary new outputs, NumPy result

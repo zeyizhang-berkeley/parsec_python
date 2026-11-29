@@ -81,6 +81,7 @@ class CompileAheadTests(unittest.TestCase):
             ("examples/0d_meta_gga/CH4/scan", "examples/0d_meta_gga", [checks, *setup, ("stencil_xc",)]),
             # CA-LDA of a cluster is the native evaluator's; the fcc cell of silicon keeps its functional on the host
             ("examples/0d_benzene", "examples/0d_benzene", [checks, *setup]),
+            # a k-point mesh before the command line has decided its route
             ("examples/3d_meta_gga/Si_k222/pbe", "examples/3d_meta_gga", [checks]),
         )
         with mock.patch.dict(os.environ, {"PARSEC_CUPY_XC": "auto"}):
@@ -90,6 +91,21 @@ class CompileAheadTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PARSEC_CUPY_XC": "off"}):
             keys = [task.key for task in compile_ahead.planned_tasks(_problem(f"{hybrid}/CH4/pbe0", hybrid))]
             self.assertEqual(keys, [checks, *setup])
+        # a mesh the run keeps as a k-point loop: the generalized Rayleigh-Ritz of the k-point solver, complex and
+        # real blocks; the QR of the former route takes none of those kernels
+        generalized = [("generalized_ritz", "complex"), ("generalized_ritz", "real")]
+        cell = _problem("examples/3d_meta_gga/Si_k222/pbe", "examples/3d_meta_gga")
+        self.assertEqual([task.key for task in compile_ahead.planned_tasks(cell, kpoint_solver=True)],
+                         [checks, *generalized])
+        for environment in ({"PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES": "block"}, {"PARSEC_KPOINT_GENERALIZED_RITZ": "off"}):
+            with mock.patch.dict(os.environ, environment):
+                self.assertEqual([task.key for task in compile_ahead.planned_tasks(cell, kpoint_solver=True)],
+                                 [checks])
+        # a periodic hybrid with a mesh
+        keys = [task.key[:3] for task in compile_ahead.planned_tasks(
+            _problem("examples/3d_hybrid_functionals/Si_k222/pbe0", "examples/3d_hybrid_functionals"),
+            kpoint_solver=True)]
+        self.assertEqual(keys[-2:], generalized)
         self.assertEqual([task.key for task in compile_ahead.planned_tasks(None)], [checks])
 
     def test_off_starts_nothing(self) -> None:
@@ -152,7 +168,8 @@ os.environ["CUPY_CACHE_DIR"] = sys.argv[1]
 from parsec_python.Input.parsec_input import parse_parsec_input
 from parsec_python.acceleration.backends import compile_ahead
 for folder, pp in zip(sys.argv[2::2], sys.argv[3::2]):
-    compile_ahead.start(parse_parsec_input(folder + "/parsec.in", pseudopotential_directory=pp).problem)
+    compile_ahead.start(parse_parsec_input(folder + "/parsec.in", pseudopotential_directory=pp).problem,
+                        kpoint_solver=True)
 assert compile_ahead.wait(600.0)
 report = compile_ahead.report()
 print("DONE", sorted(key[0] for key in report["done"]))
@@ -171,6 +188,7 @@ class CompileAheadDeviceTests(unittest.TestCase):
         folders = [
             (hybrid / "CH4" / "pbe0", hybrid), (hybrid / "O2" / "b3lyp", hybrid), (hybrid / "CH4" / "pbe", hybrid),
             (_ROOT / "examples" / "0d_meta_gga" / "CH4" / "scan", _ROOT / "examples" / "0d_meta_gga"),
+            (_ROOT / "examples" / "3d_meta_gga" / "Si_k222" / "pbe", _ROOT / "examples" / "3d_meta_gga"),
         ]
         with tempfile.TemporaryDirectory(prefix="parsec_ahead_cache_") as cache:
             environment = dict(os.environ, PYTHONPATH=str(_ROOT / "src"), PARSEC_CUPY_COMPILE_AHEAD="auto")
@@ -182,7 +200,7 @@ class CompileAheadDeviceTests(unittest.TestCase):
                      if line.startswith(("DONE", "FAILURES"))}
             self.assertEqual(lines["FAILURES"], "[]")
             for name in ("hybrid_xc", "device_checks", "orbital_density", "ionic_sum", "symmetric_boundary",
-                         "projectors", "device_xc", "stencil_xc"):
+                         "projectors", "device_xc", "stencil_xc", "generalized_ritz"):
                 self.assertIn(f"'{name}'", lines["DONE"])
 
     def test_a_run_with_compilations_ahead_prints_the_same_energies(self) -> None:

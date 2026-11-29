@@ -26,6 +26,38 @@ from parsec_python.V_xc.nuclear_gradient import share_potentials, spin_shares
 import numpy as np
 
 
+#: Float64 fields of the values that one evaluation of :class:`DeviceMetaGGAOnOrbits` holds at once beside what the
+#: evaluator keeps, ``(unpolarized, spin)``, by the class of the functional.  NativeScan: 196.5 and 820.0 fields
+#: measured on an A100 (2026-11-28; the bytes CuPy's pool hands out during a call, the density and orbital forms of the
+#: gradient alike, on symmetry orbits and on the full grid, 1e5 to 5e5 values), counted with 5 % more.  Up to
+#: 2026-11-28 the evaluator counted 50 fields for every functional, a quarter of the unpolarized and a sixteenth of the
+#: spin working set of SCAN (the k05 nanodiamond radical in its two sectors: 1.0 -> 8.5 GB on the device of the
+#: evaluator when it took the device, against about 0.5 GB counted).
+EVALUATION_FIELDS = {"NativeScan": (206, 861)}
+#: The count of the functionals not measured (the libxc meta-GGAs on a CUDA build of libxc), as before.
+OTHER_EVALUATION_FIELDS = (50, 50)
+
+
+def device_meta_gga_orbits_setting() -> str:
+    """``PARSEC_DEVICE_META_GGA_ORBITS``: ``auto`` (unset or empty) or ``off``.
+
+    ``auto``: the device meta-GGA of a cluster (:class:`DeviceMetaGGAOnOrbits`) also on the orbits of abelian
+    sectors whose operations exchange axes (a commuting signed-permutation subgroup: a mirror plane through a diagonal
+    of the axes), with the operation table of the stencil that the weighted sectors take; ``off``: such orbits take
+    the host functional, expanded to the full grid at every SCF step (:class:`HostMetaGGAOnOrbits`), as up to
+    2026-11-28.
+    """
+
+    import os
+
+    raw = os.environ.get("PARSEC_DEVICE_META_GGA_ORBITS", "auto").strip().lower()
+    if raw in {"", "auto", "on", "device"}:
+        return "auto"
+    if raw in {"off", "host", "0", "false", "no"}:
+        return "off"
+    raise ValueError("PARSEC_DEVICE_META_GGA_ORBITS must be auto or off")
+
+
 def _vector_fields(reference, reducer):
     from ..Hamiltonian.meta_gga_device import orbit_vector_fields
 
@@ -129,13 +161,18 @@ class DeviceMetaGGAOnOrbits:
     orbital form (``density_gradient=`` / ``density_gradients=``) the
     potential is ``vrho`` alone, the result holds ``W`` and ``dE/dn_core``,
     and the gradient of the core density at the values is added to ``g``.
-    The orbit values of a group with operations that exchange axes (signed
-    permutations) take the host path: the stencil's reflection signs do not
-    carry their fluxes.  ``permutations`` admits them where the fields are
-    those of weighted sectors (``PARSEC_ORBITAL_GROUP_META_GGA``): the stencil
-    then reads the flux of a point from its representative through the
-    operation table of the GGA kernels (``device_xc._StencilGeometry``, an
-    operation index per point), as the device GGA of those sectors does.
+    Without ``permutations`` the evaluator refuses the orbit values of a group
+    with operations that exchange axes (signed permutations), which then take
+    the host path (:class:`HostMetaGGAOnOrbits`): the stencil's reflection
+    signs do not carry their fluxes.  The driver passes ``permutations`` for
+    the fields of weighted sectors (``PARSEC_ORBITAL_GROUP_META_GGA``) and,
+    since 2026-11-28, for those of the abelian sectors of a cluster's commuting
+    signed-permutation subgroup (``PARSEC_DEVICE_META_GGA_ORBITS=auto``,
+    :func:`device_meta_gga_orbits_setting`; a periodic cell's keep the host
+    path): the stencil then reads the flux of a point from its representative
+    through the operation table of the GGA kernels
+    (``device_xc._StencilGeometry``, an operation index per point), as the
+    device GGA of those sectors does.
     """
 
     def __init__(
@@ -178,12 +215,26 @@ class DeviceMetaGGAOnOrbits:
             )
         self.size = int(grid.size if reducer is None else reduction.wedge_size)
         self.statistics = dict(calls=0, seconds=0.0)
+        # (xc_implementation of the backend details; without it the driver named the host functional)
+        self.implementation_label = (
+            f"CuPy float64 {'spin-polarized ' if self.spin else ''}meta-GGA {type(evaluator).__name__}"
+            + (" on the symmetry orbits" if reducer is not None else "")
+        )
 
     @property
     def planned_device_bytes(self) -> int:
-        """The geometry and about 50 fields of the values during one evaluation (complex-step copies; g, W and dE/dn_core of the orbital form)."""
+        """The most bytes the evaluator holds on its device, for the memory rules of the sectors to count.
 
-        return int(self.geometry.device_bytes + 8 * self.size * 50)
+        What it keeps (the stencil geometry, the orbit multiplicities, the frozen core density) and the float64
+        fields of the values that one evaluation holds at once (:data:`EVALUATION_FIELDS`: the complex-step copies of
+        the functional's inputs and partials, the gradients, fluxes and potentials; ``g``, ``W`` and ``dE/dn_core`` of
+        the orbital form).  From the shapes alone: it reads no state of the device.
+        """
+
+        fields = EVALUATION_FIELDS.get(type(self.evaluator).__name__, OTHER_EVALUATION_FIELDS)[1 if self.spin else 0]
+        multiplicities = 0 if self._multiplicities is None else int(self._multiplicities.nbytes)
+        core = 8 * self.size if self._core_source() is not None else 0
+        return int(self.geometry.device_bytes + multiplicities + core + 8 * self.size * fields)
 
     def _values(self, field):
         import numpy as np
@@ -390,4 +441,4 @@ class DeviceMetaGGAOnOrbits:
         return result
 
 
-__all__ = ["DeviceMetaGGAOnOrbits", "HostMetaGGAOnOrbits", "HostMetaGGASpinOnOrbits"]
+__all__ = ["DeviceMetaGGAOnOrbits", "HostMetaGGAOnOrbits", "HostMetaGGASpinOnOrbits", "device_meta_gga_orbits_setting"]

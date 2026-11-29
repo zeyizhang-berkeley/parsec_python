@@ -3,8 +3,10 @@ where the operator is real, ``real_arithmetic``: the Gamma point and the psi gau
 :mod:`..SCF.kpoint_real`; every array of the solve then float64).
 
 :func:`.chebff_spinor.solve_spinor_eigval` solves a Bloch Hamiltonian on one device: the first SCF
-iteration runs CHEBFF (``filter_cycles`` cycles of filter / orthonormalization / Rayleigh-Ritz from a
-random start), every later one a single SUBSPACE step on the saved Ritz vectors.  Here the ``N x m``
+iteration runs CHEBFF (``filter_cycles`` cycles of filter and Rayleigh-Ritz from a random start: the first
+cycle orthonormalizes its filtered random block by QR, the later ones take the Rayleigh-Ritz of the filtered
+block itself, :func:`generalized_ritz_routes_setting`), every later one a single SUBSPACE step on the saved
+Ritz vectors, which takes the Rayleigh-Ritz of its filtered block as well.  Here the ``N x m``
 basis (``m = requested + buffer``) is shared by the ``p`` ranks of a communicator (a *pool* of
 :mod:`..SCF.kpoint_pools`), one GPU each, with the same policy and the same numbers up to round-off:
 
@@ -15,20 +17,30 @@ basis (``m = requested + buffer``) is shared by the ``p`` ranks of a communicato
   (:class:`..Hamiltonian.device_bloch.DeviceBlochOperator`) and filters its own columns **without
   communication**; the start basis is the random stream of the one-device solve, which every rank
   replays, keeping its columns; the Lanczos bound of the filter interval is the pool root's;
-* one orthonormalization and Rayleigh-Ritz pass moves the basis between columns and blocks of rows
-  four times (:meth:`ColumnGroup.to_rows`, :meth:`ColumnGroup.to_columns`: ``Alltoallv`` in rounds of
-  at most ``PARSEC_MPI_SHARED_EXCHANGE_BYTES`` per rank)::
+* one Rayleigh-Ritz pass of the rows route (:func:`_generalized_ritz_rows`, the default under
+  ``PARSEC_KPOINT_GENERALIZED_RITZ=auto`` with ``PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES=all``) moves the
+  basis between columns and blocks of rows three times (:meth:`ColumnGroup.to_rows`,
+  :meth:`ColumnGroup.to_columns`: ``Alltoallv`` in rounds of at most ``PARSEC_MPI_SHARED_EXCHANGE_BYTES``
+  per rank)::
+
+      X (columns, filtered) -> rows;  H X on the own columns  ->  rows;  S = X^H X and A = X^H (H X)
+      summed over the ranks;  on the pool root R^H R = D S D (D = diag(S)^-1/2),
+      R^-H D A D R^-1 = V diag(e) V^H, C = D R^-1 V, broadcast;  X <- X C and the residuals
+      ||H x_j - e_j x_j|| from (H X) C on the rows  ->  columns.
+
+  A filtered basis of Ritz vectors has nearly orthogonal columns of very different lengths, so the
+  equilibrated ``S`` is well conditioned.  A pass whose factor fails or misses the audit of
+  :func:`_whitened_ritz`, the first cycle of a first solve (a filtered random start, of ``cond(X)`` up to
+  ``1e10``) and every pass under the former values take the orthonormalization first, four moves::
 
       X (columns, filtered) -> rows;  X <- X R^-1  (shifted Cholesky QR, three passes: R^H R = X^H X
       summed over the ranks, the factor on the pool root)  ->  columns;  H X on the own columns  ->
       rows;  A = X^H (H X) summed over the ranks, A = V diag(e) V^H on the pool root, V broadcast;
-      X <- X V and the residuals ||H x_j - e_j x_j|| from (H X) V on the rows  ->  columns.
+      X <- X V and the residuals from (H X) V on the rows  ->  columns.
 
-  The moves of ``X`` before and after ``H`` replace the Householder QR of the one-device basis: a
-  Rayleigh-Ritz of the filtered basis itself (``H X`` taken before the orthonormalization, ``X^H X``
-  and ``X^H H X`` as a generalized problem, three moves) loses about ``eps * cond(X)`` of ``||H||``
-  in the projected matrix, and a filtered basis has ``cond(X)`` up to ``1e10``.  The residuals cost no
-  further application of ``H`` (``(H X) V = H (X V)``).
+  Either way the residuals cost no further application of ``H``.  The block route
+  (``PARSEC_KPOINT_RITZ``, :func:`_orthonormal_ritz_block`) takes the same algebra with one share of the
+  basis and moves of its own.
 
 The small dense steps (Cholesky factor and its inverse, ``eigh``) run on the pool root and are
 broadcast, so the ranks of a pool agree bit for bit; the sums over the ranks are ``Allreduce``.  The
@@ -50,7 +62,13 @@ from typing import Any, Callable
 
 import numpy as np
 
-from parsec_python.Eigensolvers.chebyshev import subspace_filter_blocks
+from parsec_python.Eigensolvers.filter_plan import (
+    converged_solve_degrees,
+    degree_runs,
+    first_solve_locks,
+    kpoint_filter_merge_setting,
+    later_filter_blocks,
+)
 from parsec_python.Eigensolvers.spectral_bounds import bound_request
 from parsec_python.Eigensolvers.subspace import _adapt_polynomial_degree, subspace_filter_bounds
 
@@ -66,6 +84,7 @@ from .chebff_spinor import (
     start_column_scale,
     _filter_group,
     _filter_group_fused,
+    _filter_merged,
     _lanczos_upper_bound,
     _real_arithmetic,
     _residual_period,
@@ -113,6 +132,35 @@ def generalized_ritz_setting() -> str:
     return value
 
 
+ROUTES_ENV = "PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES"
+
+
+def generalized_ritz_routes_setting() -> str:
+    """``PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES``: ``all`` (the default) or ``block``, the routes on which
+    ``PARSEC_KPOINT_GENERALIZED_RITZ=auto`` takes the Rayleigh-Ritz of the filtered basis itself.
+
+    ``all``: the block route of the pools, the rows route of the pools (:func:`_orthonormal_ritz`) and the
+    solver of one device (:func:`.chebff_spinor.solve_spinor_eigval`: the k-points of one process, the workers of
+    the k-point sectors, the k-points of the MPI ranks outside the pools, and the self-consistent spin-orbit
+    clusters and their double-group sectors), each with the audit of :func:`_whitened_ritz` and the
+    orthonormalization of before for a pass that fails it.  ``block``: the block route alone, as before: the rows
+    route took the shifted Cholesky QR three times and the solver of one device the Householder QR in every pass
+    (bit for bit).
+    """
+    value = os.environ.get(ROUTES_ENV, "all").strip().lower() or "all"
+    if value not in ("all", "block"):
+        raise ValueError(f"{ROUTES_ENV} must be all or block")
+    return value
+
+
+def generalized_ritz_on(route: str) -> bool:
+    """Whether a Rayleigh-Ritz pass of ``route`` (``block``, ``rows`` or ``device``) takes the generalized step
+    (:func:`generalized_ritz_setting`, :func:`generalized_ritz_routes_setting`)."""
+    if generalized_ritz_setting() != "auto":
+        return False
+    return route == "block" or generalized_ritz_routes_setting() == "all"
+
+
 def _whitened_ritz(xp, overlap_lower, projection_lower):
     """``(values, C)`` of the generalized problem ``A c = e S c`` from the lower triangles of ``S`` and ``A``, or
     ``None`` where the equilibrated ``S`` is not safely positive definite (:func:`generalized_ritz_setting`)."""
@@ -133,7 +181,9 @@ def _whitened_ritz(xp, overlap_lower, projection_lower):
     inverse = _solve_triangular_inverse(xp, lower)  # R^-1, R = L^H
     check = inverse.conj().T @ overlap @ inverse
     count = int(check.shape[0])
-    check[xp.arange(count), xp.arange(count)] -= 1.0
+    # the identity subtracted as a whole: the same differences as on the diagonal alone (x - 0 is x), without the
+    # five indexing kernels that a first run would compile for the diagonal
+    check -= xp.eye(count, dtype=check.dtype)
     deviation = float(xp.max(xp.abs(check)))
     del check, overlap
     if not np.isfinite(deviation) or deviation > _GENERALIZED_AUDIT:
@@ -1076,7 +1126,7 @@ def _block_columns(xp, vectors, group: ColumnGroup, layout: ColumnLayout, dimens
     return block
 
 
-def _orthonormal_ritz(
+def _generalized_ritz_rows(
     xp,
     operator,
     holder: list,
@@ -1088,17 +1138,110 @@ def _orthonormal_ritz(
     chunk: int,
     stats: _Stats,
 ):
+    """The Rayleigh-Ritz of the filtered columns ``holder[0]`` themselves on the rows route
+    (:func:`generalized_ritz_routes_setting`).
+
+    ``X`` to rows, ``H X`` written over the filtered columns and to rows, ``S = X^H X`` and ``A = X^H H X``
+    summed to the root, which solves the equilibrated problem with its audit (:func:`_whitened_ritz`), the rows
+    rotated by the broadcast ``C`` and the residuals of the ``requested`` pairs, where asked for, from ``(H X) C``:
+    three moves of the basis where :func:`_orthonormal_ritz` makes four, and one Gram matrix where its shifted
+    Cholesky QR forms three.  Returns what :func:`_orthonormal_ritz` returns, or ``(None, rows, None)`` where the
+    audit refuses the pass, with ``rows`` the rows of the filtered columns for the orthonormalization of before.
+    """
+    with stats.timed("ritz_seconds"):
+        filtered = holder.pop()
+        rows = group.to_rows(filtered, layout, dimension)  # with one rank the filtered block itself
+        width = int(filtered.shape[1])
+        target = xp.empty_like(filtered) if group.size == 1 else filtered
+        for c0 in range(0, width, chunk):  # H X, chunk by chunk (written over the filtered X on several ranks)
+            c1 = min(c0 + chunk, width)
+            target[:, c0:c1] = operator.apply(xp.ascontiguousarray(filtered[:, c0:c1]))
+        applied = target if group.size == 1 else group.to_rows(filtered, layout, dimension)
+        del filtered, target
+        own, count = rows.shape
+        row_chunk = _row_chunk(count)
+        projection = xp.zeros((count, count), dtype=rows.dtype)
+        for r0 in range(0, own, row_chunk):
+            r1 = min(r0 + row_chunk, own)
+            projection += rows[r0:r1].conj().T @ applied[r0:r1]
+        lower = group.lower_sum_to_root(projection)
+        del projection
+    with stats.timed("overlap_seconds"):
+        overlap = group.lower_sum_to_root(_gram(xp, rows, row_chunk))
+    with stats.timed("ritz_seconds"):
+        values = rotations = None
+        failed = False
+        if group.is_root:
+            found = _whitened_ritz(xp, overlap, lower)
+            failed = found is None
+            if not failed:
+                values, rotations = found
+                values = np.ascontiguousarray(group._host(values), dtype=np.float64)
+        del lower, overlap
+        if bool(group.bcast(failed)):
+            del applied, rotations
+            return None, rows, None
+        values = group.bcast(values)
+        rotations = group.bcast_array(rotations, (count, count), np.dtype(rows.dtype))
+        norms = None
+        squares = None
+        if residuals:
+            wanted = rotations[:, :requested]
+            levels = xp.asarray(np.asarray(values[:requested], dtype=np.float64))
+            squares = xp.zeros(requested, dtype=xp.float64)
+        for r0 in range(0, own, row_chunk):
+            r1 = min(r0 + row_chunk, own)
+            rotated = rows[r0:r1] @ rotations
+            if squares is not None:
+                squares += _residual_squares(xp, applied[r0:r1] @ wanted, rotated[:, :requested], levels)
+            rows[r0:r1] = rotated
+            del rotated
+        del applied, rotations
+        if squares is not None:
+            norms = np.sqrt(np.asarray(group._host(group.sum(squares)), dtype=np.float64))
+        local = group.to_columns(rows, layout, dimension, copy=False)
+    del rows
+    return local, np.asarray(values, dtype=np.float64), norms
+
+
+def _orthonormal_ritz(
+    xp,
+    operator,
+    holder: list,
+    group: ColumnGroup,
+    layout: ColumnLayout,
+    dimension: int,
+    requested: int,
+    residuals: bool,
+    chunk: int,
+    stats: _Stats,
+    generalized: bool = False,
+):
     """Orthonormalization and Rayleigh-Ritz of the filtered columns ``holder[0]``; see the module text.
 
     The filtered block is taken out of ``holder`` and released once it has moved to rows.  Returns
     this rank's rotated columns, the Ritz values (host, ascending) and the residual norms of the
-    ``requested`` lowest pairs (host) or ``None``.
+    ``requested`` lowest pairs (host) or ``None``.  ``generalized``: the Rayleigh-Ritz of the filtered columns
+    themselves (:func:`_generalized_ritz_rows`), the shifted Cholesky QR only for a pass its audit refuses.
     """
-    with stats.timed("orthonormalize_seconds"):
-        filtered = holder.pop()
-        rows = group.to_rows(filtered, layout, dimension)
-        del filtered
-        _cholesky_qr_rows(xp, rows, group, dimension)
+    if generalized:
+        local, values, norms = _generalized_ritz_rows(
+            xp, operator, holder, group, layout, dimension, requested, residuals, chunk, stats
+        )
+        if local is not None:
+            stats.add("generalized_ritz_passes", 1.0)
+            return local, values, norms
+        stats.add("generalized_ritz_fallbacks", 1.0)
+        rows = values  # the rows of the filtered columns, as the move of the other branch makes them
+        del values
+        with stats.timed("orthonormalize_seconds"):
+            _cholesky_qr_rows(xp, rows, group, dimension)
+    else:
+        with stats.timed("orthonormalize_seconds"):
+            filtered = holder.pop()
+            rows = group.to_rows(filtered, layout, dimension)
+            del filtered
+            _cholesky_qr_rows(xp, rows, group, dimension)
     with stats.timed("ritz_seconds"):
         columns = group.to_columns(rows, layout, dimension)
         width = int(columns.shape[1])
@@ -1203,16 +1346,41 @@ def _random_columns(xp, seed: int, dimension: int, working: int, layout: ColumnL
 
 def _filter_local(
     xp, operator, source, layout: ColumnLayout, rank: int, groups, center, half_span, sigma_one, chunk, stats=None,
-    in_place: bool = False,
+    in_place: bool = False, merged: bool = False,
 ):
     """Filter this rank's columns of every degree group ``(start, stop, degree, entering, produced)``.
 
     An operator with :attr:`fused_recurrence` takes every step of the recurrence in its stencil kernel.
     With ``in_place`` the filtered columns are written over ``source`` (every chunk is copied before its
-    recurrence, so no chunk reads what another wrote), which then holds them.
+    recurrence, so no chunk reads what another wrote), which then holds them.  ``merged``: all the groups in the
+    same launches (:func:`.chebff_spinor._filter_merged`, ``PARSEC_KPOINT_FILTER_MERGE``).
     """
     out = source if in_place else xp.empty_like(source)
     fused = bool(getattr(operator, "fused_recurrence", False)) and stats is not None
+    if merged:
+        # PARSEC_KPOINT_FILTER_MERGE: this rank's columns (in global order, so their degrees ascend) in the same
+        # launches, each to the degree and the sigma sequence of its group
+        width = int(layout.widths[rank])
+        top = max(int(degree) for _, _, degree, _, _ in groups)
+        degrees = np.zeros(width, dtype=np.int64)
+        before = np.zeros((max(top - 1, 0), width))
+        after = np.zeros((max(top - 1, 0), width))
+        for start, stop, degree, entering, produced in groups:
+            for g0, l0, count in layout.spans(rank):
+                first, last = max(g0, start), min(g0 + count, stop)
+                if last <= first:
+                    continue
+                local = slice(l0 + first - g0, l0 + last - g0)
+                degrees[local] = int(degree)
+                if degree > 1:
+                    before[: degree - 1, local] = entering[:, first - start : last - start]
+                    after[: degree - 1, local] = produced[:, first - start : last - start]
+        if width:
+            _filter_merged(
+                xp, operator, source, out, slice(0, width), degrees, center, half_span, sigma_one, before, after,
+                chunk, fused=fused, stats=stats if fused else None,
+            )
+        return out
     for start, stop, degree, entering, produced in groups:
         for g0, l0, count in layout.spans(rank):
             first, last = max(g0, start), min(g0 + count, stop)
@@ -1234,6 +1402,14 @@ def _filter_local(
                 *((stats,) if fused else ()),
             )
     return out
+
+
+def _copy_local(source, out, layout: ColumnLayout, rank: int, start: int, stop: int) -> None:
+    """Copy this rank's columns of the global range ``[start, stop)`` from ``source`` to ``out`` (local blocks)."""
+    for g0, l0, count in layout.spans(rank):
+        first, last = max(g0, start), min(g0 + count, stop)
+        if last > first:
+            out[:, l0 + first - g0 : l0 + last - g0] = source[:, l0 + first - g0 : l0 + last - g0]
 
 
 def _start_columns(xp, group: ColumnGroup, saved, old_layout: ColumnLayout, layout: ColumnLayout, dimension: int,
@@ -1348,6 +1524,10 @@ def solve_column_eigval(
         total_cycles = chebff.filter_cycles if not converge_first else max(chebff.filter_cycles, chebff.filter_cycles + extra)
         residuals = None
         eigenvalues = np.empty(working)
+        # PARSEC_FIRST_SOLVE_LOCKING (first_solve_locks): the degree of every column in the next cycle (0: locked),
+        # None: all at the degree of the cycles; the same on every rank (the residuals and the tolerance are the pool's)
+        locking = converge_first and first_solve_locks(working, dimension, settings)
+        degrees = None
         for cycle in range(total_cycles):
             half_span = 0.5 * (upper_bound - lower_bound)
             if half_span <= 0.0:
@@ -1357,17 +1537,22 @@ def solve_column_eigval(
             if denominator == 0.0:
                 raise ValueError("reference_eigenvalue cannot equal the interval center")
             sigma_one = half_span / denominator
-            entering, produced, _ = _chain(sigma_one, sigma_one, chebff.polynomial_degree)
-            shape = (len(entering), working)
-            one_degree = [
-                (
-                    0,
-                    working,
-                    chebff.polynomial_degree,
-                    np.broadcast_to(np.asarray(entering)[:, None], shape),
-                    np.broadcast_to(np.asarray(produced)[:, None], shape),
+            runs = [(0, working, int(chebff.polynomial_degree))] if degrees is None else degree_runs(degrees)
+            one_degree = []
+            for run_start, run_stop, run_degree in runs:
+                if run_degree == 0:
+                    continue
+                entering, produced, _ = _chain(sigma_one, sigma_one, run_degree)
+                shape = (len(entering), run_stop - run_start)
+                one_degree.append(
+                    (
+                        run_start,
+                        run_stop,
+                        run_degree,
+                        np.broadcast_to(np.asarray(entering)[:, None], shape),
+                        np.broadcast_to(np.asarray(produced)[:, None], shape),
+                    )
                 )
-            ]
             with stats.timed("filter_seconds"):
                 # the filtered block lives only in ``holder``: the Rayleigh-Ritz pass releases it
                 holder = [
@@ -1376,11 +1561,17 @@ def solve_column_eigval(
                         in_place=block_route,
                     )
                 ]
+                for run_start, run_stop, run_degree in runs:
+                    if run_degree == 0:
+                        # locked columns of a converged first solve: as they are (in place they are already there)
+                        stats.add("locked_columns", run_stop - run_start)
+                        if holder[0] is not vectors:
+                            _copy_local(vectors, holder[0], layout, group.rank, run_start, run_stop)
                 del vectors
             _check_finite_columns(xp, holder[0], group)
             last = cycle + 1 == total_cycles
             measure = (converge_first and cycle + 1 >= chebff.filter_cycles) or (last and period > 0)
-            if cycle > 0 and block_route and generalized_ritz_setting() == "auto":
+            if cycle > 0 and generalized_ritz_on("block" if block_route else "rows"):
                 # from the second cycle on the filter starts from Ritz vectors, as a SUBSPACE step does
                 vectors, eigenvalues, residuals = ritz_pass(
                     xp, counted, holder, group, layout, dimension, int(requested_states), measure, chunk, stats, True
@@ -1405,6 +1596,10 @@ def solve_column_eigval(
                 if bool(residuals.max() <= relative * scale) or last:
                     stats.add("extra_cycles", cycle + 1 - chebff.filter_cycles)
                     break
+                if locking:
+                    degrees = converged_solve_degrees(
+                        residuals, relative * scale, working, int(chebff.polynomial_degree)
+                    )
         new_state = ColumnEigvalState(
             vectors=vectors,
             eigenvalues=eigenvalues,
@@ -1439,7 +1634,12 @@ def solve_column_eigval(
             _Bounds(upper, smallest, middle),
         )
         degree = _adapt_polynomial_degree(subspace.polynomial_degree, lower_bound, upper_bound)
-        blocks = subspace_filter_blocks(working, subspace.block_size, degree, subspace.degree_delta)
+        # PARSEC's split, or the degrees of the Ritz values (PARSEC_FILTER_DEGREE_PLAN=rate; the same on every rank:
+        # the saved Ritz values and the bounds are the pool's)
+        blocks = later_filter_blocks(
+            subspace, state.eigenvalues, lower_bound, upper_bound, degree, working, first_pass=state.first_filter,
+            minimum_run=chunk,
+        )
         half_span = 0.5 * (upper_bound - lower_bound)
         center = 0.5 * (upper_bound + lower_bound)
         sigma_one = half_span / (lower_bound - center)  # the reference is the lower edge: -1
@@ -1475,14 +1675,14 @@ def solve_column_eigval(
             holder = [
                 _filter_local(
                     xp, counted, source, layout, group.rank, groups, center, half_span, sigma_one, chunk, stats,
-                    in_place=block_route,
+                    in_place=block_route, merged=kpoint_filter_merge_setting() == "auto",
                 )
             ]
             del source
         _check_finite_columns(xp, holder[0], group)
         completed = state.filters_completed + 1
         measure = period > 0 and completed % period == 0
-        if block_route and generalized_ritz_setting() == "auto":
+        if generalized_ritz_on("block" if block_route else "rows"):
             vectors, eigenvalues, residuals = ritz_pass(
                 xp, counted, holder, group, layout, dimension, int(requested_states), measure, chunk, stats, True
             )

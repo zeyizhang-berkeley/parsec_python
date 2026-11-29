@@ -58,16 +58,28 @@ well as a marginally stable state (an H3 chain at 33000 K: 0.87, 1.00, 1.02,
 and it lies 8.2e-4 Ry above the state its displacement grows to), leave the
 verdict to the end of the continuation: the state it converges to is kept
 where it is lower in ``E - TS`` (:func:`free_energy`), else the copies bring
-the loop back.  A structure whose loop starts from the orbitals of one found
+the loop back.  The continued state counts as converged only where the
+magnitude of its estimated exchange error is below ``Exx_Tolerance`` (the
+stop test of the loop is one-sided, and the estimate of a spin-polarized loop
+can turn negative): a continuation that stops on a negative estimate of a
+larger magnitude goes on with plain steps for up to ``SETTLE_ITERATIONS``
+more outer iterations until it is below, and the copies bring the loop back
+where it does not get there.  A structure whose loop starts from the orbitals of one found
 stable with a decay ratio of at most ``CARRY_RATIO`` (the steps of a
 relaxation or of dynamics) is not tested again; one found stable only
-marginally is.  Not tested: loops with the occupations of ``occup.in``,
-without a Fermi temperature, of meshes of more than one k-point (a cell with a
-single k-point, such as the Gamma point of a spin-polarized cell, which runs
-as a mesh of one point, is tested), and states with integer occupations (an
-instability of a closed shell, such as a stretched bond, needs a rotation of
-the orbitals, which the sectors of the symmetry may not hold).  ``off``: no
-test, as before.
+marginally is.  A mesh of several k-points is tested under
+``PARSEC_FOCK_SPIN_STABILITY_MESH=auto`` (an opt-in since 2026-11-28): its
+levels, moments and electrons count with the weights of the k-points, and the
+displacement moves the same share of every partly filled down level of every
+k-point (``off``: the loops of such meshes are not tested, as before; a cell
+with a single k-point, such as the Gamma point of a spin-polarized cell, which
+runs as a mesh of one point, is tested either way).  Not tested: loops with
+the occupations of ``occup.in``, without a Fermi temperature, and states with
+integer occupations (an instability of a closed shell, such as a stretched
+bond, needs a rotation of the orbitals, which the sectors of the symmetry may
+not hold; Hartree-Fock of O2 and CH2 from no moment ends in closed-shell
+singlets above their triplets, states that a displacement of a share of an
+electron does not leave).  ``off``: no test, as before.
 
 Units Ry.  Nothing here prints or opens files.
 """
@@ -83,6 +95,9 @@ import numpy as np
 FOCK_DEXX_FLOOR_ENV = "PARSEC_FOCK_DEXX_FLOOR"
 #: ``PARSEC_FOCK_SPIN_STABILITY``: ``auto`` (default) or ``off`` (see the module).
 FOCK_SPIN_STABILITY_ENV = "PARSEC_FOCK_SPIN_STABILITY"
+#: ``PARSEC_FOCK_SPIN_STABILITY_MESH``: ``off`` (default) or ``auto`` (since 2026-11-28, an opt-in): whether the test
+#: of ``PARSEC_FOCK_SPIN_STABILITY`` also takes the loops of meshes of several k-points (see the module).
+FOCK_SPIN_STABILITY_MESH_ENV = "PARSEC_FOCK_SPIN_STABILITY_MESH"
 
 #: Largest difference of the sorted occupations of the two channels of a spin-symmetric state.  At the stop of a
 #: loop that approached a saddle the channels differ by about sqrt(dexx / K) (1e-3 at 1e-6 Ry; the H3 chain on the
@@ -99,6 +114,10 @@ PROBE_SHARE = 0.1
 MARGIN = 1.0e-6
 #: Outer iterations the loop is given to go back to the symmetric state from the copies of its orbitals.
 RETURN_ITERATIONS = 20
+#: Outer iterations the continuation of the test is given at most, from where it first stops on an estimated exchange
+#: error whose magnitude is not below ``Exx_Tolerance`` (a negative one, which passes the one-sided stop test of the
+#: loop), to bring that magnitude below the tolerance with plain steps (where its own budget ends later, that one).
+SETTLE_ITERATIONS = 10
 #: The largest ratio of the displaced moment from one step of the test to the next (from the second step on) and the
 #: largest linear continuation of the ratios (twice the last less the one before) with which a state is stable at once.
 #: Chosen on a ladder of states near the boundary of stability (H3 chains with two tables from 24000 to 60000 K, O2
@@ -129,9 +148,35 @@ def dexx_floor_setting() -> str:
 
 
 def spin_stability_setting() -> str:
-    """``auto`` (default) or ``off``, from ``PARSEC_FOCK_SPIN_STABILITY``; another value is an error."""
+    """``auto`` (default) or ``off``, from ``PARSEC_FOCK_SPIN_STABILITY``; another value is an error.
 
+    ``PARSEC_FOCK_SPIN_STABILITY_MESH`` is read and checked here too (:func:`mesh_stability_setting`), so that every
+    preparation that checks this switch refuses a value of either that it does not know before the SCF."""
+
+    mesh_stability_setting()
     return _setting(FOCK_SPIN_STABILITY_ENV)
+
+
+def mesh_stability_setting() -> str:
+    """``off`` (default) or ``auto``, from ``PARSEC_FOCK_SPIN_STABILITY_MESH``; another value is an error.
+
+    ``auto`` (an opt-in): the test of a converged spin-symmetric state (``PARSEC_FOCK_SPIN_STABILITY=auto``) also
+    takes a loop on a mesh of several k-points, its levels counted with the weights of the k-points; ``off``: such a
+    loop is not tested, as before (:func:`tested_result`).  Off by default: on the meshes of spin-polarized metals it
+    cost 32-71 % of a first run and found states only 0.17-1.9 mRy lower, small moments of non-magnetic metals that
+    denser meshes do not keep (fcc Mg on 4x4x4); only an atom in a box gained much (0.235 Ry)."""
+
+    value = os.environ.get(FOCK_SPIN_STABILITY_MESH_ENV, "off").strip().lower() or "off"
+    if value not in ("auto", "off"):
+        raise ValueError(f"{FOCK_SPIN_STABILITY_MESH_ENV} must be auto or off, got {value!r}")
+    return value
+
+
+def tested_result(result) -> bool:
+    """Whether the test takes the converged loop of ``result``: a cluster or a cell with one k-point
+    (:func:`single_point`), and a mesh of several k-points under ``PARSEC_FOCK_SPIN_STABILITY_MESH=auto``."""
+
+    return single_point(result) or mesh_stability_setting() == "auto"
 
 
 def operator_bias(engine, operator, sets, fraction: float) -> float:
@@ -249,6 +294,14 @@ def _copy_natural(blocks, occupations=None) -> dict:
     return natural
 
 
+def _is_bloch_block(block) -> bool:
+    """Whether ``block`` holds the Bloch factors of one k-point (:class:`.hybrid_periodic.BlochOccupiedBlock` of the
+    host loop, ``acceleration.SCF.hybrid_periodic.DeviceBlochOccupiedBlock`` of the device's), whose ``weight`` is the
+    number of points of the mesh it stands for."""
+
+    return type(block).__name__ in ("BlochOccupiedBlock", "DeviceBlochOccupiedBlock")
+
+
 def displaced_occupations(blocks) -> tuple[list, float] | None:
     """The occupations of the displacement of the test, per channel and key, and the electrons moved.
 
@@ -266,13 +319,17 @@ def displaced_occupations(blocks) -> tuple[list, float] | None:
         moved_up[key] = first.copy()
     for key in down:
         moved_down[key] = np.asarray(down[key].occupations, dtype=np.float64).copy()
+    # The Bloch factors of a mesh of several k-points (PARSEC_FOCK_SPIN_STABILITY_MESH): one block per k-point, which
+    # stands for ``weight`` points of the mesh; the electrons moved count with the weights of the k-points.
+    bloch = {key: float(block.weight) for key, block in up.items() if _is_bloch_block(block)}
+    mesh_points = float(sum(bloch.values())) if len(bloch) > 1 and len(bloch) == len(up) else 0.0
     for key in set(up) & set(down):
         first, second = moved_up[key], moved_down[key]
         if first.size != second.size:
             continue
         partly = (np.minimum(first, 1.0 - first) > FRACTIONAL_LEVEL) & (np.minimum(second, 1.0 - second) > FRACTIONAL_LEVEL)
         shift = np.where(partly, PROBE_SHARE * np.minimum(second, 1.0 - first), 0.0)
-        partners = float(getattr(up[key], "partners", 1.0))
+        partners = bloch[key] / mesh_points if mesh_points > 0.0 else float(getattr(up[key], "partners", 1.0))
         moved += partners * float(shift.sum())
         moved_up[key] = first + shift
         moved_down[key] = second - shift
@@ -319,6 +376,10 @@ class SpinStabilityTest:
         self.tail = 0.0
         self.ratio = None
         self.carried_ratio = None
+        # The first stop of the continuation on an estimated exchange error whose magnitude is not below the
+        # tolerance: (outer iteration, estimate), and the last outer iteration it is given to go below (decide).
+        self.unsettled = None
+        self.settle_limit = None
 
     @property
     def probing(self) -> bool:
@@ -462,14 +523,29 @@ class SpinStabilityTest:
         self.note = "the operator of the copied orbitals of the spin-symmetric state (stable: the end of its test)"
         return "stable"
 
-    def decide(self, sets, total_energy: float, converged: bool, outer: int):
-        """``"keep"`` (the loop ends with this state) or ``"return"`` (back to the symmetric state).
+    def decide(self, sets, total_energy: float, converged: bool, outer: int, error: float | None = None):
+        """``"keep"`` (the loop ends with this state), ``"return"`` (back to the symmetric state) or ``"continue"``.
 
         Asked at the end of the loop.  After a return: ``"keep"`` (``text`` says whether the loop converged there
         again).  Otherwise the displacement grew: a converged state lower in ``E - TS`` by more than ``MARGIN`` is
         kept; else the copies of the symmetric state's orbitals build the next operator (:meth:`return_sets`) and the
-        loop is given ``RETURN_ITERATIONS``.
+        loop is given ``RETURN_ITERATIONS``.  ``error`` (the estimated exchange error of the last step): the continued
+        state counts as converged only where its magnitude is below ``Exx_Tolerance`` as well, a two-sided test (the
+        stop test of the loop is one-sided, and an estimate that turns negative, as on the meshes of spin-polarized
+        metals, would end the continuation on a state that has not converged).  A continuation that stops on such an
+        estimate goes on with plain steps (``"continue"``; the loop runs at least to ``settle_limit``, which is
+        ``SETTLE_ITERATIONS`` after that first stop) until the magnitude is below the tolerance; where it still is not
+        at ``settle_limit``, the copies bring the loop back to the symmetric state.
         """
+
+        unsettled = bool(converged and error is not None and not self.returned and not abs(float(error)) < self.tolerance)
+        if unsettled:
+            if self.unsettled is None:
+                self.unsettled = (int(outer), float(error))
+                self.settle_limit = int(outer) + SETTLE_ITERATIONS
+            if outer < self.settle_limit:
+                return "continue"
+            converged = False
 
         if self.returned:
             self.phase = "done"
@@ -484,22 +560,37 @@ class SpinStabilityTest:
         electrons = channel_electrons(sets)
         moment = electrons[0] - electrons[1]
         steps = f"moments of the steps {self._moments_text()}"
+        settled = (
+            ""
+            if self.unsettled is None or unsettled
+            else (
+                f"; the continuation first stopped at outer iteration {self.unsettled[0]} on an estimated exchange "
+                f"error of {self.unsettled[1]:.1E} Ry, whose magnitude was not below the tolerance, and went on with "
+                "plain steps"
+            )
+        )
         if converged and below > MARGIN:
             self.phase = "done"
             self.kept_blocks = None
             self.text = (
                 f"the spin-symmetric state of outer iteration {self.kept_iteration} was unstable ({steps}): the loop "
                 f"went on to a state {below:.6f} Ry lower in E - TS (total {total_energy - self.kept_total:+.6f} Ry), "
-                f"moment {moment:.3f}"
+                f"moment {moment:.3f}{settled}"
             )
             return "keep"
         self.returned = True
         self.text = (
             f"the stability test of the spin-symmetric state of outer iteration {self.kept_iteration} "
             + (
-                f"found no lower state ({steps}; E - TS {-below:+.1E} Ry from it)"
+                f"found no lower state ({steps}; E - TS {-below:+.1E} Ry from it{settled})"
                 if converged
-                else f"did not converge ({steps})"
+                else (
+                    f"ended on an estimated exchange error of {float(error):.1E} Ry, whose magnitude is not below the "
+                    f"tolerance ({steps}; first at outer iteration {self.unsettled[0]}, {self.unsettled[1]:.1E} Ry, "
+                    f"then {outer - self.unsettled[0]} more outer iterations of plain steps)"
+                    if unsettled
+                    else f"did not converge ({steps}{settled})"
+                )
             )
             + ": the loop went back to the symmetric state from the copies of its orbitals"
         )
@@ -527,17 +618,21 @@ class SpinStabilityTest:
 __all__ = [
     "CARRY_RATIO",
     "PREDICTED_RATIO",
+    "SETTLE_ITERATIONS",
     "STEP_RATIO",
     "FOCK_DEXX_FLOOR_ENV",
     "FOCK_SPIN_STABILITY_ENV",
+    "FOCK_SPIN_STABILITY_MESH_ENV",
     "SpinStabilityTest",
     "SymmetricState",
     "dexx_floor_setting",
     "displaced_occupations",
     "entropy",
     "free_energy",
+    "mesh_stability_setting",
     "operator_bias",
     "spin_stability_setting",
     "single_point",
     "symmetric_state",
+    "tested_result",
 ]

@@ -2441,6 +2441,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     from parsec_python.Occupations.fermi_dirac import fermi_gap_root_setting
     # PARSEC_FILTER_DEGREE_STALL: the starting later-SCF degree back where a loop stalls (SCF/filter_degree.py)
     from parsec_python.SCF.filter_degree import filter_degree_stall_setting
+    # PARSEC_ANDERSON_PERIOD, PARSEC_ANDERSON_DEPTH, PARSEC_MAGNETIZATION_MIXING, PARSEC_MAGNETIZATION_ROTATION_MIXING,
+    # PARSEC_MIXING_STALL: the mixer schemes (Mixer/schemes.py)
+    from parsec_python.Mixer.schemes import validate_mixer_switches
+    # PARSEC_FILTER_DEGREE_PLAN: the degree of each column of the later-SCF filter (Eigensolvers/filter_plan.py)
+    from parsec_python.Eigensolvers.filter_plan import filter_degree_plan_setting
+    # PARSEC_FIRST_SOLVE_LOCKING: the converged columns of a converged first solve (Eigensolvers/filter_plan.py)
+    from parsec_python.Eigensolvers.filter_plan import first_solve_locking_setting
+    # PARSEC_KPOINT_FILTER_MERGE: the later k-point filter in shared launches (Eigensolvers/filter_plan.py)
+    from parsec_python.Eigensolvers.filter_plan import kpoint_filter_merge_setting
 
     try:
         close_multiplet_setting()
@@ -2450,17 +2459,39 @@ def main(argv: Sequence[str] | None = None) -> int:
         spin_stability_setting()
         fermi_gap_root_setting()
         filter_degree_stall_setting()
+        validate_mixer_switches()
+        filter_degree_plan_setting()
+        first_solve_locking_setting()
+        kpoint_filter_merge_setting()
     except ValueError as error:
         print(f"Input error: {error}", file=sys.stderr)
         return 2
     if translation.problem.scf.spin_polarized:
         # PARSEC_SPIN_START: the start of the spin-polarized k-point loop and of run_scf_spin_polarized
-        from parsec_python.SCF.spin_polarized import spin_start_setting
+        from parsec_python.SCF.spin_polarized import (
+            spin_first_solve_setting,
+            spin_scf_start_setting,
+            spin_start_setting,
+        )
 
         try:
             spin_start_setting()
+            # PARSEC_SPIN_SCF_START, PARSEC_SPIN_FIRST_SOLVE: the start of run_spin_scf and its first solve
+            spin_scf_start_setting()
+            spin_first_solve_setting()
+            # PARSEC_SPIN_SRE_TEST: the residual test of the spin loops with one joined norm
+            from parsec_python.SCF.spin_residual import spin_sre_test_setting
+
+            spin_sre_test_setting()
             # PARSEC_SPIN_IONIC_KPOINT: the ionic loops of a spin cell at the Gamma point on the k-point solver
             spin_ionic_kpoint_setting()
+            # PARSEC_SPIN_CONSTRAINED_START (SCF/moment_constraint.py) and PARSEC_SPIN_FULL_GRID_STABILITY (the
+            # accelerated driver's test of the full grid, read in every spin run)
+            from parsec_python.SCF.moment_constraint import spin_constrained_start_setting
+            from parsec_python.acceleration.SCF.full_grid_stability import spin_full_grid_stability_setting
+
+            spin_constrained_start_setting()
+            spin_full_grid_stability_setting()
         except ValueError as error:
             print(f"Input error: {error}", file=sys.stderr)
             return 2
@@ -2556,6 +2587,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "NOTE: PARSEC_SPIN_SECTOR_STABILITY=auto is not applied to this run: the reference solver (the "
                     "k-point drivers of a spin cell, or a route the accelerated path does not cover) has no symmetry "
                     "sectors of the spin guard to test",
+                ]
+            from parsec_python.acceleration.SCF.full_grid_stability import spin_full_grid_stability_setting
+
+            if spin_full_grid_stability_setting() == "auto":
+                # (the forces, relaxations and dynamics of a periodic spin cell, a spin cell with k-points, LDA+U at the
+                # Gamma point: the test of the accelerated full grid does not run here)
+                restart_notes = [
+                    *restart_notes,
+                    "NOTE: PARSEC_SPIN_FULL_GRID_STABILITY=auto is not applied to this run: the reference solver (the "
+                    "k-point drivers of a spin cell, or a route the accelerated path does not cover) has no test of "
+                    "the state of the full grid",
                 ]
         use_symmetry, symmetry_note = symmetry_decision(translation)
         # AFM_Scan: one folder per scan or part of a scan.

@@ -84,6 +84,32 @@ def kpoint_backend(system) -> str | None:
     return None
 
 
+def reduced_kpoint_set(problem, group) -> bool:
+    """Whether the k-points of ``problem`` are a set reduced by ``group``, whose stars the occupation matrices complete.
+
+    A ``Monkhorst_Pack_Shift`` mesh (Fortran's ``irrbz``, as before), and a k-point list whose density the run averages
+    over the group (``Symmetrize_Charge_Density``) where the list has unequal weights (a written wedge, the wedge of
+    ``Kpoint_Method: generalized``, the test of ``Forces.periodic.reduced_kpoint_operations``) or is not mapped onto
+    itself by the group (a wedge of equal weights).  Before 2026-11-28 only the mesh was averaged: a weighted list
+    with LDA+U summed the occupation matrices of its own points alone (Cu4 U 4 eV, 1.5e-3 Ry off its mesh).  A whole
+    mesh written as a list, and a list whose density is not averaged, keep their sums.
+    """
+
+    if getattr(problem, "monkhorst_pack_shift", None) is not None:
+        return True
+    points = getattr(problem, "kpoints", None)
+    scf = getattr(problem, "scf", None)
+    if points is None or not getattr(scf, "symmetrize_density", False):
+        return False
+    weights = np.asarray(getattr(problem, "kpoint_weights", None), dtype=float).reshape(-1)
+    if weights.size > 1 and np.any(weights != weights[0]):
+        return True
+    from ..Grid.kpoints import list_preserving_operations
+
+    kept = list_preserving_operations(group, points, weights, problem.periodic_cell.lattice_vectors)
+    return kept.order < group.order
+
+
 @dataclass
 class KPointHubbard:
     """The LDA+U state of one k-point loop.
@@ -113,14 +139,10 @@ class KPointHubbard:
         problem = system.input
         operations = None
         group = getattr(problem, "space_group", None)
-        if (
-            getattr(problem, "monkhorst_pack_shift", None) is not None
-            and group is not None
-            and group.order > 1
-        ):
-            # An irreducible wedge of the space group (irrbz.f90): complete
-            # the stars by the group average of the occupation matrices (the
-            # group of a wire or slab is that of alatt).
+        if group is not None and group.order > 1 and reduced_kpoint_set(problem, group):
+            # An irreducible wedge of the space group (irrbz.f90, or a reduced
+            # list): complete the stars by the group average of the occupation
+            # matrices (the group of a wire or slab is that of alatt).
             operations = hubbard_atom_permutations(
                 system.atoms,
                 projectors.atom_indices,

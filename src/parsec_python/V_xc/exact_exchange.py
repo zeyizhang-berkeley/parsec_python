@@ -81,6 +81,32 @@ def exchange_occupation_cut_setting() -> str:
     return value
 
 
+#: The interpolated pair densities of the device Fock loop (``acceleration/Hamiltonian/exchange_isdf.py``):
+#: ``off`` (default), ``on`` (:data:`ISDF_DEFAULT_RANK` points per electron) or the rank ``c``.
+ISDF_SETTING = "PARSEC_FOCK_ISDF"
+ISDF_DEFAULT_RANK = 12.0
+
+
+def fock_isdf_setting() -> float | None:
+    """``PARSEC_FOCK_ISDF``: ``None`` for ``off`` (the default), else the rank ``c`` (``on``: :data:`ISDF_DEFAULT_RANK`);
+    another value is an error."""
+
+    import math
+
+    raw = os.environ.get(ISDF_SETTING, "off").strip().lower() or "off"
+    if raw == "off":
+        return None
+    if raw == "on":
+        return float(ISDF_DEFAULT_RANK)
+    try:
+        value = float(raw)
+    except ValueError:
+        value = float("nan")
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{ISDF_SETTING} must be off, on or a positive number of points per electron, not {raw!r}")
+    return value
+
+
 def exchange_occupation_threshold() -> float:
     """The occupation an orbital must exceed to take part in the exact exchange.
 

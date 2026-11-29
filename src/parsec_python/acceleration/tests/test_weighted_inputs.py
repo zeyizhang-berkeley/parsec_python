@@ -142,6 +142,24 @@ class SwitchTests(unittest.TestCase):
             hybrid_cell = _problem_namespace(is_hybrid=True)
             hybrid_cell.periodic_cell = object()
             self.assertIsNotNone(refusal(hybrid_cell, False, None))
+            # the unpolarized hybrid of a bulk orthorhombic cell at the Gamma point takes it since 2026-11-28
+            # (PARSEC_ORBITAL_GROUP_HYBRID_CELL=auto); off, PARSEC_ORBITAL_GROUP_HYBRID=off and spin keep the abelian
+            # group, as do several MPI ranks
+            bulk = _problem_namespace(is_hybrid=True)
+            bulk.periodic_cell = SimpleNamespace(lattice_vectors=np.diag([10.0, 10.0, 10.0]), dimensions=3)
+            bulk.grid = SimpleNamespace(periodicity=3)
+            bulk.has_kpoint_sampling = False
+            self.assertIsNone(refusal(bulk, False, None))
+            with mock.patch.dict(os.environ, {WEIGHTED_INPUT_SWITCHES["hybrid_cell"]: "off"}):
+                self.assertEqual(refusal(bulk, False, None), "a hybrid functional of a periodic cell")
+                self.assertIsNone(refusal(hybrid, False, None))
+            with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_HYBRID": "off"}):
+                self.assertEqual(refusal(bulk, False, None), "a hybrid functional")
+            self.assertIsNotNone(refusal(bulk, False, SimpleNamespace(rank=0, size=4, exchange=True)))
+            spin_bulk = _problem_namespace(is_hybrid=True, spin_polarized=True)
+            spin_bulk.periodic_cell, spin_bulk.grid = bulk.periodic_cell, bulk.grid
+            spin_bulk.has_kpoint_sampling = False
+            self.assertEqual(refusal(spin_bulk, True, None), "a hybrid functional of a periodic cell")
             with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_IRREPS": "once"}):
                 self.assertIsNotNone(refusal(hybrid, False, None))
             with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_HYBRID": "off"}):
@@ -163,6 +181,40 @@ class SwitchTests(unittest.TestCase):
             hybrid_meta_cell = _problem_namespace(is_meta_gga=True, is_hybrid=True, xc_functional="scan0")
             hybrid_meta_cell.periodic_cell = object()
             self.assertIsNotNone(refusal(hybrid_meta_cell, False, None))
+
+    def test_a_hybrid_cell_without_a_pure_translation_keeps_the_abelian_sectors(self) -> None:
+        from .. import driver
+        from ..Symmetry import PointGroupReduction
+
+        def plan(operations, translations=None, counts=(8, 8, 8)):
+            reduction = PointGroupReduction.__new__(PointGroupReduction)
+            object.__setattr__(reduction, "full_operations", np.asarray(operations, dtype=np.int8))
+            object.__setattr__(
+                reduction, "full_translations", None if translations is None else np.asarray(translations, np.int64)
+            )
+            object.__setattr__(reduction, "grid", SimpleNamespace(points_per_axis=counts))
+            return reduction
+
+        rule = driver._translation_free_cell_hybrid
+        identity = np.eye(3, dtype=np.int8)
+        inversion = -identity
+        cell = _problem_namespace(is_hybrid=True)
+        cell.periodic_cell = object()
+        # the point group about the origin (no translations) and about a site off it (r -> R r + t, t = c - R c,
+        # the identity without one): the abelian sectors
+        self.assertTrue(rule(cell, plan([identity, inversion])))
+        self.assertTrue(rule(cell, plan([identity, inversion], [(0, 0, 0), (2, 2, 0)])))
+        # a translation by whole periods of the grid is none
+        self.assertTrue(rule(cell, plan([identity, identity, inversion], [(0, 0, 0), (8, 0, 0), (2, 2, 0)])))
+        # a pure translation (by half the cell): the weighted sectors
+        self.assertFalse(rule(cell, plan([identity, identity, inversion], [(0, 0, 0), (4, 0, 0), (2, 2, 0)])))
+        self.assertFalse(rule(cell, plan([identity, identity], [(0, 0, 0), (0, 4, 4)])))
+        # a cluster, a semilocal cell, an abelian group: not this rule
+        self.assertFalse(rule(_problem_namespace(is_hybrid=True), plan([identity, inversion])))
+        semilocal = _problem_namespace()
+        semilocal.periodic_cell = object()
+        self.assertFalse(rule(semilocal, plan([identity, inversion])))
+        self.assertFalse(rule(cell, SimpleNamespace(full_translations=None)))
 
 
 class StateCountTests(unittest.TestCase):

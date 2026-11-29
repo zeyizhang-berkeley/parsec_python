@@ -414,9 +414,10 @@ class PeriodicLoopTests(unittest.TestCase):
         self.environment.stop()
         shutil.rmtree(self.directory, ignore_errors=True)
 
-    def system(self, *, extra="", criterion=1e-7, name="parsec.in"):
+    def system(self, *, extra="", criterion=1e-7, name="parsec.in", species=""):
         path = self.directory / name
-        path.write_text(SILICON.format(extra=extra, criterion=criterion))
+        text = SILICON.format(extra=extra, criterion=criterion)
+        path.write_text(text.replace("Core_Cutoff_Radius: 2.2\n", "Core_Cutoff_Radius: 2.2\n" + species))
         return prepare_periodic_single_point(parse_parsec_input(path).problem)
 
     def test_gamma_loop_is_the_one_point_bloch_loop(self) -> None:
@@ -444,8 +445,16 @@ class PeriodicLoopTests(unittest.TestCase):
         # the unpolarized loop.  Without it the spin loop's spectrum sits ~1 Ry lower, its largest Ritz value near
         # 0 Ry, where the adaptive bound's ratio of Ritz values to the previous bound jumps, and the loop stalls
         # (150 iterations, the same energy to 1e-11 Ry; 52 with the default smart bound).
+        # The spin run starts from equal channels (Initial_Spin_Polarization 0): from the default start of 0.1 the
+        # local magnetization of SCAN on this coarse cell (h 0.6) is a soft mode that the loop does not damp below
+        # residuals of 1e-6 to 5e-6 Ry on the tables filtered to the grid (PARSEC_LOCAL_FILTER=all, the default; the
+        # channels' levels stay 1e-5 to 8e-5 Ry apart for 600 iterations at an energy 2.5e-10 Ry above that of the
+        # unpolarized loop), 1.1e-7 on the file's tables; PBE damps it in 13 iterations.  Equal channels stay equal
+        # (the filter and the loop treat them alike) and the test is about the two equal channels.
         spin = self.system(
-            extra=TWO_KPOINTS + rule + "\nSpin_Polarization: .true.\nZero_Average_Vxc: .true.", name="spin.in"
+            extra=TWO_KPOINTS + rule + "\nSpin_Polarization: .true.\nZero_Average_Vxc: .true.",
+            name="spin.in",
+            species="Initial_Spin_Polarization: 0.0\n",
         )
         from parsec_python.Grid import kpoint_sampling
 

@@ -90,6 +90,7 @@ __all__ = [
     "detect_spin_flip",
     "spin_flip_continuation_setting",
     "spin_flip_from_start",
+    "spin_flip_late_check_setting",
     "spin_flip_setting",
     "spin_flip_stability_setting",
     "spin_flip_taken",
@@ -183,7 +184,8 @@ _STABILITY_SWITCH = "PARSEC_SPIN_FLIP_STABILITY"
 #: The value of ``PARSEC_SPIN_FLIP_STABILITY`` where none is named: ``off`` (the test, with the starts and the
 #: continuation of ``PARSEC_SPIN_FLIP_CONTINUATION=auto``, found no state of the route below which a start lies on the
 #: antiferromagnetic inputs measured, costs more than the route saves on them, and does not see the Ni2 miss of
-#: ``PARSEC_SPIN_FLIP_SYMMETRY=auto``, a stable state of the route: see the module; ``late`` needs no test).
+#: ``PARSEC_SPIN_FLIP_SYMMETRY=auto``, a stable state of the route: see the module; ``late`` takes no test unless
+#: ``PARSEC_SPIN_FLIP_LATE_CHECK=auto``, :func:`spin_flip_late_check_setting`).
 STABILITY_DEFAULT = "off"
 
 
@@ -206,6 +208,33 @@ def spin_flip_stability_setting() -> str:
     if value not in ("off", "auto"):
         raise ValueError(f"{_STABILITY_SWITCH} must be off or auto, not {value!r}")
     spin_flip_continuation_setting()
+    spin_flip_late_check_setting()
+    return value
+
+
+_LATE_CHECK_SWITCH = "PARSEC_SPIN_FLIP_LATE_CHECK"
+#: The value of ``PARSEC_SPIN_FLIP_LATE_CHECK`` where none is named: ``off`` (the test has caught no state on the
+#: inputs measured, and it costs more than the route saves on some of them).
+LATE_CHECK_DEFAULT = "off"
+
+
+def spin_flip_late_check_setting() -> str:
+    """``PARSEC_SPIN_FLIP_LATE_CHECK``: ``off`` (the default) or ``auto`` (on request), a test of a loop that took the
+    route of ``PARSEC_SPIN_FLIP_SYMMETRY=late`` after its switch (``SCF.spin_polarized._late_flip_check``).
+
+    ``auto`` probes, after a converged loop of the route, the linear response of the down channel along the part of
+    the potentials that its switch removed (``V_down - g V_up`` of its next input): where that part grows under the
+    SCF map of two solved channels (Rayleigh quotient of the response along it from 1), the loop continues without the
+    flip from its converged state with that part restored, as the loop of ``off`` from the switch.  A loop of the route
+    whose best residual after its switch stays worse than at the switch for ten iterations runs again from its start
+    as ``off``, with the iterations it has left.  The test cannot see a higher state of the route that is locally
+    stable (the Ni2 miss of ``auto``), and no natural switch measured has failed it.  ``off``: no test, bit for bit
+    as before 2026-11-28.  Read in every preparation (with :func:`spin_flip_stability_setting`); another value is an
+    error before the SCF."""
+
+    value = os.environ.get(_LATE_CHECK_SWITCH, LATE_CHECK_DEFAULT).strip().lower() or LATE_CHECK_DEFAULT
+    if value not in ("off", "auto"):
+        raise ValueError(f"{_LATE_CHECK_SWITCH} must be auto or off, not {value!r}")
     return value
 
 
@@ -332,6 +361,12 @@ class SpinFlipOperation:
     tolerance: float = ATOM_TOLERANCE
     period: np.ndarray | None = None
     steps: np.ndarray | None = None
+    #: The :class:`..Symmetry.oblique_frame.IndexFrame` of an operation found in the frame of the grid indices (an
+    #: oblique cell, the general grid or a hexagonal slab in its sectors, ``PARSEC_OBLIQUE_SECTORS=auto``): ``matrix``
+    #: is then the signed permutation ``W`` of the grid axes and ``translation`` in its grid steps, ``period`` and
+    #: ``steps`` in index units; the Cartesian operation is ``S W S^-1`` (the forces), and the atoms are compared at
+    #: ``S^-1 r`` (:meth:`atom_deviation`, in bohr).  ``None``: the Cartesian axes.
+    frame: object | None = None
     #: ``PARSEC_SPIN_FLIP_STABILITY`` of the run (:func:`spin_flip_stability_setting`): ``auto`` tests the state of
     #: every converged loop of the route (``SCF.spin_polarized``), ``off`` keeps it untested.
     stability: str = "off"
@@ -441,7 +476,10 @@ class SpinFlipOperation:
 
         forces = np.asarray(forces, dtype=np.float64)
         result = np.zeros_like(forces)
-        result[self.atom_image] = forces @ np.asarray(self.matrix, dtype=np.float64).T
+        rotation = (
+            np.asarray(self.matrix, dtype=np.float64) if self.frame is None else self.frame.cartesian(self.matrix)
+        )
+        result[self.atom_image] = forces @ rotation.T
         return result
 
     # ----- structures
@@ -454,6 +492,9 @@ class SpinFlipOperation:
         if len(atoms) != self.atom_image.size:
             return float("inf")
         positions = np.asarray([atom.position for atom in atoms], dtype=np.float64).reshape(-1, 3)
+        if self.frame is not None:
+            # (the atoms in the frame of the grid indices, where the operation acts; the distance in bohr below)
+            positions = positions @ np.asarray(self.frame.inverse, dtype=np.float64).T
         labels = [atom.symbol for atom in atoms]
         for index, image in enumerate(self.atom_image):
             if self.partners.get(labels[index]) != labels[int(image)]:
@@ -464,6 +505,8 @@ class SpinFlipOperation:
         difference = moved - positions[self.atom_image]
         if self.period is not None:
             difference = difference - self.period * np.rint(difference / self.period)
+        if self.frame is not None:
+            difference = difference @ np.asarray(self.frame.steps, dtype=np.float64).T
         return float(np.max(np.linalg.norm(difference, axis=1), initial=0.0))
 
     def holds_for(self, atoms, tolerance: float | None = None) -> bool:
@@ -734,6 +777,7 @@ def detect_spin_flip(
     decomposition=None,
     fixed_occupations=None,
     ionic_potential=None,
+    frame=None,
 ) -> tuple[SpinFlipOperation | None, str]:
     """``(operation, "")`` of the spin-flip route of a run (see the module), or ``(None, reason)``.
 
@@ -743,7 +787,10 @@ def detect_spin_flip(
     ``fixed_occupations`` the ``(up, down)`` occupations of ``occup.in``, which must be equal; ``ionic_potential``
     the full-grid local ionic potential (point charges included), which the operation must map onto itself
     (:meth:`SpinFlipOperation.ionic_potential_check`; an operation that does not is passed over for the next).
-    The candidate operations are tried in a fixed order (the same on every process).
+    The candidate operations are tried in a fixed order (the same on every process).  ``frame``: the
+    :class:`..Symmetry.oblique_frame.IndexFrame` of sectors detected in the frame of the grid indices (since
+    2026-11-28): the operations are looked for there, on its grid (a box of the counts, the admissible signed
+    permutations ``W`` of the grid axes) with the atoms at ``S^-1 r`` and the tolerance in index units.
     """
 
     from ..Symmetry.axis_reflection import _grid_row_mapping_operation, symmetry_atom_tolerance
@@ -764,6 +811,16 @@ def detect_spin_flip(
     if partners is None:
         return None, reason
     tolerance = min(float(symmetry_atom_tolerance()), ATOM_TOLERANCE)
+    # the tolerance of the operation (bohr) and that of the matching (the units of the grid)
+    operation_tolerance = tolerance
+    # (of the grid itself: the grid of a frame has steps of one)
+    volume_element = float(grid.volume_element)
+    if frame is not None:
+        if int(frame.frame_grid.size) != int(grid.size):
+            return None, "the frame of the grid indices does not hold the points of this grid"
+        grid = frame.frame_grid
+        atoms = frame.atoms(atoms)
+        tolerance = frame.tolerance(tolerance)
     try:
         period = _grid_period(grid)
     except ValueError as error:
@@ -819,13 +876,14 @@ def detect_spin_flip(
                 partners=dict(partners),
                 orbit_map=orbit_map,
                 sector_map=sector_map,
-                tolerance=tolerance,
+                tolerance=operation_tolerance,
                 period=period,
                 steps=steps,
+                frame=frame,
             )
             if start_densities is not None:
                 up, down = (np.asarray(item, dtype=np.float64) for item in start_densities)
-                deviation = float(grid.volume_element * np.sum(np.abs(up[inverse] - down)))
+                deviation = float(volume_element * np.sum(np.abs(up[inverse] - down)))
                 if deviation >= START_DENSITY_TOLERANCE:
                     return None, (
                         f"the operation {operation.description} maps the up start density onto the down one only "

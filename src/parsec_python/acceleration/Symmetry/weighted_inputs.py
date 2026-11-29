@@ -51,6 +51,14 @@ and the plan of the group does (``PARSEC_ORBITAL_GROUP``,
   (``Hamiltonian/exchange_device.py``, :class:`WeightedExchange`; ``Symmetry/exchange_partners.py``).  An unpolarized
   run whose start or an inner loop ends with a partly filled degenerate level starts again in the abelian sectors,
   where the exact exchange can split it (``SCF/hybrid.py``, ``WeightedHybridAbandoned``).
+* ``PARSEC_ORBITAL_GROUP_HYBRID_CELL`` (since 2026-11-28) -- the unpolarized hybrid of a bulk cell at the Gamma point
+  that one process solves in the sectors (``PARSEC_GAMMA_HYBRID_SECTORS=auto``, ``SCF/gamma_hybrid_route.py``), where
+  ``PARSEC_ORBITAL_GROUP_HYBRID`` is ``auto`` too: the exchange of the weighted density matrix with the operations
+  ``r -> R r + t`` of the cell (the coset images move the rows with ``t``), its pair densities in the classes of the
+  half-cell translations of the sectors, which the images carry with turned characters
+  (``Hamiltonian/exchange_translations.py``), else in the pooled full-grid block; the partly filled degenerate
+  levels, the forces and the moves as for the cluster's hybrid and the other weighted sectors of a cell.  ``off``
+  keeps the abelian sectors of the cell, as before.
 
 ``off`` keeps the abelian group of before for that input, bit for bit.  Every value is read and checked in every
 preparation (:func:`weighted_input_settings`), so that a value the code does not know stops the run before the
@@ -105,6 +113,7 @@ WEIGHTED_INPUT_SWITCHES = {
     "meta_gga": "PARSEC_ORBITAL_GROUP_META_GGA",
     "meta_gga_cell": "PARSEC_ORBITAL_GROUP_META_GGA_CELL",
     "hybrid": "PARSEC_ORBITAL_GROUP_HYBRID",
+    "hybrid_cell": "PARSEC_ORBITAL_GROUP_HYBRID_CELL",
 }
 #: The default of each switch (``auto`` unless named here: every one since 2026-11-23).
 WEIGHTED_INPUT_DEFAULTS: dict[str, str] = {}

@@ -8,9 +8,11 @@ atom and for the Gaussian charges of wires and slabs; the converged band solves,
 at the root of its electron count, FHI tables continued below their first radial sample, the Coulomb tail of a
 splined local potential beyond its Coulomb onset, the local potential and projectors Fourier-filtered to the grid,
 smooth LDA+U projectors, grid points exactly on a cluster's sphere decided alike for all images under the operations
-of the grid, the collinear and axis frames of a non-collinear gradient functional, and (opt-in) a later-SCF filter
+of the grid, the collinear and axis frames of a non-collinear gradient functional, the one residual norm of the
+joined channels that four collinear spin loops test (PARSEC tests the larger channel's), and (opt-in) a later-SCF filter
 degree that returns where a loop stalls and the exact gradient of the superposed atomic densities in the density
-gradient beside a nucleus.  ``on`` gives every one of them the value of
+gradient beside a nucleus; and the pseudo-atomic first subspace of a CHEBFF first solve (faster, the same converged
+state).  ``on`` gives every one of them the value of
 PARSEC 1.5 at once (:data:`FORTRAN_NUMERICS_VALUES`, and for a cluster or slab whose input gives its
 domain the defaults ``Hartree_Boundary_Tolerance: off`` and ``Hartree_Atomic_Tail: off`` of
 :func:`fortran_boundary_defaults`).  A switch set in the environment, or a keyword in the input, wins over the
@@ -83,6 +85,12 @@ FORTRAN_NUMERICS_VALUES = {
     # the local frame (n +- |m|)/2 of bxc.F90 for a non-collinear gradient functional (V_xc/noncollinear.py,
     # noncollinear_gga_frame_setting, which reads it through switch_value)
     "PARSEC_NONCOLLINEAR_GGA_FRAME": "off",
+    # the random first vectors of init_vector.f90z for the first CHEBFF solve instead of the pseudo-atomic start
+    # (Eigensolvers/atomic_start.py, atomic_start_setting, which reads it through switch_value)
+    "PARSEC_ATOMIC_START": "off",
+    # the larger of the per-channel residual norms (getsre.f90, parsec.F90:1958-1964) in the spin loops that test one
+    # norm of the joined channels (SCF/spin_residual.py, spin_sre_test_setting, which reads it through switch_value)
+    "PARSEC_SPIN_SRE_TEST": "max",
 }
 
 

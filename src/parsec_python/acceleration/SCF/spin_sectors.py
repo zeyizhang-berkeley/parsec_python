@@ -476,7 +476,7 @@ def _grid_images(grid, matrix: np.ndarray):
     return rows
 
 
-def _periodic_atom_matrices(grid, atoms) -> list[np.ndarray] | None:
+def _periodic_atom_matrices(grid, atoms, scale: float = 1.0) -> list[np.ndarray] | None:
     """The signed permutations about the origin that map the atoms of an orthorhombic cell onto themselves modulo
     its lattice.
 
@@ -490,21 +490,37 @@ def _periodic_atom_matrices(grid, atoms) -> list[np.ndarray] | None:
     their translations as well (:func:`atom_group_images`, ``PARSEC_SPIN_GUARD_CELL_GROUP``); these remain among
     its candidates, and the group it tests holds every one of them (:func:`_cell_group_images` tests one on its own
     where the group would grow beyond its limit with it).
+
+    A wire or slab (since 2026-11-28 in the spin sectors, ``PARSEC_SLAB_WIRE_SECTORS``) is matched modulo its periodic
+    sides and, along a confined axis, the period of the matching of its detection, by which no image wraps
+    (:func:`..Symmetry.axis_reflection._lattice_period`); the grid of the frame of the grid indices of an oblique cell
+    (:class:`..Symmetry.oblique_frame.IndexFrame`) is a box of the counts, its atoms at ``S^-1 r`` and ``scale`` the
+    factor that turns the tolerance in bohr into index units (:meth:`~..Symmetry.oblique_frame.IndexFrame.tolerance`).
     """
 
     from scipy.spatial import cKDTree
 
     from parsec_python.Forces.symmetry import POSITION_TOLERANCE, cubic_point_operations
 
+    from ..Symmetry.axis_reflection import _lattice_period, confined_grid
+
     lattice = getattr(getattr(grid, "cell", None), "lattice_vectors", None)
     if lattice is None:
         return None
-    lattice = np.asarray(lattice, dtype=np.float64)
-    if lattice.shape != (3, 3) or not np.allclose(lattice, np.diag(np.diag(lattice)), atol=1.0e-10):
-        return None
-    sides = np.diag(lattice).copy()
+    if confined_grid(grid):
+        try:
+            sides = np.asarray(_lattice_period(grid), dtype=np.float64).copy()
+        except ValueError:
+            return None
+    else:
+        lattice = np.asarray(lattice, dtype=np.float64)
+        if lattice.shape != (3, 3) or not np.allclose(lattice, np.diag(np.diag(lattice)), atol=1.0e-10):
+            return None
+        sides = np.diag(lattice).copy()
     if np.any(sides <= 0.0):
         return None
+    # (in the units of the grid: index units in the frame of an oblique cell)
+    tolerance = POSITION_TOLERANCE * float(scale)
     positions = np.mod(np.array([atom.position for atom in atoms], dtype=np.float64).reshape(-1, 3), sides)
     symbols = [atom.symbol for atom in atoms]
     members = {symbol: np.flatnonzero([s == symbol for s in symbols]) for symbol in dict.fromkeys(symbols)}
@@ -522,7 +538,7 @@ def _periodic_atom_matrices(grid, atoms) -> list[np.ndarray] | None:
         ok = True
         for symbol, rows in members.items():
             distance, nearest = trees[symbol].query(rotated[rows])
-            if np.any(distance > POSITION_TOLERANCE) or len(set(np.asarray(nearest).tolist())) != len(rows):
+            if np.any(distance > tolerance) or len(set(np.asarray(nearest).tolist())) != len(rows):
                 ok = False
                 break
         if ok:
@@ -819,7 +835,9 @@ def _environment_operations(grid, atoms, tolerance: float) -> list[np.ndarray] |
     return found
 
 
-def _cell_group_images(grid, atoms, origin_matrices, sectors=None) -> list[tuple[np.ndarray, np.ndarray]]:
+def _cell_group_images(
+    grid, atoms, origin_matrices, sectors=None, scale: float = 1.0
+) -> list[tuple[np.ndarray, np.ndarray]]:
     """``(affine, rows)`` of the operations that test 2 tests on a bulk orthorhombic cell.
 
     The candidates, in this order: the elements of the sector group ``sectors`` (``r -> R r + t`` with their
@@ -850,6 +868,8 @@ def _cell_group_images(grid, atoms, origin_matrices, sectors=None) -> list[tuple
     of 6 x 6 x 6 cubes, whose cell group is Td about an atom with its half-cell translations: with it, the 41,472
     operations of the crystal).  ``rows`` are the grid rows of the images ``R r + t`` (``_grid_row_mapping_operation``,
     which wraps the cell), 32-bit below 2^31 points; ``affine`` is ``[[R, t], [0, 1]]`` with ``t`` in grid steps.
+    ``scale`` turns the tolerances in bohr into the units of ``grid`` (the frame of the grid indices of an oblique
+    cell: :func:`atom_group_images`).
     """
 
     from parsec_python.Forces.symmetry import POSITION_TOLERANCE
@@ -882,7 +902,7 @@ def _cell_group_images(grid, atoms, origin_matrices, sectors=None) -> list[tuple
         return 0 if np.array_equal(matrix, np.eye(3)) else 1 if _is_diagonal(matrix) else 2
 
     # the operations beyond the sector group: those of the atoms to 1e-6 bohr at most (see above)
-    tolerance = min(symmetry_atom_tolerance(), POSITION_TOLERANCE)
+    tolerance = min(symmetry_atom_tolerance(), POSITION_TOLERANCE) * float(scale)
     try:
         found = _environment_operations(grid, atoms, tolerance)
     except ValueError:
@@ -961,8 +981,17 @@ def guard_group_order(grid, images) -> int:
     return len(elements)
 
 
-def atom_group_images(grid, atoms, sectors=None) -> list[tuple[np.ndarray, np.ndarray]]:
+def atom_group_images(grid, atoms, sectors=None, frame=None) -> list[tuple[np.ndarray, np.ndarray]]:
     """``(matrix, rows)`` of the operations that test 2 of the module needs on ``grid``.
+
+    ``frame``: the :class:`..Symmetry.oblique_frame.IndexFrame` of a cell or a wire or slab whose sectors are those of
+    the frame of its grid indices (``PARSEC_OBLIQUE_SECTORS=auto``; since 2026-11-28 with spin), or of ``sectors``
+    (its ``index_frame``).  The operations are then found on the grid of the frame, a box of the counts with the atoms
+    at ``S^-1 r``, among the signed permutations ``W`` of the grid axes that are isometries of the cell and keep its
+    finite-difference operators (and the other integer maps of ``PARSEC_OBLIQUE_FULL_GROUP``), the tolerances in index
+    units; ``rows`` are rows of ``grid`` itself, whose points the frame keeps in their order.  On the oblique grid
+    itself the signed permutations of the Cartesian axes would act on the grid indices as other maps than on the
+    positions.
 
     The signed permutations that map the atoms (by species) and the grid onto
     themselves (the group of the full-grid Hamiltonian), reduced to a set that
@@ -988,7 +1017,30 @@ def atom_group_images(grid, atoms, sectors=None) -> list[tuple[np.ndarray, np.nd
     def is_diagonal(matrix) -> bool:
         return np.count_nonzero(matrix - np.diag(np.diag(matrix))) == 0
 
-    periodic = _periodic_atom_matrices(grid, atoms)
+    if frame is None:
+        frame = getattr(sectors, "index_frame", None)
+    if frame is not None:
+        frame_grid = frame.frame_grid
+        if int(frame_grid.size) != int(grid.size) or tuple(np.asarray(frame_grid.points_per_axis).tolist()) != tuple(
+            np.asarray(grid.points_per_axis).tolist()
+        ):
+            raise ValueError("the frame of the grid indices does not hold the points of this grid")
+        atoms = frame.atoms(atoms)
+        periodic = _periodic_atom_matrices(frame_grid, atoms, scale=frame.scale)
+        if periodic is None:
+            raise ValueError("the grid of the frame of the grid indices is no box of its counts")
+        from ..Symmetry.axis_reflection import _integer_signed_permutation_parameters
+
+        # (only the admissible W of the frame: the others are no isometry of the cell or move its stencil)
+        periodic = [
+            matrix for matrix in periodic if _integer_signed_permutation_parameters(frame_grid, matrix, 1.0e-10)
+            is not None
+        ]
+        if spin_guard_cell_group_setting() == "auto":
+            return _cell_group_images(frame_grid, atoms, periodic, sectors, scale=frame.scale)
+        grid = frame_grid
+    else:
+        periodic = _periodic_atom_matrices(grid, atoms)
     if periodic is not None and spin_guard_cell_group_setting() == "auto":
         return _cell_group_images(grid, atoms, periodic, sectors)
     matrices = (
@@ -1333,7 +1385,8 @@ class SpinSectorReducer:
     module).  ``hybrid`` says whether the run is a hybrid's Fock loop, which
     names the loop of a failed check.  ``guard`` false: no test (the one
     sector of the identity of a fallback's shared full grid, which holds
-    every state of the full grid).
+    every state of the full grid).  ``frame``: the frame of the grid indices
+    of sectors detected there (:func:`atom_group_images`).
     """
 
     spin_channels_supported = True
@@ -1347,8 +1400,12 @@ class SpinSectorReducer:
         fixed_occupations: bool = False,
         structure=None,
         guard: bool = True,
+        frame=None,
     ) -> None:
         self.reducer = reducer
+        # The frame of the grid indices of a cell whose sectors it is (PARSEC_OBLIQUE_SECTORS: an oblique cell, the
+        # general grid, a hexagonal slab), whose operations test 2 takes (atom_group_images); None elsewhere.
+        self.frame = frame
         # False for one sector of the identity (the shared full grid of a fallback): nothing to test
         self.guard = bool(guard)
         self.hybrid = bool(hybrid)
@@ -1688,7 +1745,9 @@ class SpinSectorReducer:
         key = (id(grid), tuple(tuple(np.asarray(atom.position, dtype=float).tolist()) for atom in atoms))
         if getattr(self, "_images_key", None) != key:
             # the sector group: its elements come first among the operations of a cell (a cluster takes none of it)
-            self._images = atom_group_images(grid, atoms, sectors=getattr(self.reducer, "reduction", None))
+            self._images = atom_group_images(
+                grid, atoms, sectors=getattr(self.reducer, "reduction", None), frame=self.frame
+            )
             self._images_key = key
         return grid, self._images
 

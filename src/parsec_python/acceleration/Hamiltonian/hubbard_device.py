@@ -173,13 +173,21 @@ def ldau_orbits_exact(reduction, atoms, grid) -> bool:
     return images is not None
 
 
-def _lda_u_atom_images(atoms, operations, translations, grid, what: str) -> np.ndarray:
+def _lda_u_atom_images(atoms, operations, translations, grid, what: str, frame=None) -> np.ndarray:
     """``images[g, k]`` of :func:`..Symmetry.axis_reflection.atom_image_table` for the LDA+U atoms ``atoms`` at
-    :func:`_image_tolerance`; every row a permutation, else ``RuntimeError`` naming ``what`` (the operations)."""
+    :func:`_image_tolerance`; every row a permutation, else ``RuntimeError`` naming ``what`` (the operations).
+    ``frame``: the :class:`..Symmetry.oblique_frame.IndexFrame` of sectors detected in the frame of the grid indices
+    (an oblique cell or the general grid, ``PARSEC_OBLIQUE_SECTORS=auto``; since 2026-11-28 with LDA+U), whose
+    operations act on the atoms at ``S^-1 r`` on the grid of the frame, the tolerance in index units."""
 
     from ..Symmetry.axis_reflection import _permutation_rows, atom_image_table
 
-    images = atom_image_table(atoms, operations, translations, grid, _image_tolerance())
+    tolerance = _image_tolerance()
+    if frame is not None:
+        atoms = frame.atoms(atoms)
+        grid = frame.frame_grid
+        tolerance = frame.tolerance(tolerance)
+    images = atom_image_table(atoms, operations, translations, grid, tolerance)
     if images is None or not _permutation_rows(images):
         raise RuntimeError(f"an operation of {what} does not map the LDA+U atoms onto themselves")
     return images
@@ -291,21 +299,27 @@ def sector_group_average(projectors: HubbardProjectors, reduction, atoms, grid) 
     operations = np.asarray(full, dtype=np.float64).reshape(-1, 3, 3)
     translations = getattr(reduction, "full_translations", None)
     indices = np.asarray(projectors.atom_indices, dtype=np.int64)
+    # (the operations of sectors in the frame of the grid indices act on the indices: the d harmonics and the forces
+    # turn by the Cartesian S W S^-1; the rotation of the forces is covered by a CPU unit test only, since LDA+U parses
+    # onto the Fortran-derived routines, whose accelerated LDA+U forces of the general grid are refused)
+    frame = getattr(reduction, "index_frame", None)
     images = _lda_u_atom_images(
         [atoms[int(atom)] for atom in indices],
         operations,
         None if translations is None else np.asarray(translations, dtype=np.int64).reshape(-1, 3),
         grid,
         "the point group",
+        frame=frame,
     )
+    rotations = operations if frame is None else np.asarray([frame.cartesian(item) for item in operations])
     turned: dict[bytes, np.ndarray] = {}
     pairs = []
     for g, rotation in enumerate(operations):
         key = np.rint(rotation).astype(np.int64).tobytes()
         if key not in turned:
-            turned[key] = d_harmonic_rotation(rotation)
+            turned[key] = d_harmonic_rotation(rotations[g])
         pairs.append((turned[key], np.ascontiguousarray(images[g], dtype=np.int64)))
-    return HubbardGroupAverage(operations=tuple(pairs), rotations=np.ascontiguousarray(operations))
+    return HubbardGroupAverage(operations=tuple(pairs), rotations=np.ascontiguousarray(rotations))
 
 
 def sector_hubbard_orbits(projectors: HubbardProjectors, kb_labels, reduction, atoms, grid) -> HubbardOrbits | None:
@@ -342,12 +356,14 @@ def sector_hubbard_orbits(projectors: HubbardProjectors, kb_labels, reduction, a
         raise RuntimeError("an orbit of LDA+U atoms has a representative without LDA+U") from error
     operations = abelian_sector_operations(reduction)
     translations = getattr(reduction, "translations", None)
+    frame = getattr(reduction, "index_frame", None)
     images = _lda_u_atom_images(
         [atoms[int(atom)] for atom in indices],
         operations,
         None if translations is None else np.asarray(translations, dtype=np.int64).reshape(-1, 3),
         grid,
         "the sectors",
+        frame=frame,
     )
     rotations = np.empty((indices.size, HUBBARD_ORBITALS, HUBBARD_ORBITALS), dtype=np.float64)
     turned: dict[int, np.ndarray] = {}
@@ -360,7 +376,8 @@ def sector_hubbard_orbits(projectors: HubbardProjectors, kb_labels, reduction, a
             raise RuntimeError("no operation of the sectors carries an LDA+U atom onto the atoms of its orbit")
         g = int(found[0])
         if g not in turned:
-            turned[g] = d_harmonic_rotation(np.asarray(operations[g], dtype=np.float64))
+            operation = np.asarray(operations[g], dtype=np.float64)
+            turned[g] = d_harmonic_rotation(operation if frame is None else frame.cartesian(operation))
         rotations[k] = turned[g]
     for array in (kept, sources, rotations):
         array.setflags(write=False)

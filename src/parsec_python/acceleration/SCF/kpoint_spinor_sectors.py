@@ -60,21 +60,34 @@ same (:meth:`SpinorSectorKPointSolver.export_states`, :meth:`SpinorSectorKPointS
 The route: the non-magnetic spin-orbit SCF of a bulk orthorhombic cell
 (:func:`parsec_python.SCF.kpoints_soc.run_self_consistent_soc_kpoints`) on the device solvers of one process.  The
 collinear spin-polarized spin-orbit SCF (:func:`parsec_python.SCF.kpoints_soc.run_self_consistent_soc_kpoints_spin_polarized`,
-a magnetization along ``z``) takes it only under ``PARSEC_SOC_SPIN_KPOINT_SECTORS=on`` (opt-in): the operations about
-``z`` alone (their spin rotations keep ``sigma_z``), no Kramers pairs (time reversal turns the magnetization over), the
-k-points mapped onto themselves without time reversal, the up component with ``V + delta`` and the down one with
-``V - delta``; there is no symmetry guard of the magnetization (a state that breaks an operation of the sectors is held
-in its symmetric form), which is why it is not the default.  The MPI k-point solvers and the CPU route keep one task
-per k-point.  ``off`` keeps one task per k-point, bit for bit as before.
+a magnetization along ``z``) takes the operations about ``z`` alone (their spin rotations keep ``sigma_z``), no Kramers
+pairs (time reversal turns the magnetization over), the up component with ``V + delta`` and the down one with
+``V - delta``, under ``PARSEC_SOC_SPIN_KPOINT_SECTORS=auto`` (the default) only those the spin densities are averaged
+over (the wedge of the magnetic group of its moments, ``PARSEC_MAGNETIC_KPOINT_WEDGE``; an element of that group that
+exchanges the two channels does not count): the potentials keep them at every step, and a state that would break one
+cannot arise, as for the operations of the density group in the scalar sectors.  Under ``on`` (opt-in) also the
+operations that map the k-points onto themselves without time reversal and the translations of the cell, which only
+the state keeps: no symmetry guard tests the magnetization against them (a state that breaks one is held in its
+symmetric form).  The CPU route keeps one task per k-point.  ``off`` keeps one task per k-point, bit
+for bit as before.
+
+**MPI** (``--mpi``, the spinors on the k-point pools of ``PARSEC_MPI_SPINOR_POOLS=auto``): ``on`` makes the sectors the
+tasks of the pools, whose ranks hold columns of them and gather no orbitals, so that every rank forms the densities of
+its columns and of their Kramers partners (``KPointJob.accumulate_by_columns``), their moments and their forces (the
+columns unfolded to whole-grid spinors, :meth:`SpinorSectorKPointSolver._column_extras`), summed over the ranks;
+``auto`` keeps one task per k-point there (every rank that solves a sector makes the Bloch Hamiltonian of its k-point
+and the reduced projectors of the sector on its host, which the pools of whole k-points divide: slower on the cells
+measured), and so does the row-distributed solver of ``PARSEC_MPI_SPINOR_POOLS=off``.  The non-collinear sectors run
+there only where their stability test is not asked for (it probes the whole grid from the Ritz states of the sectors).
 
 **Non-collinear magnetism** (:func:`parsec_python.SCF.noncollinear.run_self_consistent_noncollinear_kpoints`, with or
-without spin-orbit species; :data:`NONCOLLINEAR_SWITCH`, opt-in, under the rules of ``auto`` and ``on``
-above).  The exchange-correlation field adds ``B(r).sigma`` to ``H_k``; ``G = U(R') P_g`` keeps it where ``B(g r) =
-R' B(r)``, so the
-operations taken are those of the magnetic group of the initial moments: ``m_(g a) = R' m_a`` for every atom ``a``
-(``initial_spin_polarization`` of its species times its ``Initial_NCL_Moment``; :class:`_MomentInvariance`), among the
-translations of the cell and the operations that map the set of k-points onto itself without time reversal (the
-density group of ``Symmetrize_Charge_Density`` does not count: PARSEC's rule keeps the direction of the
+without spin-orbit species; :data:`NONCOLLINEAR_SWITCH`, ``auto`` by default since 2026-11-28, under the rules of
+``auto`` and ``on`` above and, for ``auto``, the floor of :data:`NONCOLLINEAR_MINIMUM_ENTRIES` over the k-points).
+The exchange-correlation field adds ``B(r).sigma`` to ``H_k``; ``G = U(R') P_g`` keeps it where ``B(g r) = R' B(r)``,
+so the operations taken are those of the magnetic group of the initial moments: ``m_(g a) = R' m_a`` for every atom
+``a`` (``initial_spin_polarization`` of its species times its ``Initial_NCL_Moment``; :class:`_MomentInvariance`),
+among the translations of the cell and the operations that map the set of k-points onto itself without time reversal
+(the density group of ``Symmetrize_Charge_Density`` does not count: PARSEC's rule keeps the direction of the
 magnetization).  Every axis ``a`` is a candidate (the moments along ``z`` keep ``C2z`` and ``sigma_z``, those along
 ``x`` ``C2x`` and ``sigma_x``).  Under such an ``H`` the component ``B_a`` has the trivial character and the other two
 the character ``phi``: in a sector the ``|+a>`` component takes ``V + B_a`` and the ``|-a>`` one ``V - B_a`` (orbit means,
@@ -186,32 +199,57 @@ def soc_kpoint_sectors_setting() -> str:
 SPIN_SWITCH = "PARSEC_SOC_SPIN_KPOINT_SECTORS"
 
 
-def soc_spin_kpoint_sectors_setting() -> str:
-    """``PARSEC_SOC_SPIN_KPOINT_SECTORS``: ``off`` (the default: the collinear spin-polarized spin-orbit loop keeps one
-    task per k-point) or ``on`` (opt-in: it takes the sectors of the operations about ``z`` under the rules of
-    :data:`SWITCH`, without Kramers pairs and without a symmetry guard of the magnetization).  Another value is an
-    error before the SCF."""
+#: The value of :data:`SPIN_SWITCH` where none is named.
+SPIN_DEFAULT = "auto"
 
-    text = os.environ.get(SPIN_SWITCH, "off").strip().lower() or "off"
-    if text not in ("off", "on"):
-        raise ValueError(f"{SPIN_SWITCH} must be off or on, not {text!r}")
+
+def soc_spin_kpoint_sectors_setting() -> str:
+    """``PARSEC_SOC_SPIN_KPOINT_SECTORS``: the sectors of the collinear spin-polarized spin-orbit loop, the operations
+    about ``z`` under the rules of :data:`SWITCH`, without Kramers pairs.
+
+    * ``auto`` (the default): only the operations the spin densities are averaged over, each keeping the two spin
+      channels (the wedge of the magnetic group of ``PARSEC_MAGNETIC_KPOINT_WEDGE``, or ``Symmetrize_Charge_Density``
+      over a group that holds them): the potentials keep them at every step by construction, as the scalar k-point
+      sectors take the operations of the density group without the guard; a k-point whose sectors would rely on
+      another operation (a single Gamma point, a whole mesh, the translations of a supercell, which only the state
+      keeps) stays one task.
+    * ``on`` (opt-in): those operations too, without a symmetry guard of the magnetization (a state that breaks one
+      is held in its symmetric form).
+    * ``off``: one task per k-point, as before.
+
+    Another value is an error before the SCF."""
+
+    text = os.environ.get(SPIN_SWITCH, SPIN_DEFAULT).strip().lower() or SPIN_DEFAULT
+    if text not in ("off", "auto", "on"):
+        raise ValueError(f"{SPIN_SWITCH} must be off, auto or on, not {text!r}")
     return text
 
 
 NONCOLLINEAR_SWITCH = "PARSEC_NONCOLLINEAR_KPOINT_SECTORS"
-#: The value of :data:`NONCOLLINEAR_SWITCH` where none is named.
-NONCOLLINEAR_DEFAULT = "off"
+#: The value of :data:`NONCOLLINEAR_SWITCH` where none is named (since 2026-11-28; ``off`` before).
+NONCOLLINEAR_DEFAULT = "auto"
+#: Under ``auto`` the non-collinear loop splits its k-points only where the whole-grid spinor bases of all its
+#: k-points together (``2 n`` rows times the states, times the k-points; complex entries) reach this many (2^25),
+#: besides the floor of :data:`MINIMUM_ENTRIES` (2^24) per k-point.  Since a loop of two k-points or more that passes
+#: the floor per k-point passes this one too, it decides only for a loop at the Gamma point alone, whose basis it keeps
+#: whole from 1.7e7 to 3.4e7 entries: there the stability test of the state of the sectors, 12 to 30 steps of the loop
+#: without sectors, and the kernels of the sectors compiled on a first run cost about what the sectors save.  One A100,
+#: fresh processes with empty kernel caches, SCF seconds ``off`` -> ``auto`` (2026-11-28): Au8 on a simple cubic
+#: lattice of 8 bohr at Gamma (2.2e7 entries) 27.0 -> 29.9 and without spin-orbit coupling 19.3 -> 20.4, with
+#: antiparallel moments or PBE 4 to 17 % faster; from 4.7e7 on every cell faster or lower (README).
+NONCOLLINEAR_MINIMUM_ENTRIES = 1 << 25
 
 
 def noncollinear_kpoint_sectors_setting() -> str:
-    """``PARSEC_NONCOLLINEAR_KPOINT_SECTORS``: ``off`` (the default) keeps one task per k-point, bit for bit as before;
-    ``auto`` (opt-in) splits the k-points of the non-collinear loop into the sectors of the magnetic group of the initial
-    moments under the rules of ``auto`` of :data:`SWITCH` (the floor of :data:`MINIMUM_ENTRIES`, at most half the work,
-    one device of the process), :data:`MINIMUM_SECTOR_STATES` and the estimate of the device memory, with the guard and
-    its stability test (module text; from a state that is unstable against perturbations that break the operations of
-    the sectors the loop without sectors continues); ``on`` takes the largest group at any size.  Not the default: a
-    stability test that converges its largest eigenvalue takes 12 to 30 steps of the loop without sectors, about what the
-    sectors save on the timed cells.  Another value is an error before the SCF."""
+    """``PARSEC_NONCOLLINEAR_KPOINT_SECTORS``: ``auto`` (the default since 2026-11-28, opt-in before) splits the
+    k-points of the non-collinear loop into the sectors of the magnetic group of the initial moments under the rules of
+    ``auto`` of :data:`SWITCH` (the floor of :data:`MINIMUM_ENTRIES` per k-point, at most half the work, one device of
+    the process), the floor of :data:`NONCOLLINEAR_MINIMUM_ENTRIES` over the k-points, :data:`MINIMUM_SECTOR_STATES`
+    and the estimate of the device memory, with the guard and its stability test (module text; from a state that is
+    unstable against perturbations that break the operations of the sectors the loop without sectors continues, and the
+    lower state is kept); ``off`` keeps one task per k-point, bit for bit as the default before; ``on`` takes the
+    largest group at any size.  Below the floor over the k-points the stability test, 12 to 30 steps of the loop
+    without sectors, costs about what the sectors save.  Another value is an error before the SCF."""
 
     text = os.environ.get(NONCOLLINEAR_SWITCH, NONCOLLINEAR_DEFAULT).strip().lower() or NONCOLLINEAR_DEFAULT
     if text not in _SETTINGS:
@@ -262,16 +300,20 @@ FIELD_TOLERANCE = 1.0e-6
 class _MagneticInvariance:
     """The operations a collinear magnetization along ``z`` keeps the potentials of: those the densities are
     symmetrized over, the translations of the cell, and those that map the set of k-points onto itself without time
-    reversal (which turns the magnetization over), at equal weights."""
+    reversal (which turns the magnetization over), at equal weights; with ``strict``
+    (``PARSEC_SOC_SPIN_KPOINT_SECTORS=auto``) those the densities are symmetrized over alone."""
 
-    def __init__(self, invariance) -> None:
+    def __init__(self, invariance, strict: bool = False) -> None:
         self.invariance = invariance
+        self.strict = bool(strict)
 
     def in_density_group(self, index: int) -> bool:
         return self.invariance.in_density_group(index)
 
     def __call__(self, index: int) -> bool:
         invariance = self.invariance
+        if self.strict:
+            return index == 0 or invariance.in_density_group(index)
         matrix = invariance.cell.matrices[index]
         if np.array_equal(matrix, np.eye(3, dtype=matrix.dtype)) or invariance.in_density_group(index):
             return True
@@ -960,6 +1002,17 @@ def plan_spinor_sectors(
             f"skipped: {rows} spinor rows x {states} states are below the floor of the spinor k-point sectors, "
             f"{MINIMUM_ENTRIES} entries ({switch}=on takes them at any size; one task per k-point)"
         )
+    if (
+        setting == "auto"
+        and isinstance(geometry, dict)
+        and geometry.get("noncollinear")
+        and rows * states * int(k_points.shape[0]) < NONCOLLINEAR_MINIMUM_ENTRIES
+    ):
+        return said(
+            f"skipped: {rows} spinor rows x {states} states x {int(k_points.shape[0])} k-point(s) are below the floor "
+            f"of the non-collinear k-point sectors, {NONCOLLINEAR_MINIMUM_ENTRIES} entries ({switch}=on takes them at "
+            "any size; one task per k-point)"
+        )
     tolerance = kpoint_sector_atom_tolerance(forces=bool(geometry.get("forces")))
     margin = sector_margin()
     cell = CellGroup(grid, geometry["atoms"], atom_tolerance=tolerance)
@@ -978,7 +1031,7 @@ def plan_spinor_sectors(
     if noncollinear:
         invariance = _MomentInvariance(invariance, cell, geometry["moments"])
     elif magnetic:
-        invariance = _MagneticInvariance(invariance)
+        invariance = _MagneticInvariance(invariance, strict=bool(geometry.get("magnetic_strict")))
     axes = (2,) if magnetic else (2, 0, 1)
     kinds = [_proper_type(matrix) for matrix in cell.matrices]
     decompositions: dict[tuple[int, ...], Any] = {}
@@ -1166,7 +1219,12 @@ def plan_spinor_sectors(
     said(
         f"{group_text}; {len(split)} of {k_points.shape[0]} k-point(s) split into double-group spinor sectors (the "
         f"largest of {max(plan.order for plan in split)} sectors), {paired} of them in Kramers pairs ({switch}"
-        + (f", {SPIN_SWITCH}=on: the operations about z of a magnetization along z" if magnetic else "")
+        + (
+            f", {SPIN_SWITCH}={soc_spin_kpoint_sectors_setting()}: the operations about z of a magnetization along z"
+            + (" that the spin densities are averaged over" if geometry.get("magnetic_strict") else "")
+            if magnetic
+            else ""
+        )
         + (": the magnetic group of the initial moments" if noncollinear else "")
         + ")" + breaks + memory
     )
@@ -1426,7 +1484,14 @@ class SpinorSectorKPointSolver:
         self._refit_wanted = sector_refit_setting() == "auto"
         self._refitted = False
         self._refit_states = 0
-        self._prebuilt = False
+        # an MPI run: the inner tasks on the k-point pools (PARSEC_MPI_SPINOR_POOLS=auto), whose ranks hold columns of
+        # the sectors and gather no orbitals, so that the densities with the partners, the moments and the forces are
+        # formed by each rank from its columns (:meth:`_column_extras`); in one process the routes of before
+        from ..Parallel import mpi
+
+        self._by_columns = mpi.context() is not None
+        # (the Hamiltonians made in advance in one process; a rank of the pools makes those of its own tasks)
+        self._prebuilt = self._by_columns
         self._inner = None
         self._inner = self._new_inner()
 
@@ -1440,16 +1505,21 @@ class SpinorSectorKPointSolver:
 
     def _new_inner(self):
         counts = tuple(self._states(item) for item in self._items)
+        extras = None
+        if self.job.extras is not None:
+            extras = self._column_extras if self._by_columns else self._inner_extras
         inner_job = KPointJob(
             len(self._items),
             max(counts),
             self.job.eigval_settings,
             self._make_hamiltonian,
             self._accumulate,
-            extras=None if self.job.extras is None else self._inner_extras,
+            extras=extras,
             states_per_task=counts,
             rows_per_task=tuple(self._rows(item) for item in self._items),
             grid_points=self._grid_size,
+            extras_by_columns=self._by_columns,
+            accumulate_by_columns=self._by_columns,
         )
         options = dict(self._options)
         options["problem_size"] = max(self._rows(item) for item in self._items)
@@ -1472,13 +1542,22 @@ class SpinorSectorKPointSolver:
             return full
         return self._plans[k_index].hamiltonian(sector, full)
 
-    def _accumulate(self, task: int, vectors, occupations, xp=np) -> dict:
+    def _partners_of(self, task: int, columns):
+        """The occupations of the Kramers partners of the columns of inner task ``task`` (``None``: none), those of the
+        states ``columns`` of the task where given (a rank of the k-point pools, ``KPointJob.accumulate_by_columns``)."""
+
+        partner = self._partner_occupations.get(task)
+        if partner is None or columns is None:
+            return partner
+        return np.asarray(partner, dtype=np.float64)[np.asarray(columns, dtype=np.int64)]
+
+    def _accumulate(self, task: int, vectors, occupations, xp=np, columns=None) -> dict:
         k_index, sector = self._items[task]
         if sector is None:
             return self.job.accumulate(k_index, vectors, occupations, xp=xp)
         plan = self._plans[k_index]
         if plan.noncollinear:
-            return self._unfolded_parts(task, plan, sector, k_index, vectors, occupations, xp)
+            return self._unfolded_parts(task, plan, sector, k_index, vectors, occupations, xp, columns)
         n_up = plan.spatial_sizes[sector]
         sums_up = _host(weighted_square_sum(vectors[:n_up], occupations, xp))
         sums_down = _host(weighted_square_sum(vectors[n_up:], occupations, xp))
@@ -1490,7 +1569,7 @@ class SpinorSectorKPointSolver:
             column = np.concatenate((np.sqrt(np.maximum(up, 0.0)), np.sqrt(np.maximum(down, 0.0))))[:, None]
             return part(k_index, column, np.ones(1))
         density = plan.density(sector, sums_up, sums_down)
-        partner = self._partner_occupations.get(task)
+        partner = self._partners_of(task, columns)
         if partner is not None and np.any(partner):
             images = plan.density(
                 sector,
@@ -1501,10 +1580,13 @@ class SpinorSectorKPointSolver:
         column = np.concatenate((np.sqrt(np.maximum(density, 0.0)), np.zeros(self._grid_size)))[:, None]
         return part(k_index, column, np.ones(1))
 
-    def _unfolded_parts(self, task: int, plan, sector: int, k_index: int, vectors, occupations, xp) -> dict:
+    def _unfolded_parts(
+        self, task: int, plan, sector: int, k_index: int, vectors, occupations, xp, columns=None
+    ) -> dict:
         """The parts of the job's ``accumulate`` (density and magnetization of the non-collinear loop) of the occupied
         columns of a sector and of their Kramers partners: the columns unfolded to whole-grid spinors where they are,
-        :data:`_UNFOLD_COLUMNS` at a time, and handed to the job's ``accumulate`` of their k-point."""
+        :data:`_UNFOLD_COLUMNS` at a time, and handed to the job's ``accumulate`` of their k-point.  ``columns``: the
+        states of the task that ``vectors`` hold (a rank of the k-point pools)."""
 
         total: dict = {}
 
@@ -1513,13 +1595,13 @@ class SpinorSectorKPointSolver:
                 total[name] = value if name not in total else total[name] + value
 
         occupations = np.asarray(occupations, dtype=np.float64)
-        partner = self._partner_occupations.get(task)
+        partner = self._partners_of(task, columns)
         for weights, partners in ((occupations, False), (partner, True)):
             if weights is None:
                 continue
-            columns = np.flatnonzero(np.asarray(weights) != 0.0)
-            for start in range(0, columns.size, _UNFOLD_COLUMNS):
-                chosen = columns[start : start + _UNFOLD_COLUMNS]
+            occupied = np.flatnonzero(np.asarray(weights) != 0.0)
+            for start in range(0, occupied.size, _UNFOLD_COLUMNS):
+                chosen = occupied[start : start + _UNFOLD_COLUMNS]
                 block = vectors[:, xp.asarray(chosen)] if xp is not np else np.asarray(vectors)[:, chosen]
                 whole = plan.unfold(sector, xp.ascontiguousarray(block), xp)
                 if partners:
@@ -1537,6 +1619,65 @@ class SpinorSectorKPointSolver:
         if sector is None:
             return self.job.extras(k_index, vectors, xp=xp)
         return None
+
+    def _column_extras(self, task: int, vectors, xp=np, columns=None) -> np.ndarray:
+        """The extras of the states ``columns`` of inner task ``task`` that ``vectors`` hold (a rank of the k-point pools,
+        ``KPointJob.extras_by_columns``), in the form of the job's extras of their k-point: the moments of the levels
+        they and their Kramers partners are, placed at those levels among the k-point's (zeros elsewhere), and, where the
+        job forms forces, the nonlocal force of those levels (the columns unfolded to whole-grid spinors and their
+        partners, :data:`_UNFOLD_COLUMNS` at a time).  The parts of the tasks of a k-point add up to its extras
+        (:meth:`extras`)."""
+
+        k_index, sector = self._items[task]
+        count = int(vectors.shape[1])
+        columns = np.arange(count, dtype=np.int64) if columns is None else np.asarray(columns, dtype=np.int64)
+        if sector is None:
+            return np.asarray(_host(self.job.extras(k_index, vectors, xp=xp, columns=columns)), dtype=np.float64)
+        plan = self._plans[k_index]
+        states = int(self.job.number_of_states)
+        forces = bool(getattr(self.job.extras, "compute_forces", True))
+        places = {
+            (int(column), bool(partner)): place
+            for place, (owner, column, partner) in enumerate(self._placement[k_index])
+            if owner == task
+        }
+        picked = {
+            partner: [(index, places[(int(column), partner)]) for index, column in enumerate(columns)
+                      if (int(column), partner) in places]
+            for partner in (False, True)
+        }
+        if not forces:
+            # the moments of the sector's columns from the norms of their two components (as in one process)
+            plus, minus = plan.moment_factors()
+            n_up = plan.spatial_sizes[sector]
+            values = plus * _host((xp.abs(vectors[:n_up]) ** 2).sum(axis=0)) + minus * _host(
+                (xp.abs(vectors[n_up:]) ** 2).sum(axis=0)
+            )
+            total = np.zeros(states, dtype=np.float64)
+            for partner, pairs in picked.items():
+                for index, place in pairs:
+                    total[place] = -values[index] if partner else values[index]
+            return total
+        total = None
+        for partner, pairs in picked.items():
+            for start in range(0, len(pairs), _UNFOLD_COLUMNS):
+                chunk = pairs[start : start + _UNFOLD_COLUMNS]
+                chosen = np.asarray([index for index, _ in chunk], dtype=np.int64)
+                block = vectors[:, xp.asarray(chosen)] if xp is not np else np.asarray(vectors)[:, chosen]
+                whole = plan.unfold(sector, xp.ascontiguousarray(block), xp)
+                if partner:
+                    whole = plan.partner_spinors(whole, xp)
+                part = np.asarray(
+                    _host(self.job.extras(k_index, whole, xp=xp, columns=np.asarray([p for _, p in chunk]))),
+                    dtype=np.float64,
+                )
+                total = part if total is None else total + part
+                del whole, block
+        if total is None:
+            # no level of the k-point among these columns: the moments and the force (atoms x 3) of no state
+            terms = int(getattr(self.job.extras, "terms", 1))
+            total = np.zeros(states + 3 * terms * int(self.job.extras.atom_count), dtype=np.float64)
+        return total
 
     # ------------------------------------------------------------------ steps
     def _union(self, values) -> list[np.ndarray]:
@@ -1729,6 +1870,9 @@ class SpinorSectorKPointSolver:
         plan = self._plans[task]
         if plan is None:
             return self._inner.vectors(self._position[(task, None)], columns)
+        if self._by_columns:
+            # the ranks of the k-point pools gather no orbitals: an empty block of the rows of a spinor
+            return np.empty((2 * self._grid_size, 0), dtype=np.complex128)
         placement = self._placement[task] if columns is None else self._placement[task][: int(columns)]
         blocks = {inner: self._sector_vectors(inner) for inner in sorted({entry[0] for entry in placement})}
         return self._assemble(task, blocks, np, columns)
@@ -1758,6 +1902,18 @@ class SpinorSectorKPointSolver:
 
     def extras(self) -> list[Any]:
         inner = self._inner.extras() if self.job.extras is not None else [None] * len(self._items)
+        if self._by_columns:
+            # the parts of the tasks of each k-point, summed over the ranks of the pools (_column_extras)
+            if self.job.extras is None:
+                return [None] * self.job.n_tasks
+            result = []
+            for k_index, plan in enumerate(self._plans):
+                if plan is None:
+                    result.append(inner[self._position[(k_index, None)]])
+                    continue
+                parts = [np.asarray(inner[self._position[(k_index, sector)]], dtype=np.float64) for sector in plan.solved]
+                result.append(np.sum(parts, axis=0))
+            return result
         result = []
         forces = bool(getattr(self.job.extras, "compute_forces", True))
         for k_index, plan in enumerate(self._plans):
@@ -2077,11 +2233,39 @@ def spinor_sector_solver(job: KPointJob, make_solver: Callable[..., Any], *, not
         return refused(f"disabled by option ({switch}=off; one task per k-point)")
     if job.states_per_task is not None:
         return refused("skipped: the k-point job holds its own count of states per task")
-    if mpi.context() is not None:
-        return refused("skipped: the spinor k-point sectors run in one process (the MPI solvers split the rows)")
+    in_mpi = mpi.context() is not None
+    if in_mpi:
+        from .kpoint_pools import mpi_spinor_pools_setting
+
+        # the sectors as the tasks of the k-point pools, each rank forming the parts of its columns
+        # (PARSEC_MPI_SPINOR_POOLS=auto); the row-distributed solver of off splits the rows of whole k-points
+        if mpi_spinor_pools_setting() == "off":
+            return refused(
+                "skipped: the spinor k-point sectors run on the MPI k-point pools (PARSEC_MPI_SPINOR_POOLS=off splits "
+                "the rows of whole k-points)"
+            )
+        if setting == "auto":
+            # every rank that solves a sector makes the Bloch Hamiltonian of its k-point and the reduced projectors of
+            # the sector on its host, which the pools of whole k-points divide: there the sectors cost more than they
+            # save (Ge64 with spin-orbit coupling, 2x2x2, 2 nodes of 4 A100: 20.7 s whole, 52.2 s in the sectors)
+            return refused(
+                f"skipped: under MPI the k-points stay whole on the k-point pools ({switch}=auto; on takes the sectors "
+                "as tasks of the pools)"
+            )
+        if job.geometry.get("noncollinear"):
+            from .kpoint_sectors import sector_guard_setting
+            from .noncollinear_stability import noncollinear_sector_stability_setting
+
+            if sector_guard_setting() == "auto" and noncollinear_sector_stability_setting() == "auto":
+                # the test probes the whole grid from the Ritz states of the sectors, which the pools do not gather
+                return refused(
+                    "skipped: the stability test of the non-collinear sectors (PARSEC_NONCOLLINEAR_SECTOR_STABILITY="
+                    "auto) reads their Ritz states in one process; under MPI they run with its value off"
+                )
     if not sector_operators_on_device(options.get("backend")):
         return refused("skipped: the spinor k-point sectors run on the device solver (not the CPU route)")
-    if setting == "auto":
+    if setting == "auto" and not in_mpi:
+        # (under MPI every rank solves its tasks on its own device)
         from .kpoint_sectors import _solver_devices
 
         devices = min(int(_solver_devices(options.get("backend"))), int(job.n_tasks))
@@ -2090,6 +2274,8 @@ def spinor_sector_solver(job: KPointJob, make_solver: Callable[..., Any], *, not
                 f"skipped: one task per k-point deals the {job.n_tasks} k-points over {devices} devices of this "
                 f"process, where the spinor sectors save no time ({switch}=on takes them; one task per k-point)"
             )
+    # (the estimate of the memory under auto, in one process: under MPI auto keeps the k-points whole above, and on
+    # takes no estimate, so every rank plans alike)
     free = free_device_bytes(options.get("backend")) if job.geometry.get("noncollinear") and setting == "auto" else None
     plans = plan_spinor_sectors(job, notes, free_bytes=free)
     if plans is None:

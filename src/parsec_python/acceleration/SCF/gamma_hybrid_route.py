@@ -8,8 +8,9 @@ values:
 
 * ``auto`` (default): the cell takes the route of the sectors of the Gamma point in one process
   (``driver._gamma_hybrid_in_sectors``): its orbitals real, in the sectors of the abelian group of the cell (the
-  commuting involutions with the half-cell translations of a supercell, ``periodic_abelian_reduction``; a hybrid
-  keeps no weighted sectors, ``driver._orbital_group_refusal``), the device exchange from their orbitals gathered
+  commuting involutions with the half-cell translations of a supercell, ``periodic_abelian_reduction``; since
+  2026-11-28 the weighted sectors of a subgroup of the group of the cell, ``PARSEC_ORBITAL_GROUP_HYBRID_CELL``,
+  ``driver._weighted_cell_hybrid_refusal``), the device exchange from their orbitals gathered
   into the coset form of the half-cell translations the sectors carry, whose pair densities the cuFFT pair solver of
   the cell solves class by class on the sublattice of each class (``Hamiltonian/exchange_translations.py``,
   ``PARSEC_CUPY_EXCHANGE_TRANSLATIONS``; a cell without such translations: unfolded to the full grid and solved

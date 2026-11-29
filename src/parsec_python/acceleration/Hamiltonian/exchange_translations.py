@@ -6,7 +6,9 @@ the periodic pair solver of the Gamma point (:class:`.bloch_exchange_device.Devi
 ``v = ifftn(K(G) fftn(rho))`` on the box of the cell, numpy's conventions).
 
 What it uses.  The real sectors of an unpolarized Gamma-point hybrid of a bulk orthorhombic cell
-(``PARSEC_GAMMA_HYBRID_SECTORS=auto``) are the one-dimensional representations of an abelian group ``G`` that holds the
+(``PARSEC_GAMMA_HYBRID_SECTORS=auto``; since 2026-11-28 also of an oblique cell in the frame of its grid indices,
+whose half translations are those of the box of its counts, ``PARSEC_OBLIQUE_SLAB_HYBRID_SECTORS``) are the
+one-dimensional representations of an abelian group ``G`` that holds the
 translations by half the cell that map the atoms onto themselves (``Symmetry.axis_reflection._half_cell_translations``):
 a subgroup ``T`` of the eight half translations ``a`` (bit ``2 - d`` of ``a`` set: half the cell along axis ``d``, the
 indexing of :data:`parsec_python.Hartree.kronecker.SIGN_OPERATIONS`).  An orbital of sector ``A`` satisfies
@@ -39,6 +41,18 @@ that untwists the potentials (one thread per coset row and column of ``W`` where
 classes of a cluster's sectors are.  Every pair density costs ``N/|T|`` points instead of ``N``: for a diamond
 supercell of even repeats (``|T| = 8``) the transforms are eight times smaller.  The energies are those of the pooled
 full-grid block (``off``) to round-off.
+
+Weighted sectors (``PARSEC_ORBITAL_GROUP_HYBRID_CELL``, the sectors of a subgroup ``H`` of the group ``G`` of the
+cell with weights, :class:`.exchange_device.WeightedExchange`).  ``H`` holds the pure translations of the cell, so the
+half translations ``T`` of its sectors are those of the abelian route.  The coset image ``F_c(r) = phi(c r)`` of a
+state of a sector (``c = (R_c, t_c)`` a right coset representative) satisfies ``F_c(r + a) = chi(R_c a) F_c(r)``: it is
+a function of ``T`` again, of the sector's character at the turned translation (``R_c`` permutes the half
+translations), and is gathered into the coset form from the rows of its sector like a sector function.  The images of
+the occupied states form coset blocks of their own, one per character, which are sources of every target and never
+targets (tiles of kind ``image``, the ``W`` of the first block only), the images of each state combined onto the
+columns they span (:func:`.exchange_device.compressed_images`: ``F V`` with the eigenvectors of ``F^T F``, the same
+``F F^T``), and every pair term carries the share of its state (``ChannelOrbitals.pair_weights``); ``E_x`` and the folded ``W`` of the solved states are those of the
+weighted density matrix of :mod:`..Symmetry.exchange_partners`.
 
 ``off``, a cell whose sectors carry no half translation and a slab's padded box take the pooled full-grid block
 (:func:`.exchange_device._apply_pooled_exchange`) as before.  A build whose coset blocks do not fit the free memory
@@ -240,8 +254,10 @@ def _translation_group(orbitals: ChannelOrbitals, shape) -> tuple[tuple[int, ...
     """The half translations ``T`` the sectors of ``orbitals`` keep and every sector's character on them.
 
     ``T`` is found on the first sector (every half translation along axes of an even count), its generators are
-    checked on every other sector; both are cached on the expansions.  ``None`` where ``T`` is the identity alone or a
-    sector does not carry it.
+    checked on every other sector and on the coset images of the weighted sectors of a cell
+    (``ChannelOrbitals.images``, after the sectors: ``F_c(r + a) = phi(c r + R_c a)``, the character of the sector at
+    the turned translation ``R_c a``); both are cached on the expansions.  ``None`` where ``T`` is the identity alone
+    or a sector or an image does not carry it.
     """
 
     shape = tuple(int(value) for value in shape)
@@ -279,7 +295,7 @@ def _translation_group(orbitals: ChannelOrbitals, shape) -> tuple[tuple[int, ...
     if set(span) != set(elements):
         return None
     characters = []
-    for sector in orbitals.sectors:
+    for sector in orbitals.all_sources():
         expansion = sector.expansion
         values = expansion._parity.get(key)
         if values is None or (values and set(values) != set(elements)):
@@ -321,7 +337,8 @@ def _coset_group(elements: tuple[int, ...], halved: int) -> ParityGroup:
 @dataclass
 class TranslationContext:
     """What the translation classes of one channel need: the reduced box, ``T`` and its cosets, the sectors' coset
-    maps (:class:`.exchange_device.ParitySector` on ``S``) and their characters on ``T``."""
+    maps (:class:`.exchange_device.ParitySector` on ``S``) and their characters on ``T``, the sectors first and then
+    the coset images of weighted sectors (the indices of ``ChannelOrbitals.source``)."""
 
     layout: TranslationLayout
     group: ParityGroup
@@ -410,9 +427,12 @@ class TranslationContext:
                 timing[device] += cp.cuda.get_elapsed_time(begin, finish) * 1.0e-3
             pending.clear()
 
+        # (the occupations of the pair terms: those of the SCF loop, or for weighted sectors their share per image)
+        pair_weights = orbitals.pair_weights()
+
         def weights_of(block):
-            sector = orbitals.sectors[block.sector]
-            return cp.asarray(orbitals.occupations[sector.states[block.positions]])
+            sector = orbitals.source(block.sector)
+            return cp.asarray(pair_weights[sector.states[block.positions]])
 
         with cp.cuda.Device(device), solvers.stream(device):
             first_index = None
@@ -432,7 +452,8 @@ class TranslationContext:
                 if tile.kind == "diagonal":
                     second, second_acc, second_weights = first, first_acc, first_weights
                 else:
-                    second = orbitals.sectors[second_block.sector].columns(cp, second_block.positions)
+                    # (a block of the coset images of a weighted sector: a source only, kind "image")
+                    second = orbitals.source(second_block.sector).columns(cp, second_block.positions)
                     second_acc = (
                         cp.zeros(second.shape, dtype=cp.float64, order="F") if tile.kind == "pair" else None
                     )
@@ -502,7 +523,8 @@ def translation_context(orbitals: ChannelOrbitals, solvers) -> TranslationContex
     layout = translation_layout(shape, halved)
     group = _coset_group(elements, halved)
     coset_sectors = []
-    for sector, character in zip(sectors, characters):
+    # (the sectors, then the coset images of weighted sectors: ChannelOrbitals.source's indices)
+    for sector, character in zip(orbitals.all_sources(), characters):
         key = ("translation-sector", shape, halved, elements)
         cached = sector.expansion._parity.get(key)
         if cached is None:
@@ -891,11 +913,66 @@ class TranslationChannel(ChannelOrbitals):
     members: tuple = ()
 
 
+def _image_blocks(cp, orbitals: ChannelOrbitals, context: TranslationContext, home: int) -> tuple[list, list]:
+    """The coset blocks of the coset images of the occupied states of weighted sectors (``orbitals.images``), one per
+    character on ``T``, and their characters: sources of every target, never targets (none for other orbitals).
+
+    Only the occupied columns of an image are gathered (the pair terms of the empty states of a sector are zero)."""
+
+    if not orbitals.images:
+        return [], []
+    from parsec_python.V_xc.exact_exchange import exchange_occupation_threshold
+
+    offset = len(orbitals.sectors)
+    partner = orbitals.partner_occupations()
+    threshold = exchange_occupation_threshold()
+    groups: dict[tuple, list[tuple[int, np.ndarray]]] = {}
+    for number, image in enumerate(orbitals.images):
+        occupied = np.flatnonzero(partner[image.states] > threshold)
+        if not occupied.size:
+            continue
+        character = context.characters[offset + number]
+        groups.setdefault(tuple(character[a] for a in context.group.operations), []).append((number, occupied))
+    rows = context.coset_rows
+    blocks, characters = [], []
+    with cp.cuda.Device(int(home)):
+        for _key, parts in groups.items():
+            width = int(sum(int(occupied.size) for _number, occupied in parts))
+            values = cp.empty((rows, width), dtype=cp.float64, order="F")
+            states = []
+            start = 0
+            for number, occupied in parts:
+                image = orbitals.images[number]
+                gather, weights, _entries, _fold = context.sectors[offset + number].arrays(cp)
+                columns = image.columns(cp, occupied)
+                part = columns[gather, :]
+                part *= weights[:, None]
+                values[:, start : start + occupied.size] = part
+                del columns, part
+                states.append(np.asarray(image.states[occupied], dtype=np.int64))
+                start += int(occupied.size)
+            values, states = _exchange.compressed_images(cp, values, np.concatenate(states))
+            blocks.append(
+                OrbitalSector(
+                    representation=None,
+                    device=int(home),
+                    vectors=values,
+                    local=np.arange(int(values.shape[1]), dtype=np.int64),
+                    states=states,
+                    expansion=None,
+                )
+            )
+            characters.append(dict(context.characters[offset + parts[0][0]]))
+        cp.cuda.get_current_stream().synchronize()
+    return blocks, characters
+
+
 def _coset_channel(cp, orbitals: ChannelOrbitals, context: TranslationContext, home: int) -> TranslationChannel:
-    """The sector orbitals of ``orbitals`` gathered into the coset blocks of their characters on ``home``."""
+    """The sector orbitals of ``orbitals`` gathered into the coset blocks of their characters on ``home``, and the
+    coset images of the occupied states of weighted sectors into blocks of their own (:func:`_image_blocks`)."""
 
     groups: dict[tuple, list[int]] = {}
-    for index, character in enumerate(context.characters):
+    for index, character in enumerate(context.characters[: len(orbitals.sectors)]):
         groups.setdefault(tuple(character[a] for a in context.group.operations), []).append(index)
     rows = context.coset_rows
     blocks, characters, members = [], [], [None] * len(orbitals.sectors)
@@ -930,14 +1007,19 @@ def _coset_channel(cp, orbitals: ChannelOrbitals, context: TranslationContext, h
             )
             characters.append(dict(context.characters[indices[0]]))
         cp.cuda.get_current_stream().synchronize()
+    image_blocks, image_characters = _image_blocks(cp, orbitals, context, home)
     return TranslationChannel(
         tuple(blocks),
         orbitals.occupations,
         float(orbitals.spin_weight),
         int(rows),
         float(orbitals.volume_element),
+        # (weighted sectors: the weights of the states and the coset images as sources, ChannelOrbitals.images)
+        partner_counts=orbitals.partner_counts,
+        pair_shares=orbitals.pair_shares,
+        images=tuple(image_blocks),
         context=context,
-        characters=tuple(characters),
+        characters=tuple(characters) + tuple(image_characters),
         members=tuple(members),
     )
 
@@ -948,6 +1030,15 @@ def _build_pairs(orbitals: ChannelOrbitals, columns: str, known) -> int:
     pairs = 0 if known is not None else occupied * (occupied + 1) // 2
     if columns == "all" or known is not None:
         pairs += empty * occupied
+    if orbitals.images:
+        # the coset images of weighted sectors: a pair with every target of the build
+        partner = orbitals.partner_occupations()
+        from parsec_python.V_xc.exact_exchange import exchange_occupation_threshold
+
+        threshold = exchange_occupation_threshold()
+        sources = sum(int(np.count_nonzero(partner[image.states] > threshold)) for image in orbitals.images)
+        targets = (0 if known is not None else occupied) + (empty if columns == "all" or known is not None else 0)
+        pairs += targets * sources
     return pairs
 
 
@@ -978,6 +1069,18 @@ def translation_exchange_bytes(orbitals: ChannelOrbitals, context: TranslationCo
     home = int(orbitals.sectors[0].device)
     rows = int(context.coset_rows)
     block = 8 * rows * int(orbitals.state_count)
+    # the coset blocks of the images of the occupied states of weighted sectors (no W of their own)
+    images = 0
+    if orbitals.images:
+        from parsec_python.V_xc.exact_exchange import exchange_occupation_threshold
+
+        partner = orbitals.partner_occupations()
+        threshold = exchange_occupation_threshold()
+        offset = len(orbitals.sectors)
+        for number, image in enumerate(orbitals.images):
+            images += 8 * rows * int(np.count_nonzero(partner[image.states] > threshold))
+            if int(home) not in context.sectors[offset + number]._device:
+                images += int(context.sectors[offset + number].device_bytes())
     batch = int(solvers.batch_size)
     builders = translation_devices(orbitals, context, devices, columns)
     tile = 8 * rows * 4 * batch + 2 * 8 * rows * int(context.densities_per_solve)
@@ -995,7 +1098,7 @@ def translation_exchange_bytes(orbitals: ChannelOrbitals, context: TranslationCo
     for device in builders:
         if device != home:
             needed[device] = needed.get(device, 0) + tile
-    needed[home] = 2 * block + maps + max(gather, tile + received, fold + parts.get(home, 0))
+    needed[home] = 2 * block + images + maps + max(gather, tile + received, fold + parts.get(home, 0))
     return needed
 
 
@@ -1108,7 +1211,8 @@ def apply_translation_exchange(
     )
     if not keep:
         inner.applied[:] = [None] * len(inner.applied)
-        for block in channel.sectors:
+        # (the coset blocks of the images of weighted sectors too)
+        for block in channel.all_sources():
             block.vectors = None
     return result
 

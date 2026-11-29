@@ -28,11 +28,14 @@ k-point set (magnetism breaks time-reversal symmetry, so ``k`` and ``-k``
 must both appear: Fortran's reduced grid uses no time reversal here,
 ``irrbz.f90``); unequal weights weight every level by its k-point
 (:mod:`~parsec_python.SCF.kpoint_weights`).  The magnetization is a vector
-field, which ``Symmetrize_Charge_Density`` averages by PARSEC's rule only
+field, which ``Symmetrize_Charge_Density`` averages by PARSEC's rule
 (:func:`symmetrize_noncollinear`: the density and ``|m|`` as scalars, the
-direction kept).  With the accelerated package the k-points of a periodic
+direction kept), except on the wedge of the magnetic group of the initial
+moments (``PARSEC_MAGNETIC_KPOINT_WEDGE``), which averages it as an axial
+vector over that group (:func:`parsec_python.Grid.magnetic_group.
+symmetrize_magnetic`).  With the accelerated package the k-points of a periodic
 cell can split into the sectors of the magnetic group of the initial
-moments (``PARSEC_NONCOLLINEAR_KPOINT_SECTORS``, opt-in,
+moments (``PARSEC_NONCOLLINEAR_KPOINT_SECTORS``, by default above a floor,
 :mod:`parsec_python.acceleration.SCF.kpoint_spinor_sectors`), with the
 symmetry guard of :func:`run_self_consistent_noncollinear_kpoints`.
 """
@@ -50,6 +53,7 @@ from ..Eigensolvers import EigvalState, solve_eigval
 from ..Energy import total_energy_noncollinear
 from ..Hamiltonian.spinor_operator import SpinorKohnShamHamiltonian
 from ..Mixer import make_mixer, potential_residual_metrics
+from ..Mixer.schemes import mixer_note, scheme_mixer
 from ..V_ion import superpose_atomic_density
 from ..models import SelfConsistentSOCIteration, SelfConsistentSOCResult
 from .kpoint_solver import KPointJob, kept_vectors, make_kpoint_solver, split_pooled
@@ -60,8 +64,11 @@ from .stage_timer import StageTimer, solver_residual_max, solver_timings
 from .filter_degree import LaterFilterDegree
 from ..Hartree.variational import electrostatic_hartree
 from .kpoints_soc import (
+    FortranSpinorForceExtras,
     SpinorForceExtras,
+    SpinorMomentExtras,
     _eigval_settings,
+    _refuse_row_forces,
     _k_point_operators,
     _number_of_states,
     _result_weights,
@@ -364,6 +371,11 @@ def _run_noncollinear(
     number_of_states = _number_of_states(system)
     ionic_potential = system.ionic_potential
     density_symmetry = getattr(system, "density_symmetry", None)
+    # the wedge of the magnetic group of the initial moments (PARSEC_MAGNETIC_KPOINT_WEDGE): the axial average of the
+    # magnetization over it in place of PARSEC's rule
+    from ..Grid.magnetic_group import magnetic_group_of, symmetrize_magnetic
+
+    magnetic_group = magnetic_group_of(system)
 
     timer = StageTimer()
     density = system.initial_density
@@ -400,6 +412,8 @@ def _run_noncollinear(
 
         if density_symmetry is None:
             return new_density, new_magnetization, ()
+        if magnetic_group is not None:
+            return symmetrize_magnetic(new_density, new_magnetization, density_symmetry, magnetic_group, volume_element)
         return symmetrize_noncollinear(new_density, new_magnetization, density_symmetry, volume_element)
 
     def output_fields(new_density, new_magnetization, new_hartree):
@@ -426,28 +440,32 @@ def _run_noncollinear(
             noncollinear=True,
             field=input_field,
         )
+    if extras is not None and extras.states is None:
+        extras.states = number_of_states  # the moments of a task by columns (the MPI k-point pools)
     job = KPointJob(
         n_kpoints,
         number_of_states,
-        lambda degree, tolerance=None: _eigval_settings(system, degree, tolerance),
+        # (the occupied level of the step before: PARSEC_FILTER_DEGREE_PLAN, Eigensolvers/filter_plan.py)
+        lambda degree, tolerance=None: _eigval_settings(
+            system, degree, tolerance, occupied_level=degree_schedule.occupied_level
+        ),
         lambda task, potentials: hamiltonian_for_k(
             task, potentials["V"], potentials["field"]
         ),
         accumulate,
-        extras=extras if extras is not None else (lambda task, vectors, xp=np: _state_sz([vectors], xp)),
+        extras=extras if extras is not None else SpinorMomentExtras(number_of_states),
         geometry=geometry,
         resident_device_bytes=_xc_device_bytes(system),
+        # the moments and forces sum over the states (the MPI k-point pools, PARSEC_MPI_SPINOR_POOLS)
+        extras_by_columns=True,
+        spinor=True,
     )
     solver = make_kpoint_solver(job, problem_size=system.grid.size)
     # PARSEC_NONCOLLINEAR_SECTOR_STABILITY=auto (a loop in sectors under PARSEC_KPOINT_SECTOR_GUARD=auto): the stability
     # test of the converged state in place of tests 1 and 3 of the guard
     stability = _stability_wanted(solver)
-    if extras is not None and extras.compute_forces and type(solver).__name__ == "MPIKPointSolver":
-        raise NotImplementedError(
-            "the nonlocal force of the row-distributed MPI k-point solver is not implemented: its extras are "
-            "sums over row blocks, which does not apply to a product of overlaps"
-        )
-    mixer = make_mixer(system.input.mixing)
+    _refuse_row_forces(solver, bool(extras is not None and extras.compute_forces))
+    mixer = scheme_mixer(make_mixer(system.input.mixing), points=n_grid)
     filter_degree = system.input.eigensolver.filter_degree
     minimum_filter_degree = max(10, system.input.eigensolver.filter_degree_delta + 1)
     degree_schedule = LaterFilterDegree.for_loop(filter_degree, minimum_filter_degree)
@@ -576,7 +594,7 @@ def _run_noncollinear(
                     SelfConsistentSOCIteration(
                         iteration=iteration,
                         # PARSEC_FILTER_DEGREE_STALL: the NOTE of a restoration (once)
-                        filter_degree_note=degree_schedule.take_note(),
+                        filter_degree_note=degree_schedule.take_note() + mixer_note(mixer),
                         weighted_residual=metrics.weighted,
                         plain_residual=metrics.plain,
                         energies=energies,
@@ -631,6 +649,8 @@ def _run_noncollinear(
             filter_degree = degree_schedule.after_iteration(
                 iteration, metrics.weighted, settings.approach_criterion, settings.degree_decrease_after
             )
+            # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py): the occupied level of every k-point
+            degree_schedule.note_levels(pooled_eigenvalues, pooled_occupations)
             if selected_residual < settings.convergence_criterion:
                 converged = True
                 break
@@ -1229,7 +1249,7 @@ def run_self_consistent_noncollinear_kpoints(
     a last pass after the SCF loop (see :class:`~parsec_python.SCF.kpoints_soc.SpinorForceExtras`); ``warm_start``
     continues from the structure before (Andrew Grieder's ionic loops).
 
-    With the accelerated package and ``PARSEC_NONCOLLINEAR_KPOINT_SECTORS=auto`` or ``on`` (opt-in) the k-points split
+    With the accelerated package and ``PARSEC_NONCOLLINEAR_KPOINT_SECTORS=auto`` (default) or ``on`` the k-points split
     into the sectors of the magnetic group of the initial moments (:mod:`parsec_python.acceleration.SCF.
     kpoint_spinor_sectors`; the operations the start field breaks are left out).  Where such a loop fails a test of
     the guard (``PARSEC_KPOINT_SECTOR_GUARD=auto``: a final density or magnetization that breaks an operation of the
@@ -1278,15 +1298,20 @@ def run_self_consistent_noncollinear_kpoints(
             xc_field=field,
         )
 
-    if compute_forces and not weighting.uniform:
+    if compute_forces and compute_forces != "fortran" and not weighting.uniform:
         raise NotImplementedError(
             "the nonlocal force of a non-collinear k-point run accumulated in the SCF step (compute_forces, "
             "Andrew Grieder's ionic loops) needs equal k-point weights"
         )
 
     def run(allow_sectors: bool, start=None, start_states=None, give_up=None) -> SelfConsistentSOCResult:
-        extras = SpinorForceExtras(
-            system, k_points, weighting.weight if weighting.uniform else 1.0, operators_for, compute_forces
+        # (compute_forces "fortran": the terms of the Fortran-derived routines, FortranSpinorForceExtras, every k-point
+        # weighted by its own weight where they differ, as its density; Forces.spin_orbit_fortran completes the terms of
+        # a reduced mesh over its group)
+        fortran = compute_forces == "fortran"
+        extras = (FortranSpinorForceExtras if fortran else SpinorForceExtras)(
+            system, k_points, weighting.weight if weighting.uniform else 1.0, operators_for, bool(compute_forces),
+            weighting.weights if fortran and not weighting.uniform else None,
         )
         return _run_noncollinear(
             system,

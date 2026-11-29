@@ -61,11 +61,14 @@
 # parsing to the final report, CUDA initialization included.
 #
 # The verdict. The references were made on the abelian route: the orbitals in
-# the four sectors of D2 (gpu_benchmark/ on 5 November, fortran_comparison/ on
-# 14 October 2026). Since 15 November 2026 the code solves these Td clusters by
-# default in the weighted one-dimensional sectors of D2d, about a quarter of
-# the basis of D2, and its total energies differ from those of the D2 route
-# within the SCF criterion (up to 1.3e-4 Ry at the 2e-4 Ry of these inputs).
+# the four sectors of D2 (gpu_benchmark/ on 5 November, fortran_comparison/ k00
+# to k04 on 14 October 2026), but for k05 and k06 of fortran_comparison/, which
+# are runs of the default route of 28 November 2026 (README.md of this folder:
+# the numerics of those references). Since 15 November 2026 the code solves
+# these Td clusters by default in the weighted one-dimensional sectors of D2d,
+# about a quarter of the basis of D2, and its total energies differ from those
+# of the D2 route within the SCF criterion (up to 1.3e-4 Ry at the 2e-4 Ry of
+# these inputs).
 # A run on the default route is therefore reported as ok when its total energy
 # lies within the Convergence_Criterion of its input of the reference; its
 # times and memory peaks are lower than the A100 columns (k14 on 16 A100:

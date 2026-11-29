@@ -177,7 +177,12 @@ def run_post_scf_outputs(system, translation, result, reporter, write, directory
     text_reporter = getattr(reporter, "reference", reporter)
     reference_system = getattr(system, "reference", system)
     if bands:
-        from ..SCF.band_sectors import band_kpoint_sectors_setting, band_symmetry_of, last_band_sector_record
+        from ..SCF.band_sectors import (
+            HOST_FRACTION,
+            band_kpoint_sectors_setting,
+            band_symmetry_of,
+            last_band_sector_record,
+        )
 
         # The k-points of the path in the sectors of their little groups where the SCF ran in sectors
         # (PARSEC_BAND_KPOINT_SECTORS; off: every k-point on the whole grid, as before).
@@ -204,6 +209,13 @@ def run_post_scf_outputs(system, translation, result, reporter, write, directory
                 + (
                     f"; {record['images']} sectors not solved, images of others (PARSEC_KPOINT_SECTOR_CLASSES=auto)"
                     if record.get("images")
+                    else ""
+                )
+                + (
+                    f"; {record['host_parts']} chunk(s) of k-points solved in parts, their subspaces on the host "
+                    f"(up to {record['host_need'] / float(1 << 30):.1f} GiB) over {100 * HOST_FRACTION:.0f} % of the "
+                    f"{record['host_share'] / float(1 << 30):.1f} GiB available (PARSEC_BAND_HOST_CHECK=auto)"
+                    if record.get("host_parts")
                     else ""
                 )
             )

@@ -333,9 +333,11 @@ class WeightedExchangeDeviceTests(unittest.TestCase):
             self.assertAlmostEqual(application.energy, reference.energy, delta=tolerance * abs(reference.energy))
             self.assertAlmostEqual(application.energy, abelian.energy, delta=tolerance * abs(reference.energy))
             results[setting] = application
-        # fewer pair solves than the abelian sectors, the same on both paths
+        # the same pair solves on both paths; fewer than the abelian sectors where the sectors whose representations are
+        # complete take the self form (PARSEC_WEIGHTED_EXCHANGE_IMAGES=off): their images add pairs (see the README)
         self.assertEqual(results["auto"].pair_solves, results["off"].pair_solves)
-        self.assertLess(results["auto"].pair_solves, abelian.pair_solves)
+        if not weighted.weighting.every_image:
+            self.assertLess(results["auto"].pair_solves, abelian.pair_solves)
         # the ACE of every weighted sector gives E_x of its own orbitals back, to the asymmetry of M = -Psi^T W (the
         # discretized kernel is symmetric only to that), and the band energy of the ACE of the abelian sectors
         operator = compress_device_exchange(results["auto"], fraction=0.25)
@@ -354,6 +356,19 @@ class WeightedExchangeDeviceTests(unittest.TestCase):
         for shift in (0.5, 0.0):
             with self.subTest(shift=shift):
                 self.check("Td", shift, coulomb)
+
+    def test_the_images_of_every_sector(self) -> None:
+        # PARSEC_WEIGHTED_EXCHANGE_IMAGES=on: every sector through the coset images of its states, the same W and E_x
+        with patch.dict(os.environ, {"PARSEC_WEIGHTED_EXCHANGE_IMAGES": "on"}):
+            self.check("Td", 0.5, (("coulomb", 1.0, None),))
+            self.check("N2", 0.5, (("coulomb", 1.0, None),))
+
+    def test_the_self_form_of_complete_sectors(self) -> None:
+        # PARSEC_WEIGHTED_EXCHANGE_IMAGES=off: the sectors whose representations are complete take o phi phi^T, exact for
+        # the eigenstates of the model, with fewer pair solves than the abelian sectors
+        with patch.dict(os.environ, {"PARSEC_WEIGHTED_EXCHANGE_IMAGES": "off"}):
+            self.check("Td", 0.5, (("coulomb", 1.0, None),))
+            self.check("N2", 0.5, (("coulomb", 1.0, None),))
 
     def test_oh_and_d4h(self) -> None:
         coulomb = (("coulomb", 1.0, None),)

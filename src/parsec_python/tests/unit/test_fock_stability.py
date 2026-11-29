@@ -25,6 +25,7 @@ from parsec_python.SCF.fock_stability import (
     FOCK_SPIN_STABILITY_ENV,
     KELVIN_RY,
     PROBE_SHARE,
+    SETTLE_ITERATIONS,
     SpinStabilityTest,
     dexx_floor_setting,
     displaced_occupations,
@@ -242,6 +243,53 @@ class SymmetricStateTests(unittest.TestCase):
         self.assertTrue(single_point(SimpleNamespace(k_points=np.zeros((1, 3)))))
         self.assertFalse(single_point(SimpleNamespace(k_points=np.zeros((2, 3)))))
 
+    def test_meshes_of_several_k_points(self) -> None:
+        """``PARSEC_FOCK_SPIN_STABILITY_MESH``: a mesh of several k-points is tested under ``auto`` (an opt-in), not
+        under ``off`` (the default); the electrons the displacement moves count with the weights of the k-points (one
+        block per k-point, ``weight`` the points of the mesh it stands for), one k-point and clusters as before."""
+
+        from types import SimpleNamespace
+
+        from parsec_python.SCF.fock_stability import (
+            FOCK_SPIN_STABILITY_MESH_ENV,
+            mesh_stability_setting,
+            tested_result,
+        )
+        from parsec_python.SCF.hybrid_periodic import BlochOccupiedBlock
+
+        mesh = SimpleNamespace(k_points=np.zeros((4, 3)))
+        with _environment(**{FOCK_SPIN_STABILITY_MESH_ENV: None}):
+            self.assertEqual(mesh_stability_setting(), "off")
+            self.assertFalse(tested_result(mesh))
+        with _environment(**{FOCK_SPIN_STABILITY_MESH_ENV: " AUTO "}):
+            self.assertEqual(mesh_stability_setting(), "auto")
+            self.assertTrue(tested_result(mesh))
+        with _environment(**{FOCK_SPIN_STABILITY_MESH_ENV: "off"}):
+            self.assertFalse(tested_result(mesh))
+            self.assertTrue(tested_result(SimpleNamespace(k_points=np.zeros((1, 3)))))
+            self.assertTrue(tested_result(SimpleNamespace()))
+        with _environment(**{FOCK_SPIN_STABILITY_MESH_ENV: "on"}):
+            with self.assertRaisesRegex(ValueError, FOCK_SPIN_STABILITY_MESH_ENV):
+                mesh_stability_setting()
+            # read with PARSEC_FOCK_SPIN_STABILITY, which the preparations check
+            with self.assertRaisesRegex(ValueError, FOCK_SPIN_STABILITY_MESH_ENV):
+                spin_stability_setting()
+
+        def blocks(weights, rows):
+            return {t: BlochOccupiedBlock(np.eye(4, dtype=complex)[:, : len(row)], np.asarray(row, dtype=float), w)
+                    for t, (w, row) in enumerate(zip(weights, rows))}
+
+        # Gamma (weight 1) and a star of 7 points: half-filled levels at both, 1/8 and 7/8 of the electrons moved
+        up = blocks((1.0, 7.0), ([1.0, 0.5], [1.0, 0.5]))
+        down = blocks((1.0, 7.0), ([1.0, 0.5], [1.0, 0.5]))
+        (moved_up, moved_down), moved = displaced_occupations([up, down])
+        self.assertAlmostEqual(moved, PROBE_SHARE * 0.5, places=14)
+        np.testing.assert_allclose(moved_up[1], [1.0, 0.5 + PROBE_SHARE * 0.5])
+        np.testing.assert_allclose(moved_down[1], [1.0, 0.5 - PROBE_SHARE * 0.5])
+        # one k-point: the count of before
+        single = blocks((1.0,), ([1.0, 0.5],))
+        self.assertAlmostEqual(displaced_occupations([single, blocks((1.0,), ([1.0, 0.5],))])[1], PROBE_SHARE * 0.5)
+
     def test_entropy_and_free_energy(self) -> None:
         sets = (_set([1.0, 0.5, 0.0]), _set([0.25, 0.0, 0.0]))
         expected = 2.0 * np.log(2.0) - (0.25 * np.log(0.25) + 0.75 * np.log(0.75)) - np.log(2.0)
@@ -268,7 +316,32 @@ class SymmetricStateTests(unittest.TestCase):
         self.assertIsNone(test.observe((_set([1.0, 0.8, 0.0, 0.0]), _set([1.0, 0.2, 0.0, 0.0])), 5))
         self.assertIsNone(test.observe(magnetic, 6))
         self.assertTrue(test.growing)
-        self.assertEqual(test.decide(magnetic, -2.2, True, 9), "keep")
+        # a lower state whose loop stopped on an estimated exchange error of a magnitude above the tolerance (a
+        # negative one passes the one-sided stop test of the loop) is not kept at once: two-sided; the continuation
+        # goes on with plain steps for up to SETTLE_ITERATIONS, and goes back where the magnitude stays above
+        unsettled = SpinStabilityTest(Scf(), enabled=True)
+        unsettled.tolerance = 1.0e-6
+        unsettled.start(_BlockEngine(), sets, -2.0, 4)
+        unsettled.observe(magnetic, 5)
+        self.assertEqual(unsettled.decide(magnetic, -2.2, True, 9, error=-1.3e-5), "continue")
+        self.assertEqual(unsettled.settle_limit, 9 + SETTLE_ITERATIONS)
+        self.assertTrue(unsettled.probing)
+        self.assertEqual(unsettled.decide(magnetic, -2.2, True, 10, error=-2.0e-5), "continue")
+        self.assertEqual(unsettled.settle_limit, 9 + SETTLE_ITERATIONS)
+        self.assertEqual(unsettled.decide(magnetic, -2.2, True, 9 + SETTLE_ITERATIONS, error=-1.1e-5), "return")
+        self.assertIn("estimated exchange error of -1.1E-05 Ry", unsettled.text)
+        self.assertIn(f"first at outer iteration 9, -1.3E-05 Ry, then {SETTLE_ITERATIONS} more", unsettled.text)
+        # where the magnitude goes below, the lower state is kept, and the note says how it got there
+        settling = SpinStabilityTest(Scf(), enabled=True)
+        settling.tolerance = 1.0e-6
+        settling.start(_BlockEngine(), sets, -2.0, 4)
+        settling.observe(magnetic, 5)
+        self.assertEqual(settling.decide(magnetic, -2.2, True, 9, error=-1.3e-5), "continue")
+        self.assertEqual(settling.decide(magnetic, -2.2, True, 12, error=3.0e-7), "keep")
+        self.assertIn("unstable", settling.text)
+        self.assertIn("first stopped at outer iteration 9 on an estimated exchange error of -1.3E-05 Ry", settling.text)
+        test.tolerance = 1.0e-6
+        self.assertEqual(test.decide(magnetic, -2.2, True, 9, error=-4.0e-7), "keep")
         self.assertIn("unstable", test.text)
         self.assertFalse(test.probing)
         self.assertIsNone(test.ratio)

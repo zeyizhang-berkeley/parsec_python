@@ -12,7 +12,7 @@ the summed partial densities.  The eigenvectors never leave the worker.
 
 On a device the worker keeps the Ritz subspace of every k-point *on the device* and runs the
 SUBSPACE steps of the later SCF iterations there (:func:`..Eigensolvers.chebff_spinor.solve_spinor_eigval`:
-filter, QR and Rayleigh-Ritz without leaving the GPU).  The first solve is CHEBFF on the device; for ``Eigensolver: chebdav`` it is CHEBFF followed by
+filter and Rayleigh-Ritz without leaving the GPU).  The first solve is CHEBFF on the device; for ``Eigensolver: chebdav`` it is CHEBFF followed by
 more CHEBFF cycles until CHEBDAV's residual test is met (the device counterpart of
 CHEBDAV; ``PARSEC_KPOINT_FIRST_SOLVE=chebdav`` runs the host CHEBDAV with the device filter instead and
 moves its result to the device).  The eigenvectors come to the host only to form the density.  When the subspaces of all
@@ -521,6 +521,23 @@ class _SolveWorker:
             self._spill = self._should_spill(*max(sizes, key=lambda size: size[0] * size[1]))
         yield None, (True, bool(self._spill), sum(rows * working * 16 for rows, working in sizes))
 
+    def subspace_bytes(self, buffer: int):
+        """``(device solver, on the host, bytes)`` of the subspaces of this worker's tasks, as :meth:`prepare_reported`
+        sizes them (``buffer`` working vectors beyond the states of a task), without deciding anything: whether they
+        would wait on the host between the solves (:meth:`_should_spill` for its largest task, unless a solve has
+        decided it already) and their size."""
+        if not self.device_solver:
+            yield None, (False, False, 0)
+            return
+        sizes = []
+        for task in self.tasks:
+            rows = task_rows(self.job, task, int(self.job.grid_points or 0))
+            sizes.append((rows, min(task_states(self.job, task) + int(buffer), rows)))
+        spill = self._spill
+        if spill is None and sizes:
+            spill = self._should_spill(*max(sizes, key=lambda size: size[0] * size[1]))
+        yield None, (True, bool(spill), sum(rows * working * 16 for rows, working in sizes))
+
     def set_reported_cuts(self, cuts, tolerance=None, whole=()):
         """The pairs of the next first-solve part by task (:attr:`reported_cuts`), the relative residual its test asks
         for and the tasks of whole k-points, which keep the first solve of before; ``cuts=None`` ends the parts."""
@@ -686,6 +703,15 @@ class PooledKPointSolver:
             return True
         available = _available_host_bytes()
         return available is None or on_host <= _REPORTED_HOST_FRACTION * available
+
+    def host_subspace_bytes(self, buffer: int) -> int | None:
+        """Bytes of the subspaces that the workers would keep on the host between their solves (those of the workers
+        whose device is short, :meth:`_SolveWorker.subspace_bytes`; 0 where every one stays on its device); ``None``
+        where a worker has no device solver (its subspaces are host arrays anyway)."""
+        found = [part for _, part in self.pool.results("subspace_bytes", int(buffer))]
+        if not all(part[0] for part in found):
+            return None
+        return int(sum(part[2] for part in found if part[1]))
 
     def set_reported_cuts(self, cuts, tolerance=None, whole=()) -> None:
         """The next :meth:`solve` of a task continues its CHEBFF cycles until the pairs of ``cuts[task]``, ``(count,
@@ -853,13 +879,51 @@ def make_solver(job: KPointJob, **options):
     return chosen
 
 
+def _spinor_pool_count(job: KPointJob, options: dict) -> dict:
+    """``options`` of the k-point pools of a spinor job with a requested number of pools (``--kpoint-pools``,
+    ``PARSEC_KPOINT_POOLS``) above what its tasks and ranks allow cut to that number, with a NOTE: the row-distributed
+    solver that these jobs took before ignored the count, so an input that names more pools than a spinor run has tasks
+    keeps running (a scalar job keeps the refusal of :func:`.kpoint_pools.plan_pools`)."""
+
+    from .kpoint_pools import requested_pools
+
+    if options.get("pools") is not None:
+        return options
+    requested = requested_pools()
+    context = mpi.context()
+    most = max(1, min(int(job.n_tasks), int(context.size)))
+    if requested is None or requested <= most:
+        return options
+    if context.is_root:
+        import sys
+
+        print(
+            f"NOTE: --kpoint-pools {requested} (PARSEC_KPOINT_POOLS) is more than the {most} pool(s) that the "
+            f"{job.n_tasks} spinor task(s) on {context.size} ranks allow: {most} pool(s)",
+            file=sys.stderr,
+            flush=True,
+        )
+    return dict(options, pools=most)
+
+
 def _plain_solver(job: KPointJob, **options):
     """The solver of :func:`make_solver` with one task per k-point (or per task of the job)."""
     if mpi.context() is not None:
-        # the pools also take extras that sum over any subset of the states (the forces of the scalar SCF)
-        if (job.extras is None or job.extras_by_columns) and options.get("problem_size") is not None:
+        from .kpoint_pools import mpi_spinor_pools_setting
+
+        spinor = bool(getattr(job, "spinor", False))
+        # PARSEC_MPI_SPINOR_POOLS=off: the spinors of the spin-orbit and non-collinear drivers on the row-distributed
+        # solver, as before
+        rows = spinor and mpi_spinor_pools_setting() == "off"
+        # the pools also take extras that sum over any subset of the states (the forces of the scalar SCF, the moments
+        # and forces of the spinors)
+        if not rows and (job.extras is None or job.extras_by_columns) and options.get("problem_size") is not None:
             from .kpoint_pools import MPIPoolKPointSolver
 
+            if spinor:
+                # the rows of a spinor task: both components of every grid point
+                options = dict(options, problem_size=2 * int(options["problem_size"]))
+                options = _spinor_pool_count(job, options)
             return MPIPoolKPointSolver(job, **options)
         from .kpoint_mpi import MPIKPointSolver
 
@@ -899,8 +963,16 @@ def describe() -> list[str]:
                 lines.append(f" GPUs/node         = {len(plan.device_ids)} visible, index {ids}")
             else:
                 lines.append(f" GPUs              = {len(plan.device_ids)} active, index {ids}")
+        from ..Eigensolvers.chebff_columns import generalized_ritz_on
+
+        # the QR of every pass names the former route (PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES=block, or
+        # PARSEC_KPOINT_GENERALIZED_RITZ=off), the Rayleigh-Ritz of the filtered block the default one
         route = (
-            "device-resident Ritz subspaces (filter, QR and Rayleigh-Ritz on the device)"
+            (
+                "device-resident Ritz subspaces (filter and Rayleigh-Ritz on the device)"
+                if generalized_ritz_on("device")
+                else "device-resident Ritz subspaces (filter, QR and Rayleigh-Ritz on the device)"
+            )
             if _device_solver_requested()
             else "host eigensolver, only the Chebyshev filter on the device"
         )
@@ -916,18 +988,26 @@ def describe() -> list[str]:
         nodes: dict[str, list] = {}
         for host, gpu in placement:
             nodes.setdefault(host, []).append(gpu)
-        from .kpoint_pools import requested_pools
+        from .kpoint_pools import mpi_spinor_pools_setting, requested_pools
 
         try:
             pools = requested_pools()
         except ValueError:
             pools = None
+        try:
+            spinor_rows = mpi_spinor_pools_setting() == "off"
+        except ValueError:
+            spinor_rows = False
         lines.append(
             f" MPI               = {context.size} ranks on {len(nodes)} node(s), {context.ranks_per_node} per node; "
             "k-points and spin channels are solved by pools of ranks"
             + (f" ({pools} pools, --kpoint-pools)" if pools is not None else " (pools by balance and memory)")
-            + ", each basis shared by columns within its pool; spin-orbit and non-collinear runs split the "
-            "basis by blocks of grid rows over all ranks"
+            + ", each basis shared by columns within its pool"
+            + (
+                "; spin-orbit and non-collinear runs split the basis by blocks of grid rows over all ranks"
+                if spinor_rows
+                else " (the spinors of spin-orbit and non-collinear runs too)"
+            )
         )
         if device is not None:
             from ..Eigensolvers.mpi_shared_basis import shared_transport

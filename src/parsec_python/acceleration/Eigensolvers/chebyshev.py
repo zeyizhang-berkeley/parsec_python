@@ -634,6 +634,7 @@ def subspace_filter(
     batch_blocks: bool | None = None,
     mixed_precision: bool | None = None,
     out: Any | None = None,
+    blocks: tuple[FilterBlock, ...] | None = None,
 ):
     """Apply the one-pass later-SCF PARSEC filter on the GPU.
 
@@ -641,6 +642,8 @@ def subspace_filter(
     only by the captured-graph and distributed routes; always use the
     returned array.  The filtered block of a unit of irreducible
     representations is projected onto them (:func:`.irrep_projection.project_filtered`).
+    ``blocks`` replaces PARSEC's split by other blocks of the columns
+    (``PARSEC_FILTER_DEGREE_PLAN``, :mod:`parsec_python.Eigensolvers.filter_plan`).
     """
 
     from .irrep_projection import project_filtered
@@ -648,7 +651,7 @@ def subspace_filter(
     return project_filtered(operator, _subspace_filter(
         operator, vectors, degree, degree_delta, lower_bound, upper_bound,
         block_size=block_size, reset_recurrence_per_block=reset_recurrence_per_block,
-        batch_blocks=batch_blocks, mixed_precision=mixed_precision, out=out,
+        batch_blocks=batch_blocks, mixed_precision=mixed_precision, out=out, blocks=blocks,
     ))
 
 
@@ -665,6 +668,7 @@ def _subspace_filter(
     batch_blocks: bool | None = None,
     mixed_precision: bool | None = None,
     out: Any | None = None,
+    blocks: tuple[FilterBlock, ...] | None = None,
 ):
     """:func:`subspace_filter` without the projection of a unit."""
 
@@ -675,9 +679,12 @@ def _subspace_filter(
         if mixed_precision is None
         else bool(mixed_precision)
     )
-    blocks = subspace_filter_blocks(
-        matrix.shape[1], block_size, degree, degree_delta
-    )
+    if blocks is None:
+        blocks = subspace_filter_blocks(
+            matrix.shape[1], block_size, degree, degree_delta
+        )
+    elif not blocks or blocks[0].start != 0 or blocks[-1].stop != int(matrix.shape[1]):
+        raise ValueError("filter blocks must cover every column")
     if holds_exchange(operator):
         # The FP64 filter of a hybrid's operator (the FP32 one holds no
         # exchange term and is refused by the operator).

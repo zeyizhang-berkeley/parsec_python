@@ -2026,7 +2026,8 @@ def check_kpoint_sector_switches(problem=None) -> None:
     ``PARSEC_KPOINT_SECTOR_WARM_GROWTH``, ``PARSEC_KPOINT_SECTOR_LDAU``, ``PARSEC_KPOINT_SECTOR_META_GGA``,
     ``PARSEC_KPOINT_SECTOR_PROCESSES``, ``PARSEC_SOC_KPOINT_SECTORS``, ``PARSEC_SOC_SPIN_KPOINT_SECTORS``,
     ``PARSEC_NONCOLLINEAR_KPOINT_SECTORS`` (:mod:`.kpoint_spinor_sectors`), ``PARSEC_NONCOLLINEAR_SECTOR_STABILITY``
-    (:mod:`.noncollinear_stability`) and ``PARSEC_KPOINT_SECTOR_GUARD``.  Reading
+    (:mod:`.noncollinear_stability`), ``PARSEC_KPOINT_SECTOR_GUARD`` and the Rayleigh-Ritz of the k-point solvers
+    (``PARSEC_KPOINT_GENERALIZED_RITZ``, ``PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES``).  Reading
     them changes nothing else.  With ``problem`` (the input of the run) a
     meta-GGA under ``PARSEC_KPOINT_KINETIC=bloch`` is refused as well: the orbital term keeps the gradient form of the kinetic term of a k-point
     (:func:`parsec_python.Laplacian.finite_difference.bloch_laplacian_or_none`, which would stop its k-point loop after
@@ -2084,6 +2085,11 @@ def check_kpoint_sector_switches(problem=None) -> None:
     noncollinear_sector_stability_setting()
     # the symmetry guard of the sectors (the spin-polarized and the non-collinear loops read it)
     sector_guard_setting()
+    # the generalized Rayleigh-Ritz of the k-point solvers and its routes
+    from ..Eigensolvers.chebff_columns import generalized_ritz_routes_setting, generalized_ritz_setting
+
+    generalized_ritz_setting()
+    generalized_ritz_routes_setting()
     scf = getattr(problem, "scf", None)
     if getattr(scf, "is_meta_gga", False) and getattr(problem, "periodic_cell", None) is not None:
         from parsec_python.Laplacian.finite_difference import kpoint_kinetic_setting
@@ -2798,6 +2804,15 @@ class SectorKPointSolver:
         if prepare is None:
             return False
         return bool(prepare(int(job_eigval_settings(self.job, filter_degree).safety_buffer)))
+
+    def host_subspace_bytes(self, filter_degree: int) -> int | None:
+        """Bytes of the subspaces of the sectors that the inner solver would keep on the host between its solves
+        (:meth:`.kpoint_parallel.PooledKPointSolver.host_subspace_bytes`), ``None`` where it does not say."""
+
+        sizes = getattr(self._inner, "host_subspace_bytes", None)
+        if sizes is None:
+            return None
+        return sizes(int(job_eigval_settings(self.job, filter_degree).safety_buffer))
 
     def _reported_cuts(self, values) -> dict[int, float]:
         """The highest level each k-point reports (no limit where it stays whole or its sectors hold too few)."""

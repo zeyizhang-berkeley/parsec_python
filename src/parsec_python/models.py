@@ -1212,8 +1212,11 @@ class EigensolverSettings:
 MIXING_METHODS = ("anderson", "broyden", "msecant1", "msecant2", "msecant3")
 #: ``Mixing_Preconditioner`` (PARSEC.py; PARSEC has none): ``none`` mixes the
 #: residual as it is, ``kerker`` filters it in G-space first
-#: (:mod:`parsec_python.Mixer.preconditioner`, 3-D periodic cells only).
-MIXING_PRECONDITIONERS = ("none", "kerker")
+#: (:mod:`parsec_python.Mixer.preconditioner`; a slab, wire or cluster on the
+#: box of its grid, :mod:`parsec_python.Mixer.ldos_preconditioner`), ``ldos``
+#: takes the step of the LDOS model of the response (Herbst and Levitt,
+#: :mod:`parsec_python.Mixer.ldos_preconditioner`).
+MIXING_PRECONDITIONERS = ("none", "kerker", "ldos")
 #: ``Kerker_Wavevector`` q0 (bohr^-1) of ``Mixing_Preconditioner: kerker``.
 DEFAULT_KERKER_WAVEVECTOR = 1.0
 
@@ -1247,12 +1250,15 @@ class MixingSettings:
     of this port and are refused for the others.
 
     ``preconditioner`` (``Mixing_Preconditioner``, PARSEC.py only) is
-    ``none`` or ``kerker``: the residual ``V_out - V_in`` of a 3-D periodic
-    cell filtered by ``P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2)`` before the
-    mixer sees it, with ``q0 = kerker_wavevector`` (bohr^-1,
-    ``Kerker_Wavevector``) and ``eps = kerker_dielectric_constant``
-    (``Kerker_Dielectric_Constant``, infinite for Kerker's form
-    ``G^2/(G^2 + q0^2)``); see :mod:`parsec_python.Mixer.preconditioner`.
+    ``none``, ``kerker`` or ``ldos``: with ``kerker`` the residual
+    ``V_out - V_in`` is filtered by ``P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2)``
+    before the mixer sees it (a slab, wire or cluster on the box of its grid),
+    with ``q0 = kerker_wavevector`` (bohr^-1, ``Kerker_Wavevector``) and
+    ``eps = kerker_dielectric_constant`` (``Kerker_Dielectric_Constant``,
+    infinite for Kerker's form ``G^2/(G^2 + q0^2)``); see
+    :mod:`parsec_python.Mixer.preconditioner`.  With ``ldos`` the mixer sees
+    the step ``(1 - v_c chi0)^-1 (V_out - V_in)`` of the local density of
+    states at the Fermi level (:mod:`parsec_python.Mixer.ldos_preconditioner`).
     """
 
     parameter: float = 0.30
@@ -2735,7 +2741,10 @@ class SpinSectorFallbackRecord:
     # tested on the full grid (PARSEC_SPIN_SECTOR_STABILITY=auto, acceleration.SCF.sector_stability): kept, unstable
     # (the loop on the full grid follows), and which state was kept after it (or after a line search that did not pay,
     # or against the result of the guard's route where a guard had fired); ``spin_stability_skipped``: the note of a
-    # spin run under that switch that does not take the test (``reason`` why);
+    # spin run under that switch that does not take the test (``reason`` why); ``spin_full_grid_stable``,
+    # ``spin_full_grid_unstable`` and ``spin_full_grid_continued``: the same for the state of a spin run on the full
+    # grid (PARSEC_SPIN_FULL_GRID_STABILITY=auto, acceleration.SCF.full_grid_stability); ``spin_constrained``: the
+    # penalty on the local moments of PARSEC_SPIN_CONSTRAINED_START=auto released (SCF.moment_constraint);
     # ``doublet``, ``sector_doublet`` and ``kpoint_doublet`` (the k-point sectors): the note of a kept result
     # (PARSEC_SPIN_GUARD_DOUBLETS); ``symmetric_level``: the note of an unpolarized run of weighted sectors that ends
     # with a partly filled degenerate level at the Fermi level, kept (acceleration.driver._say_symmetric_level);

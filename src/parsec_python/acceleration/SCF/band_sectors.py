@@ -60,7 +60,127 @@ def band_kpoint_sectors_setting() -> str:
     value = os.environ.get(_SWITCH, "auto").strip().lower() or "auto"
     if value not in {"auto", "off"}:
         raise ValueError(f"{_SWITCH} must be auto or off, not {value!r}")
+    band_host_check_setting()
     return value
+
+
+_HOST_SWITCH = "PARSEC_BAND_HOST_CHECK"
+#: PARSEC_BAND_HOST_CHECK=auto: a chunk of band k-points whose subspaces would take more than this fraction of the host
+#: memory available to the process between their solves is solved in two parts.  The process takes about 1.5 times
+#: those subspaces on the host while it solves the chunk (a 2,744-atom diamond cube on four A100: 107 GiB of
+#: subspaces of a chunk of four k-points, 162 GiB more host memory than its SCF), so at a half the chunk takes about
+#: three quarters of what is available.
+HOST_FRACTION = 0.5
+
+
+def band_host_check_setting() -> str:
+    """``PARSEC_BAND_HOST_CHECK``: ``auto`` (the default) measures, before the band k-points of a chunk are solved in
+    their sectors, the subspaces that the workers whose device is short would keep on the host between their solves
+    (``rows x (states + buffer) x 16`` bytes of every sector,
+    :meth:`.kpoint_parallel.PooledKPointSolver.host_subspace_bytes`) against the host memory available to the process
+    (``MemAvailable``, shared by the MPI ranks of a node): a chunk over :data:`HOST_FRACTION` of it is solved in two
+    parts, and a single k-point over all of it stops with a MemoryError that says what it needs, instead of being
+    killed by the host for lack of memory (a 2,744-atom diamond cube with a band path, one process on four A100: 187
+    GiB of host memory, 107 GiB of them subspaces of a chunk of four k-points; solved in parts, 96 GiB, the same
+    levels).  ``off``: every chunk as many k-points as the devices, bit for bit as before 2026-11-28.  Read where
+    ``PARSEC_BAND_KPOINT_SECTORS`` is read; another value is an error before the SCF."""
+
+    value = os.environ.get(_HOST_SWITCH, "auto").strip().lower() or "auto"
+    if value not in {"auto", "off"}:
+        raise ValueError(f"{_HOST_SWITCH} must be auto or off, not {value!r}")
+    return value
+
+
+def _cgroup_room(root: str = "/sys/fs/cgroup", table: str = "/proc/self/cgroup") -> int | None:
+    """Bytes the memory cgroup of this process may still take (``memory.max - memory.current`` of cgroup v2, the least
+    over its own group and the groups above it; ``memory.limit_in_bytes - memory.usage_in_bytes`` of v1), ``None``
+    where no limit is set or none can be read (a scheduler that shares a node between jobs sets one)."""
+
+    import os.path
+
+    def number(path: str) -> int | None:
+        try:
+            with open(path, encoding="ascii") as handle:
+                text = handle.read().strip()
+        except (OSError, ValueError):
+            return None
+        return int(text) if text.isdigit() else None
+
+    try:
+        with open(table, encoding="ascii") as handle:
+            lines = [line.strip() for line in handle if line.strip()]
+    except OSError:
+        return None
+    rooms = []
+    for line in lines:
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        _, controllers, path = parts
+        if controllers == "":
+            # cgroup v2: the group and every group above it
+            relative = path.strip("/")
+            while True:
+                folder = os.path.join(root, relative) if relative else root
+                limit, used = number(os.path.join(folder, "memory.max")), number(os.path.join(folder, "memory.current"))
+                if limit is not None and used is not None:
+                    rooms.append(max(0, limit - used))
+                if not relative:
+                    break
+                relative = os.path.dirname(relative)
+        elif "memory" in controllers.split(","):
+            folder = os.path.join(root, "memory", path.strip("/"))
+            limit = number(os.path.join(folder, "memory.limit_in_bytes"))
+            used = number(os.path.join(folder, "memory.usage_in_bytes"))
+            # (v1 reports an unlimited group as a huge number)
+            if limit is not None and used is not None and limit < 1 << 60:
+                rooms.append(max(0, limit - used))
+    return min(rooms) if rooms else None
+
+
+def _host_share(context) -> float | None:
+    """The host memory available to this process for the band subspaces now (``None`` under
+    ``PARSEC_BAND_HOST_CHECK=off`` or where the host does not say): the least of ``MemAvailable`` and the room of the
+    memory cgroup of the process (:func:`_cgroup_room`), divided by the MPI ranks of the node.  Read again before every
+    chunk: a chunk solved before may leave memory taken."""
+
+    if band_host_check_setting() == "off":
+        return None
+    from ..Eigensolvers.spill_buffers import host_available_bytes
+
+    found = [value for value in (host_available_bytes(), _cgroup_room()) if value is not None]
+    if not found:
+        return None
+    sharing = 1 if context is None else max(1, int(getattr(context, "ranks_per_node", 1) or 1))
+    return float(min(found)) / sharing
+
+
+def _host_need(solver, job, degree: int) -> int | None:
+    """Bytes of the subspaces that ``solver`` (of one chunk) would keep on the host between its solves, ``None`` where it
+    does not say."""
+
+    from parsec_python.SCF.kpoint_solver import job_eigval_settings
+
+    from .kpoint_sectors import SectorKPointSolver
+
+    if isinstance(solver, SectorKPointSolver):
+        return solver.host_subspace_bytes(degree)
+    sizes = getattr(solver, "host_subspace_bytes", None)
+    return None if sizes is None else sizes(int(job_eigval_settings(job, degree).safety_buffer))
+
+
+def _host_message(k_point, need: float, share: float, ranks: int) -> str:
+    """The MemoryError of a band k-point whose subspaces alone do not fit the host memory of the process."""
+
+    gib = float(1 << 30)
+    return (
+        f"the band k-point {np.round(np.asarray(k_point, dtype=float), 6).tolist()} keeps {need / gib:.1f} GiB of "
+        f"subspaces on the host between the solves of its sectors (the devices are short), and "
+        f"{share / gib:.1f} GiB of host memory are available to this process"
+        + (f", the MPI ranks of a node sharing its memory ({ranks} ranks)" if ranks > 1 else "")
+        + ": run the band path on nodes with more host memory, with fewer MPI ranks per node, or with fewer "
+        "States_Num (PARSEC_BAND_HOST_CHECK=off solves it anyway)"
+    )
 
 
 @dataclass(frozen=True)
@@ -282,41 +402,58 @@ def solve_band_sectors(
     for number, start in enumerate(range(0, len(todo), chunk)):
         if number % ranks != rank:
             continue
-        indices = todo[start : start + chunk]
-        points = k_points[indices]
-        job = job_of(points)
-        parts = []
-        for offset, k_index in enumerate(indices):
-            found = plans[k_index]
-            if found is None:
-                parts.append(None)
-                continue
-            fresh = KPointSectors(offset, points[offset], found.decomposition, list(found.counts))
-            fresh.assumed = False
-            fresh.guard_group = found.guard_group
-            # the sectors that are images of others (PARSEC_KPOINT_SECTOR_CLASSES; None by default)
-            fresh.classes = found.classes
-            parts.append(fresh)
-        if any(part is not None for part in parts):
-            solver = SectorKPointSolver(job, parts, PooledKPointSolver, options)
-        else:
-            solver = PooledKPointSolver(job, **options)
-        with solver:
-            in_sectors = isinstance(solver, SectorKPointSolver)
-            if reported_test and in_sectors and solver.reported_test_available(degree):
-                values = solver.solve_reported({"V": potential}, degree)
-                norms = solver.reported_residuals()
+        pending = [todo[start : start + chunk]]
+        while pending:
+            indices = pending.pop(0)
+            points = k_points[indices]
+            job = job_of(points)
+            parts = []
+            for offset, k_index in enumerate(indices):
+                found = plans[k_index]
+                if found is None:
+                    parts.append(None)
+                    continue
+                fresh = KPointSectors(offset, points[offset], found.decomposition, list(found.counts))
+                fresh.assumed = False
+                fresh.guard_group = found.guard_group
+                # the sectors that are images of others (PARSEC_KPOINT_SECTOR_CLASSES; None by default)
+                fresh.classes = found.classes
+                parts.append(fresh)
+            if any(part is not None for part in parts):
+                solver = SectorKPointSolver(job, parts, PooledKPointSolver, options)
             else:
-                of_reported = of_reported and not in_sectors
-                values = solver.solve({"V": potential}, degree)
-                norms = solver.residuals()
-        for offset, k_index in enumerate(indices):
-            levels = np.asarray(values[offset], dtype=np.float64)[: int(number_of_states)]
-            eigenvalues[k_index, : levels.size] = levels
-            residuals[k_index] = float(norms[offset]) if math.isfinite(float(norms[offset])) else float("nan")
-            mine.append(k_index)
-            if callback is not None and ranks == 1:
-                callback(k_index, n_k, eigenvalues[k_index][None, :], residuals[k_index], 1)
+                solver = PooledKPointSolver(job, **options)
+            with solver:
+                # the host memory this process may give the subspaces its workers keep there between their solves (the
+                # ranks of a node share it), read now: a chunk whose subspaces do not fit is solved in parts
+                need = _host_need(solver, job, degree)
+                host_share = _host_share(context) if need else None
+                if host_share is not None and need is not None and need > HOST_FRACTION * host_share:
+                    if len(indices) > 1:
+                        # PARSEC_BAND_HOST_CHECK=auto: fewer k-points at a time, each part with all the devices
+                        half = (len(indices) + 1) // 2
+                        pending[:0] = [indices[:half], indices[half:]]
+                        _LAST_RECORD["host_parts"] = _LAST_RECORD.get("host_parts", 0) + 1
+                        _LAST_RECORD["host_need"] = max(int(need), int(_LAST_RECORD.get("host_need", 0)))
+                        _LAST_RECORD["host_share"] = int(host_share)
+                        continue
+                    if need > host_share:
+                        raise MemoryError(_host_message(k_points[indices[0]], need, host_share, ranks))
+                in_sectors = isinstance(solver, SectorKPointSolver)
+                if reported_test and in_sectors and solver.reported_test_available(degree):
+                    values = solver.solve_reported({"V": potential}, degree)
+                    norms = solver.reported_residuals()
+                else:
+                    of_reported = of_reported and not in_sectors
+                    values = solver.solve({"V": potential}, degree)
+                    norms = solver.residuals()
+            for offset, k_index in enumerate(indices):
+                levels = np.asarray(values[offset], dtype=np.float64)[: int(number_of_states)]
+                eigenvalues[k_index, : levels.size] = levels
+                residuals[k_index] = float(norms[offset]) if math.isfinite(float(norms[offset])) else float("nan")
+                mine.append(k_index)
+                if callback is not None and ranks == 1:
+                    callback(k_index, n_k, eigenvalues[k_index][None, :], residuals[k_index], 1)
     if ranks > 1:
         found = {k_index: (eigenvalues[k_index].copy(), float(residuals[k_index])) for k_index in mine}
         dealt: list[int] = []

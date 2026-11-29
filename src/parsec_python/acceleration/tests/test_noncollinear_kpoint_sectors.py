@@ -352,12 +352,43 @@ class NoncollinearSwitchTests(unittest.TestCase):
         self.assertIn("below the floor", notes[-1])
         self.assertIn(NONCOLLINEAR_SWITCH, notes[-1])
 
+    def test_the_default_and_the_floor_over_the_k_points(self) -> None:
+        # auto is the default since 2026-11-28; above the floor of a k-point, a job whose k-points hold fewer whole-grid
+        # spinor entries together than NONCOLLINEAR_MINIMUM_ENTRIES keeps one task per k-point, one that holds as many
+        # takes the sectors
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(NONCOLLINEAR_SWITCH, None)
+            self.assertEqual(noncollinear_kpoint_sectors_setting(), "auto")
+        self.assertEqual(module.NONCOLLINEAR_DEFAULT, "auto")
+        self.assertEqual(module.NONCOLLINEAR_MINIMUM_ENTRIES, 1 << 25)
+        # (the planner alone at Gamma with 400 states and no spin-orbit projectors in the estimate of the memory, as
+        # test_auto_lowers_the_rank_for_the_memory)
+        system = _system("atom_z")
+        k_points, weighting = validated_kpoint_weights(np.zeros((1, 3)), np.ones(1), "test")
+        entries = 2 * int(system.grid.size) * 400 * len(k_points)
+        found = {}
+        for label, floor in (("below", entries + 1), ("at", entries)):
+            with mock.patch.dict(os.environ, {NONCOLLINEAR_SWITCH: "auto"}), \
+                    mock.patch.object(module, "MINIMUM_ENTRIES", 0), \
+                    mock.patch.object(module, "NONCOLLINEAR_MINIMUM_ENTRIES", floor):
+                geometry = _sector_geometry(system, k_points, weighting, False, noncollinear=True)
+                job = KPointJob(1, 400, None, None, None, geometry={**geometry, "soc_entries": 0.0})
+                notes: list = []
+                found[label] = (plan_spinor_sectors(job, notes), notes[-1] if notes else "")
+        self.assertIsNone(found["below"][0])
+        self.assertIn("below the floor of the non-collinear k-point sectors", found["below"][1])
+        self.assertIn("x 1 k-point(s)", found["below"][1])
+        self.assertEqual(max(plan.order for plan in found["at"][0] if plan is not None), 4)
+        self.assertNotIn("below the floor", found["at"][1])
+
     def test_auto_lowers_the_rank_for_the_memory(self) -> None:
-        # (above the floor and the states per sector of auto: the planner alone, 400 states)
+        # (above the floors and the states per sector of auto: the planner alone, 400 states)
         system = _system("atom_z")
         k_points, weighting = validated_kpoint_weights(np.zeros((1, 3)), np.ones(1), "test")
         found = {}
-        with mock.patch.dict(os.environ, {NONCOLLINEAR_SWITCH: "auto"}), mock.patch.object(module, "MINIMUM_ENTRIES", 0):
+        with mock.patch.dict(os.environ, {NONCOLLINEAR_SWITCH: "auto"}), \
+                mock.patch.object(module, "MINIMUM_ENTRIES", 0), \
+                mock.patch.object(module, "NONCOLLINEAR_MINIMUM_ENTRIES", 0):
             geometry = _sector_geometry(system, k_points, weighting, False, noncollinear=True)
             self.assertGreater(geometry["soc_entries"], 0.0)
             # Gamma, 1458 spinor rows by 400 states: one task 9.3 MB, 53 MB with its working copies; four sectors take

@@ -23,8 +23,16 @@ functional of the cell), or, where they would not fit there, as one sector of th
 process or the ranks of the runner share (``PARSEC_SPIN_FALLBACK_SHARED``, ``driver.SpinFallbackPlan``).  ``off`` keeps the route of before: the reference CLI's 1x1x1 k-point driver (complex Bloch
 factors, the abelian little-group sectors of ``acceleration/SCF/kpoint_sectors.py``), bit for bit.
 
-What stays on that route with ``auto`` too (:func:`gamma_spin_sector_refusal`): spin-orbit species and spinors, a
-wire or slab of the Fortran-derived routines, k-points beyond Gamma, an oblique cell, a hybrid run, an LDA+U, a
+Since 2026-11-28 a cell whose sectors are those of the frame of its grid indices (``PARSEC_OBLIQUE_SECTORS=auto``:
+lattice vectors not along the Cartesian axes, the general grid of the Fortran-derived routines, a hexagonal slab) and a
+wire or slab of the Fortran-derived routines (``PARSEC_SLAB_WIRE_SECTORS=auto``) take this route too, in one process,
+with a native or libxc LDA or GGA (a meta-GGA there keeps the route below; ``driver._frame_feature_refusal``): the
+guard tests the operations of the frame (:func:`.spin_sectors.atom_group_images`
+with the frame) and the spin-flip operation is looked for there (:func:`.spin_flip.detect_spin_flip`); before (and
+under ``off`` of either switch) they kept the 1x1x1 k-point driver, or on the general grid the reference solver.
+
+What stays on that route with ``auto`` too (:func:`gamma_spin_sector_refusal`): spin-orbit species and spinors,
+k-points beyond Gamma, a hybrid run, an LDA+U, a
 meta-GGA, libxc or TS run that its switch keeps off the sectors (LDA+U also under ``PARSEC_LDAU_SPIN_SECTORS=off``, the default;
 the refusals of the unpolarized route:
 :mod:`.gamma_features`; under ``auto`` a cell below 2^27 (a meta-GGA), 2^28 (libxc) or 2^26 (LDA+U) grid points x

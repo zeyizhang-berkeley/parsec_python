@@ -29,6 +29,7 @@ _DATA = Path(__file__).resolve().parents[1] / "data"
 def _settings():
     """The setting function of every switch of the umbrella."""
 
+    from parsec_python.Eigensolvers.atomic_start import atomic_start_setting
     from parsec_python.Forces.wire_slab import wire_slab_gaussian_force_setting, wire_slab_gaussian_setting
     from parsec_python.Grid.cluster import sphere_ties_setting
     from parsec_python.Hartree.variational import hartree_variational_setting
@@ -41,6 +42,7 @@ def _settings():
     from parsec_python.Pseudopotential.radial_derivatives import spline_force_center_setting
     from parsec_python.Pseudopotential.radial_quadrature import kb_quadrature_setting
     from parsec_python.SCF.filter_degree import filter_degree_stall_setting
+    from parsec_python.SCF.spin_residual import spin_sre_test_setting
     from parsec_python.SCF.bands import band_buffer_setting, band_convergence_setting
     from parsec_python.SCF.wire_slab import gaussian_solve_setting
     from parsec_python.V_ion.ionic_potential import projector_center_setting
@@ -72,6 +74,8 @@ def _settings():
         "PARSEC_SPHERE_TIES": (sphere_ties_setting, "symmetric"),
         "PARSEC_GGA_NUCLEAR_GRADIENT": (nuclear_gradient_setting, "off"),
         "PARSEC_NONCOLLINEAR_GGA_FRAME": (noncollinear_gga_frame_setting, "auto"),
+        "PARSEC_SPIN_SRE_TEST": (spin_sre_test_setting, "joined"),
+        "PARSEC_ATOMIC_START": (atomic_start_setting, "auto"),
     }
     return table
 

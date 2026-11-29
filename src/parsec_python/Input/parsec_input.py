@@ -895,12 +895,15 @@ def _mixing_preconditioner_fields(scalar, one, *, periodicity: int, warnings: li
 
     Fortran PARSEC has no preconditioner of its mixers.  ``auto`` (the default)
     is :data:`DEFAULT_BULK_MIXING_PRECONDITIONER` for a 3-D periodic cell and
-    ``none`` for clusters, wires and slabs; ``kerker`` filters the residual of
-    a bulk cell by ``P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2)``, ``P(0) = 1``, with
-    ``q0`` = ``Kerker_Wavevector`` (bohr^-1 by default, or ``ang^-1``) and
-    ``eps`` = ``Kerker_Dielectric_Constant`` (default infinite: Kerker's
-    ``G^2/(G^2 + q0^2)``).  Returns the :class:`MixingSettings` fields; at
-    ``none`` the two numbers keep their defaults (a warning names them if given).
+    ``none`` for clusters, wires and slabs; ``kerker`` filters the residual by
+    ``P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2)``, ``P(0) = 1`` (a slab, wire or
+    cluster on the box of its grid), with ``q0`` = ``Kerker_Wavevector``
+    (bohr^-1 by default, or ``ang^-1``) and ``eps`` =
+    ``Kerker_Dielectric_Constant`` (default infinite: Kerker's
+    ``G^2/(G^2 + q0^2)``); ``ldos`` takes the step of the LDOS model
+    (Mixer/ldos_preconditioner.py).  Returns the :class:`MixingSettings` fields;
+    without ``kerker`` the two numbers keep their defaults (a warning names them
+    if given).
     """
 
     name = _normalize_label(one("mixing_preconditioner", "auto"))
@@ -911,6 +914,15 @@ def _mixing_preconditioner_fields(scalar, one, *, periodicity: int, warnings: li
         )
     if name == "auto":
         name = DEFAULT_BULK_MIXING_PRECONDITIONER if periodicity == 3 else "none"
+    # PARSEC_LDOS_TEMPERATURE and PARSEC_LDOS_DEVICE (Mixer/ldos_preconditioner.py): read here, so that a value
+    # they do not know is refused before the SCF of every run.
+    from ..Mixer.ldos_preconditioner import ldos_device_setting, ldos_temperature_setting
+
+    try:
+        ldos_temperature_setting()
+        ldos_device_setting()
+    except ValueError as error:
+        raise ParsecInputError(str(error)) from None
     given = [key for key in ("kerker_wavevector", "kerker_dielectric_constant") if key in scalar]
     if name != "kerker":
         for key in given:
@@ -937,12 +949,12 @@ def _mixing_preconditioner_fields(scalar, one, *, periodicity: int, warnings: li
 def _check_mixing_preconditioner(mixing, scf, *, periodicity: int, specifications, embedding: bool, requested: bool):
     """The mixing settings with the preconditioner the run can take.
 
-    ``Mixing_Preconditioner: kerker`` is implemented for 3-D periodic cells,
-    unpolarized or with collinear spin, at the Gamma point and on k-point
-    meshes, with LDA/GGA functionals (native or libxc).  Where it is not (a
-    cluster, wire or slab, a meta-GGA, a hybrid, spin-orbit coupling,
-    non-collinear magnetism, FDET) a request is refused by name, and ``auto``
-    falls back to ``none``.
+    ``Mixing_Preconditioner: kerker`` and ``ldos`` are implemented for 3-D
+    periodic cells, slabs, wires and clusters, unpolarized or with collinear
+    spin, at the Gamma point and on k-point meshes, with LDA/GGA functionals
+    (native or libxc).  Where they are not (a meta-GGA, a hybrid, spin-orbit
+    coupling, non-collinear magnetism, FDET) a request is refused by name, and
+    ``auto`` falls back to ``none``.
     """
 
     if mixing.preconditioner == "none":
@@ -950,7 +962,6 @@ def _check_mixing_preconditioner(mixing, scf, *, periodicity: int, specification
     refused = [
         label
         for condition, label in (
-            (periodicity != 3, "a cluster, wire or slab (3-D periodic cells only)"),
             (scf.is_meta_gga, "a meta-GGA (its joined (V, vtau) mixing)"),
             (scf.is_hybrid, "a hybrid functional (the mixers of its Fock loop)"),
             (
@@ -967,7 +978,7 @@ def _check_mixing_preconditioner(mixing, scf, *, periodicity: int, specification
         return mixing
     if requested:
         raise UnsupportedParsecOptionError(
-            "Mixing_Preconditioner: kerker is not implemented together with " + ", ".join(refused)
+            f"Mixing_Preconditioner: {mixing.preconditioner} is not implemented together with " + ", ".join(refused)
         )
     return replace(mixing, preconditioner="none")
 
@@ -2681,6 +2692,9 @@ def _parse_parsec_input(
         "monkhorst_pack_shift",
         "initial_ncl_moment",
         "kpoint_list",
+        # Kpoint_Method generalized: a grid given by its superlattice (Input.generalized_kpoints)
+        "kpoint_superlattice",
+        "kpoint_superlattice_shift",
         "bandstruc",
         "electron_per_orbital",
         "point_coord",
@@ -2749,6 +2763,9 @@ def _parse_parsec_input(
         "kpoint_method",
         "kpoint_unit",
         "kpoint_file",
+        # Kpoint_Method generalized (Input.generalized_kpoints)
+        "kpoint_min_distance",
+        "kpoint_include_gamma",
         "bandstruc_points",
         "max_iter",
         "convergence_criterion",
@@ -3217,6 +3234,8 @@ def _parse_parsec_input(
     unshifted_fallback_noted = False
     explicit_kpoint_array: np.ndarray | None = None
     explicit_kpoint_weights: np.ndarray | None = None
+    # Kpoint_Method: generalized (Input.generalized_kpoints): the request, resolved into a list once the group is known
+    generalized_request = None
     shape: str | None = None
     # Only the sphere of a cluster can leave its radius to the default rule.
     default_radius = False
@@ -3598,15 +3617,81 @@ def _parse_parsec_input(
                 # a bulk cell's weighted list runs on the Fortran-derived routines (their grid and space group, as
                 # before 2026-11-08) unless the input says Use_Fortran_Routines: .false.
                 fortran_by_default(_routines_module.WEIGHTED_LIST_FEATURE)
+        elif kpoint_method == "generalized":
+            # the generalized regular grid of the fewest irreducible points at Kpoint_Min_Distance (an extension of
+            # this port, Input.generalized_kpoints): resolved below, once the group of the run is known
+            from .generalized_kpoints import GeneralizedRequest, include_gamma_value
+
+            pinned = blocks.get("kpoint_superlattice", [])
+            if ("kpoint_min_distance" in scalar) == bool(pinned):
+                raise ParsecInputError(
+                    "Kpoint_Method: generalized needs either Kpoint_Min_Distance, the shortest periodic distance of the "
+                    "grid (a length, bohr or ang), or a Kpoint_Superlattice block (the grid a run printed), not both"
+                )
+            if pinned:
+                # the grid a run printed, taken as it is (the same grid whatever the structure's symmetry)
+                from .generalized_kpoints import pinned_grid_parts
+
+                if len(pinned) != 1 or len(pinned[0].value) != 3:
+                    raise ParsecInputError("Kpoint_Superlattice needs one block of three rows of three integers")
+                rows = [list(_block_numbers((line,), label="Kpoint_Superlattice")[0]) for line in pinned[0].value]
+                shift_blocks = blocks.get("kpoint_superlattice_shift", [])
+                if len(shift_blocks) > 1 or (shift_blocks and len(shift_blocks[0].value) != 1):
+                    raise ParsecInputError("Kpoint_Superlattice_Shift needs one block of one line of three numbers")
+                shift = (
+                    list(_block_numbers(shift_blocks[0].value, label="Kpoint_Superlattice_Shift")[0])
+                    if shift_blocks
+                    else [0.0, 0.0, 0.0]
+                )
+                if any(len(row) != 3 for row in rows) or len(shift) != 3:
+                    raise ParsecInputError("Kpoint_Superlattice: three numbers per row, and three shifts")
+                if "kpoint_include_gamma" in scalar:
+                    raise ParsecInputError(
+                        "Kpoint_Include_Gamma chooses among searched grids: not with Kpoint_Superlattice"
+                    )
+                try:
+                    pinned_grid_parts(rows, shift, periodicity)
+                except ValueError as error:
+                    raise ParsecInputError(str(error)) from error
+                generalized_request = GeneralizedRequest(
+                    distance=None,
+                    superlattice=tuple(tuple(float(v) for v in row) for row in rows),
+                    shift=tuple(float(v) for v in shift),
+                )
+            else:
+                if "kpoint_superlattice_shift" in blocks:
+                    raise ParsecInputError("Kpoint_Superlattice_Shift needs a Kpoint_Superlattice block")
+                distance = _physical_length(one("kpoint_min_distance"), label="Kpoint_Min_Distance")
+                if not (np.isfinite(distance) and distance > 0.0):
+                    raise ParsecInputError("Kpoint_Min_Distance must be a positive length")
+                try:
+                    include_gamma = include_gamma_value(one("kpoint_include_gamma", "auto"))
+                except ValueError as error:
+                    raise ParsecInputError(str(error)) from error
+                generalized_request = GeneralizedRequest(distance=float(distance), include_gamma=include_gamma)
+            if SCFSettings(xc_functional=xc_functional).is_hybrid:
+                raise ParsecInputError(
+                    "Kpoint_Method: generalized is not available for a hybrid functional: its exchange needs the "
+                    "points of a Monkhorst-Pack mesh (Monkhorst_Pack_Grid)"
+                )
         elif kpoint_method != "none":
             raise ParsecInputError(
-                f"Kpoint_Method must be 'none', 'mp', or 'manual', got {kpoint_method!r}"
+                f"Kpoint_Method must be 'none', 'mp', 'manual' or 'generalized', got {kpoint_method!r}"
             )
         if kpoint_method != "manual" and (
             "kpoint_list" in blocks or "kpoint_file" in scalar or "kpoint_unit" in scalar
         ):
             raise ParsecInputError(
                 "Kpoint_List/Kpoint_File/Kpoint_Unit require Kpoint_Method: manual"
+            )
+        if kpoint_method != "generalized" and (
+            "kpoint_min_distance" in scalar
+            or "kpoint_include_gamma" in scalar
+            or "kpoint_superlattice" in blocks
+            or "kpoint_superlattice_shift" in blocks
+        ):
+            raise ParsecInputError(
+                "Kpoint_Min_Distance/Kpoint_Include_Gamma/Kpoint_Superlattice require Kpoint_Method: generalized"
             )
         if kpoint_method != "mp" and "monkhorst_pack_shift" in blocks:
             kpoint_notes.append(
@@ -3622,6 +3707,15 @@ def _parse_parsec_input(
         if "kpoint_list" in blocks or "kpoint_file" in scalar or "kpoint_unit" in scalar:
             raise ParsecInputError(
                 "Kpoint_List/Kpoint_File/Kpoint_Unit apply only to periodic systems"
+            )
+        if (
+            "kpoint_min_distance" in scalar
+            or "kpoint_include_gamma" in scalar
+            or "kpoint_superlattice" in blocks
+            or "kpoint_superlattice_shift" in blocks
+        ):
+            raise ParsecInputError(
+                "Kpoint_Min_Distance/Kpoint_Include_Gamma/Kpoint_Superlattice apply only to periodic systems"
             )
         shape = _normalize_label(one("cluster_domain_shape", "sphere"))
         spacing = _physical_length(one("grid_spacing"), label="Grid_Spacing")
@@ -5197,6 +5291,10 @@ def _parse_parsec_input(
 
     soc_projector_spline_setting()
     scalar_wedge_setting = scalar_kpoint_wedge_setting()
+    # PARSEC_MAGNETIC_KPOINT_WEDGE (the mesh of magnetic spinors in the wedge of the magnetic group): the same
+    from ..Grid.magnetic_group import magnetic_kpoint_wedge_setting
+
+    magnetic_wedge_setting = magnetic_kpoint_wedge_setting()
     shortest_kpoints = kpoint_fold_setting() == "shortest"
     kpoint_list_fold_setting()
     kpoint_mesh_guard_setting()
@@ -5236,6 +5334,65 @@ def _parse_parsec_input(
     hybrid_kpoint_wedge_deferred = None
     # the forces and relaxations of a hybrid on that wedge (PARSEC_HYBRID_KPOINT_FORCE_WEDGE=auto)
     hybrid_force_wedge = False
+    # the wedge of the magnetic group of magnetic spinors (PARSEC_MAGNETIC_KPOINT_WEDGE, _default_routines_magnetic_wedge)
+    magnetic_wedge = None
+    # Kpoint_Method: generalized (Input.generalized_kpoints): the grid of the group of the run, as a list of points
+    generalized = None
+    if generalized_request is not None and is_periodic:
+        from .generalized_kpoints import resolve as resolve_generalized_grid
+
+        if scf.is_hybrid:
+            raise ParsecInputError(
+                "Kpoint_Method: generalized is not available for a hybrid functional: its exchange needs the points "
+                "of a Monkhorst-Pack mesh (Monkhorst_Pack_Grid)"
+            )
+        spinor_orbitals = bool(
+            noncollinear
+            or self_consistent_spin_orbit
+            or any(specification.spin_orbit for specification in specifications.values())
+        )
+        try:
+            generalized = resolve_generalized_grid(
+                generalized_request,
+                atoms=symmetry_atoms,
+                periodic_cell=periodic_cell,
+                grid=grid,
+                periodicity=periodicity,
+                fortran=bool(routines.fortran),
+                ignore_symmetry=ignore_symmetry,
+                symmetrize_density=symmetrize_density,
+                symmetrize_given="symmetrize_charge_density" in scalar,
+                wedge_allowed=bool(
+                    periodicity == 3
+                    and not (atoms_move or single_point_forces or spinor_orbitals)
+                    and not (optional_bool("create_dos") or optional_bool("output_gw"))
+                ),
+                time_reversal=not noncollinear,
+                stencil_exact=scalar_wedge_setting == "auto",
+                shared_ties=not routines.fortran and not (optional_bool("create_dos") or optional_bool("output_gw")),
+                # the whole grid of the forces of these routines runs as its time-reversal pairs (kpoint_time_reversal)
+                whole_grid_pairs=bool(
+                    not routines.fortran
+                    and periodicity == 3
+                    and (atoms_move or single_point_forces)
+                    and not spinor_orbitals
+                    and not (optional_bool("create_dos") or optional_bool("output_gw"))
+                    and kpoint_time_reversal_setting() == "auto"
+                ),
+            )
+        except ValueError as error:
+            raise ParsecInputError(f"Kpoint_Method generalized: {error}") from error
+        explicit_kpoint_array = generalized.sampling.k_points.copy()
+        explicit_kpoint_weights = generalized.sampling.weights.copy()
+        if generalized.sampling.wedge:
+            symmetrize_density, space_group = generalized.symmetrize_density, generalized.space_group
+        if not routines.fortran:
+            # the points of a mesh of these routines: a point of the zone boundary of an oblique cell runs as all its
+            # shortest images (tie_images, below)
+            default_mesh_list = True
+            # (the note of the grid names its points of the zone boundary)
+            tied_mesh_points = (0, len(explicit_kpoint_array))
+        warnings.append(generalized.note)
     if wire_or_slab:
         # The space group of a wire or slab (and what it decides) is found
         # below, once bandstruc and nscf_kpoints are read.
@@ -5250,8 +5407,10 @@ def _parse_parsec_input(
         # -k, neither of which changes the density; under auto only by the operations that also keep the grid's
         # finite-difference operators (stencil_exact: on an oblique grid the others change the discrete Hamiltonian,
         # hcp Au 7.7e-3 Ry at 0.3 bohr), under grid by those of scalar orbitals.  Non-collinear magnetism and
-        # spin-polarized spin-orbit coupling keep the full list (time reversal flips the moments, and the group
-        # found from the atoms ignores them).  Forces and a relaxation take the wedge too
+        # spin-polarized spin-orbit coupling are not reduced by it (time reversal flips the moments, and the group
+        # found from the atoms ignores them): a single point of theirs takes the wedge of the magnetic group of its
+        # initial moments (PARSEC_MAGNETIC_KPOINT_WEDGE, _default_routines_magnetic_wedge), the rest the full list.
+        # Forces and a relaxation take the wedge too
         # (PARSEC_KPOINT_FORCE_WEDGE, since 2026-11-18): their forces are completed and averaged over the group
         # (Forces.total.compute_periodic_forces, symm_forces.f90), so the structure keeps it; molecular dynamics
         # and manual movements use no symmetry (as PARSEC) and keep the full list.
@@ -5267,8 +5426,38 @@ def _parse_parsec_input(
             and not spin_polarized
             and soc_wedge_setting in ("auto", "grid")
         )
+        # the spinors of non-collinear magnetism and of spin-polarized spin-orbit coupling in a single point: the wedge
+        # of the magnetic group of their initial moments, the density and the magnetization averaged over it
+        # (PARSEC_MAGNETIC_KPOINT_WEDGE=auto, _default_routines_magnetic_wedge; None: the whole mesh, as before)
+        if (
+            spinor_orbitals
+            and (noncollinear or (self_consistent_spin_orbit and spin_polarized))
+            and periodicity == 3
+            and default_routines_mesh is not None
+            and not (atoms_move or single_point_forces)
+            and not scf.is_hybrid
+            and not (optional_bool("create_dos") or optional_bool("output_gw"))
+            and magnetic_wedge_setting == "auto"
+            # (the shortest images with the ties of the zone boundary shared: PARSEC_KPOINT_FOLD=shortest)
+            and shortest_kpoints
+        ):
+            magnetic_wedge = _default_routines_magnetic_wedge(
+                atoms,
+                symmetry_atoms,
+                specifications,
+                periodic_cell,
+                grid,
+                default_routines_mesh,
+                noncollinear=bool(noncollinear),
+                ignore_symmetry=ignore_symmetry,
+                symmetrize_density=symmetrize_density,
+                symmetrize_given="symmetrize_charge_density" in scalar,
+                restart=bool(restart_run),
+                fixed_occupations=fixed_occupations is not None,
+                warnings=warnings,
+            )
         # the orbitals whose mesh these routines do not reduce
-        unreduced_orbitals = spinor_orbitals and not soc_wedge
+        unreduced_orbitals = spinor_orbitals and not soc_wedge and magnetic_wedge is None
         # their wedge keeps the operations that keep the grid's finite-difference operators (PARSEC_SOC_KPOINT_WEDGE;
         # scalar and collinear-spin orbitals under PARSEC_SCALAR_KPOINT_WEDGE=auto, since 2026-11-21: on an oblique
         # grid the others change the discrete Hamiltonian, hcp Au2 1.2e-3 Ry from the whole mesh at 0.3 bohr, order 6)
@@ -5400,6 +5589,13 @@ def _parse_parsec_input(
             # for the note of a Monkhorst_Pack_Grid without Monkhorst_Pack_Shift (_unshifted_mesh_note)
             if scf.is_hybrid:
                 full_mesh_reason = "a hybrid functional: its exchange sums over the whole mesh"
+            elif magnetic_wedge_setting == "auto" and (noncollinear or (spinor_orbitals and spin_polarized)):
+                full_mesh_reason = (
+                    ("non-collinear magnetism" if noncollinear else "spin-polarized spin-orbit coupling")
+                    + ": the wedge of the magnetic group of the initial moments (PARSEC_MAGNETIC_KPOINT_WEDGE) takes a "
+                    "single point without forces, moving atoms, Create_DOS or Output_GW, with the density averaged, "
+                    "and an operation besides the identity that keeps the moments, the grid and the mesh"
+                )
             elif noncollinear:
                 full_mesh_reason = (
                     "non-collinear magnetism: the group found from the atoms ignores the moments, and time reversal "
@@ -5453,6 +5649,8 @@ def _parse_parsec_input(
             elif hybrid_wedge is not None:
                 (symmetrize_density, space_group), wedge_notes = hybrid_wedge
                 warnings.extend(wedge_notes)
+            elif magnetic_wedge is not None:
+                symmetrize_density, space_group = magnetic_wedge
             else:
                 symmetrize_density, space_group = _default_routines_wedge(
                     symmetry_atoms,
@@ -5469,7 +5667,7 @@ def _parse_parsec_input(
             monkhorst_pack_dimensions, monkhorst_pack_shift = default_routines_mesh
             explicit_kpoint_array = None
             explicit_kpoint_weights = None
-        if weighted_list and periodicity == 3 and not (atoms_move or single_point_forces):
+        if weighted_list and periodicity == 3 and not (atoms_move or single_point_forces) and generalized is None:
             # A Kpoint_List of unequal weights keeps its weights (its points: _folded_kpoint_list);
             # Symmetrize_Charge_Density averages its density over
             # the operations that map the grid onto itself (an irreducible wedge; scalar orbitals, no hybrid: any
@@ -5483,7 +5681,7 @@ def _parse_parsec_input(
                 warnings=warnings,
             )
         if (
-            default_routines_mesh is not None
+            (default_routines_mesh is not None or (generalized is not None and not generalized.sampling.wedge))
             and (atoms_move or single_point_forces)
             and explicit_kpoint_array is not None
             and not (
@@ -5508,7 +5706,7 @@ def _parse_parsec_input(
             warnings.append(force_note)
         if (
             force_space_group is None
-            and manual_kpoint_list
+            and (manual_kpoint_list or generalized is not None)
             and default_routines_mesh is None
             and explicit_kpoint_array is not None
             and periodicity == 3
@@ -5672,24 +5870,77 @@ def _parse_parsec_input(
             return symmetrized, group, symmetric_grid
 
         bulk_notes: list[str] = []
+        # the wedge of a generalized grid averages the density over the group the search below returns; where that
+        # average is refused (a fractional translation no grid takes) and the input did not ask for it, the grid runs
+        # as its time-reversal pairs without it, as a Monkhorst_Pack_Grid without a shift block does
+        generalized_average_forced = bool(
+            generalized is not None
+            and generalized.sampling.wedge
+            and generalized.space_group is not None
+            and "symmetrize_charge_density" not in scalar
+        )
+        generalized_average_refused = None
+        if generalized is not None and generalized.sampling.wedge and generalized.space_group is not None:
+            symmetrize_density = True
         try:
             symmetrize_density, space_group, grid = bulk_symmetry(monkhorst_pack_shift, bulk_notes)
         except UnsupportedParsecOptionError as error:
-            if not implied_zero_shift or "symmetrize_charge_density" in scalar:
+            if generalized_average_forced:
+                bulk_notes = []
+                symmetrize_density = optional_bool("symmetrize_charge_density")
+                symmetrize_density, space_group, grid = bulk_symmetry(monkhorst_pack_shift, bulk_notes)
+                # what the grid does not take (the refusal names Symmetrize_Charge_Density, which the input did not
+                # write)
+                generalized_average_refused = (
+                    str(error).removeprefix("Symmetrize_Charge_Density: ").split(": no grid spacing")[0].split(".  ")[0]
+                )
+            elif not implied_zero_shift or "symmetrize_charge_density" in scalar:
                 raise
-            # PARSEC 1.5 would reduce the mesh by a group that its grid or the relaxation does not keep (a zero
-            # Monkhorst_Pack_Shift block stops here by name): PARSEC 1.5's points are reduced by time reversal
-            # alone and the density is not symmetrized, as this input was before 2026-11-18
-            bulk_notes = []
-            symmetrize_density, space_group, grid = bulk_symmetry(None, bulk_notes)
-            space_group = None
-            unshifted_fallback_noted = True
-            bulk_notes.append(
-                "Monkhorst_Pack_Grid without Monkhorst_Pack_Shift: the irreducible wedge of the space group is not "
-                f"used ({error}); PARSEC 1.5's mesh is reduced by time reversal alone and the density is not "
-                "symmetrized"
-            )
+            else:
+                # PARSEC 1.5 would reduce the mesh by a group that its grid or the relaxation does not keep (a zero
+                # Monkhorst_Pack_Shift block stops here by name): PARSEC 1.5's points are reduced by time reversal
+                # alone and the density is not symmetrized, as this input was before 2026-11-18
+                bulk_notes = []
+                symmetrize_density, space_group, grid = bulk_symmetry(None, bulk_notes)
+                space_group = None
+                unshifted_fallback_noted = True
+                bulk_notes.append(
+                    "Monkhorst_Pack_Grid without Monkhorst_Pack_Shift: the irreducible wedge of the space group is not "
+                    f"used ({error}); PARSEC 1.5's mesh is reduced by time reversal alone and the density is not "
+                    "symmetrized"
+                )
         warnings.extend(bulk_notes)
+        if generalized is not None and generalized.sampling.wedge:
+            # the irreducible points of the generalized grid under the operations of the group these routines average
+            # the density over that map the grid onto itself (time reversal alone without one)
+            from .generalized_kpoints import grid_preserving_group, refused_average, wedge_sampling
+
+            if symmetrize_density and space_group is not None:
+                space_group = grid_preserving_group(space_group, generalized.sampling.grid)
+            averaged = bool(symmetrize_density and space_group is not None and space_group.order > 1)
+            if generalized_average_refused is not None:
+                # the grid of the fewest time-reversal pairs, which the run takes instead of the wedge
+                reduced, refused_note = refused_average(
+                    generalized_request,
+                    generalized,
+                    periodic_cell.lattice_vectors,
+                    periodicity=periodicity,
+                    time_reversal=not noncollinear,
+                    reason=generalized_average_refused,
+                )
+                warnings[warnings.index(generalized.note)] = refused_note
+            else:
+                reduced = wedge_sampling(
+                    generalized.sampling.grid,
+                    periodic_cell.lattice_vectors,
+                    space_group.reciprocal_rotations if averaged else None,
+                )
+            explicit_kpoint_array, explicit_kpoint_weights = reduced.k_points.copy(), reduced.weights.copy()
+            if generalized_average_refused is None and len(reduced.k_points) != len(generalized.sampling.k_points):
+                warnings.append(
+                    f"Kpoint_Method generalized: {len(reduced.k_points)} points of the grid run under the "
+                    f"{space_group.order if averaged else 1} operations these routines average the density over"
+                )
         # the forces and relaxations of a hybrid on its wedge (PARSEC_HYBRID_KPOINT_FORCE_WEDGE=auto): bfgs, simple and
         # the forces of a single point; the nonlocal forces of the wedge are completed over the space group and the
         # forces averaged over it, as every k-point force of these routines (Forces.periodic, symm_forces.f90)
@@ -6750,7 +7001,13 @@ def _parse_parsec_input(
         default_mesh_list
         and not scf.is_hybrid
         and not (optional_bool("create_dos") or optional_bool("output_gw"))
-        and oblique_reciprocal_lattice(2.0 * np.pi * np.linalg.inv(periodic_cell.lattice_vectors).T)
+        and (
+            oblique_reciprocal_lattice(2.0 * np.pi * np.linalg.inv(periodic_cell.lattice_vectors).T)
+            # the wedge of magnetic spinors on any cell: without time reversal the images of a point on the zone
+            # boundary are no images of each other under the group, and the finite-difference Bloch operator
+            # differs between them (PARSEC_MAGNETIC_KPOINT_WEDGE)
+            or (magnetic_wedge is not None and not getattr(magnetic_wedge[1], "time_reversal", True))
+        )
     )
     if tie_images and tied_mesh_points[0]:
         warnings.append(
@@ -7605,7 +7862,18 @@ def _unshifted_mesh_note(
     """
 
     order = 0 if space_group is None else int(space_group.order)
-    if reduced:
+    from ..Grid.magnetic_group import MagneticSpaceGroup
+
+    if reduced and isinstance(space_group, MagneticSpaceGroup):
+        # the wedge of magnetic spinors (PARSEC_MAGNETIC_KPOINT_WEDGE)
+        body = (
+            f"reduced to its irreducible wedge by the {space_group.element_count} elements of the magnetic group of the"
+            " initial moments"
+            + (" and time reversal" if space_group.time_reversal
+               else f" ({space_group.antiunitary_count} with time reversal)")
+            + ", as with a zero Monkhorst_Pack_Shift"
+        )
+    elif reduced:
         if hybrid:
             body = (
                 "reduced by time reversal alone, as with a zero Monkhorst_Pack_Shift (a hybrid functional: its "
@@ -7733,6 +8001,186 @@ def _default_routines_wedge(
             f"{crystal.order} operations of the space group and time reversal, and the density is symmetrized "
             "with them (" + "; ".join(dropped) + ")"
         )
+    return True, group
+
+
+def _chemical_symmetry_atoms(atoms, specifications) -> list:
+    """``atoms`` with the species that differ in ``Initial_Spin_Polarization`` alone (the same pseudopotential file
+    contents and every other setting: the two labels of an antiferromagnet) under one label, for the search of a
+    magnetic group, whose moment test tells their atoms apart (an operation exchanging the up and the down atoms
+    belongs to it times time reversal)."""
+
+    canonical: dict[str, str] = {}
+    keys: list[tuple] = []
+    for symbol in dict.fromkeys(atom.symbol for atom in atoms):
+        specification = specifications[symbol]
+        try:
+            contents = Path(specification.path).read_bytes()
+        except (OSError, TypeError):
+            canonical[symbol] = symbol
+            continue
+        neutral = replace(specification, path=Path("."), initial_spin_polarization=0.0)
+        for key, label in keys:
+            if key[0] == neutral and key[1] == contents:
+                canonical[symbol] = label
+                break
+        else:
+            keys.append(((neutral, contents), symbol))
+            canonical[symbol] = symbol
+    return [atom if canonical[atom.symbol] == atom.symbol else replace(atom, symbol=canonical[atom.symbol])
+            for atom in atoms]
+
+
+def _default_routines_magnetic_wedge(
+    atoms,
+    symmetry_atoms,
+    specifications,
+    periodic_cell: PeriodicCell,
+    grid: PeriodicGridSettings,
+    mesh,
+    *,
+    noncollinear: bool,
+    ignore_symmetry: bool,
+    symmetrize_density: bool,
+    symmetrize_given: bool,
+    restart: bool,
+    fixed_occupations: bool,
+    warnings: list[str],
+):
+    """The wedge of a Monkhorst-Pack mesh of magnetic spinors on the default routines (``PARSEC_MAGNETIC_KPOINT_WEDGE
+    =auto``), or ``None`` for the whole mesh.
+
+    ``mesh`` is ``(Monkhorst_Pack_Grid, shift)``.  Returns ``(True, group)``: ``group`` the
+    :class:`~parsec_python.Grid.magnetic_group.MagneticSpaceGroup` of the initial moments (non-collinear: the
+    ``Initial_Spin_Polarization`` of each species times the ``Initial_NCL_Moment`` of each atom; spin-polarized
+    spin-orbit coupling: the polarization of each species along ``z``) among the operations of the crystal that map
+    the grid, the grid's finite-difference operators (:func:`parsec_python.Grid.kpoints.stencil_preserving_operations`)
+    and, with the sign of each element, the mesh onto themselves; the species that differ in their polarization alone
+    count as one in the search (:func:`_chemical_symmetry_atoms`).  The caller keeps the mesh as Fortran's grid
+    ``k = (i + s)/n``, which :func:`parsec_python.Grid.kpoints.kpoint_sampling_details` reduces by the rotations
+    ``s_g G_g`` of the group without time reversal (with it for zero moments), and the loops average the density and
+    the magnetization over the group (:mod:`parsec_python.Grid.magnetic_group`).  ``None`` (with a note where the
+    reason is not plain from the input) for ``Ignore_Symmetry``, ``Symmetrize_Charge_Density: .false.``, a
+    ``Restart_Run`` (its start field need not keep the group), the fixed occupations of ``occup.in`` (given per
+    k-point of the whole mesh), and where no element besides the identity remains."""
+
+    from ..Grid.kpoints import stencil_preserving_operations
+    from ..Grid.magnetic_group import (
+        MAGNETIC_KPOINT_WEDGE_ENV,
+        atom_moments,
+        compact_translations,
+        magnetic_space_group,
+        mesh_keeping_elements,
+        with_every_translation,
+    )
+    from ..Grid.pbc import default_periodic_grid_counts
+    from ..Grid.space_group import find_grid_space_group, find_space_group, space_group_atom_images
+
+    if ignore_symmetry or (symmetrize_given and not symmetrize_density):
+        return None
+    what = "non-collinear magnetism" if noncollinear else "spin-polarized spin-orbit coupling"
+    if restart or fixed_occupations:
+        warnings.append(
+            f"Monkhorst_Pack_Shift: the k-point mesh of {what} is kept whole: "
+            + ("a Restart_Run, whose start field need not keep the magnetic group of the initial moments"
+               if restart else "the fixed occupations of occup.in")
+            + f" ({MAGNETIC_KPOINT_WEDGE_ENV})"
+        )
+        return None
+    lattice_vectors = np.asarray(periodic_cell.lattice_vectors, dtype=float)
+    labelled = _chemical_symmetry_atoms(symmetry_atoms, specifications)
+    counts = default_periodic_grid_counts(periodic_cell, grid)
+    try:
+        on_grid = find_grid_space_group(lattice_vectors, labelled, counts, grid.shift)
+        crystal = find_space_group(lattice_vectors, labelled)
+        stencil = stencil_preserving_operations(on_grid, lattice_vectors, counts)
+        # (every translation of each rotation: that of an antiferromagnet's up atoms onto its down ones)
+        candidates = with_every_translation(stencil, lattice_vectors, labelled, counts, grid.shift)
+        images = space_group_atom_images(candidates, lattice_vectors, labelled)
+    except ValueError as error:
+        raise ParsecInputError(f"symmetry operations: {error}") from error
+    axis = None if noncollinear else (0.0, 0.0, 1.0)
+    moments = atom_moments(atoms, specifications, axis=axis)
+    magnetic = magnetic_space_group(candidates, images, moments, axis=axis)
+    kept = mesh_keeping_elements(magnetic, *mesh)
+    # (the pure translations of a supercell averaged apart from one element of each of their cosets)
+    group = compact_translations(kept)
+    if group.element_count <= 1 and not group.time_reversal:
+        warnings.append(
+            f"Monkhorst_Pack_Shift: the k-point mesh of {what} is kept whole: no element of the magnetic group of the "
+            "initial moments besides the identity maps the grid, its finite-difference operators and the mesh onto "
+            f"themselves ({MAGNETIC_KPOINT_WEDGE_ENV})"
+        )
+        return None
+    # the points of the wedge (the ties of the zone boundary split into the orbits of exact images: without time
+    # reversal on any lattice) against those of the whole mesh the loop would run (its ties shared on an oblique cell)
+    from ..Grid.kpoints import _cached_irreducible_monkhorst_pack, oblique_reciprocal_lattice, tie_shared_points
+
+    dimensions, shift = tuple(int(value) for value in mesh[0]), tuple(float(value) for value in mesh[1])
+    wedge = _cached_irreducible_monkhorst_pack(
+        tuple(tuple(float(value) for value in row) for row in lattice_vectors),
+        dimensions,
+        shift,
+        tuple(tuple(tuple(int(v) for v in row) for row in matrix) for matrix in group.kpoint_rotations()),
+        bool(group.time_reversal),
+        True,
+        True,
+    )
+    whole = int(np.prod(dimensions))
+    reciprocal = 2.0 * np.pi * np.linalg.inv(lattice_vectors).T
+    if oblique_reciprocal_lattice(reciprocal):
+        fractions = np.array(
+            [[(i + shift[0]) / dimensions[0], (j + shift[1]) / dimensions[1], (k + shift[2]) / dimensions[2]]
+             for i in range(dimensions[0]) for j in range(dimensions[1]) for k in range(dimensions[2])],
+            dtype=np.float64,
+        )
+        whole = int(tie_shared_points(fractions @ reciprocal, np.full(whole, 1.0 / whole), lattice_vectors)[0].shape[0])
+    if wedge.count >= whole:
+        warnings.append(
+            f"Monkhorst_Pack_Shift: the k-point mesh of {what} is kept whole: the wedge of the magnetic group of the "
+            f"initial moments ({group.element_count} elements) holds {wedge.count} points, the whole mesh {whole} (the "
+            "points of the zone boundary that no element relates to their other images run as all of them without "
+            f"time reversal) ({MAGNETIC_KPOINT_WEDGE_ENV})"
+        )
+        return None
+    dropped = []
+    if on_grid.order < crystal.order:
+        dropped.append(
+            f"{crystal.order - on_grid.order} of the {crystal.order} operations of the space group have fractional "
+            "translations of no whole number of grid steps"
+        )
+    if stencil.order < on_grid.order:
+        dropped.append(
+            f"{on_grid.order - stencil.order} more do not map the finite-difference operators of the oblique grid "
+            "onto themselves"
+        )
+    if magnetic.order < candidates.order:
+        dropped.append(f"{candidates.order - magnetic.order} of the {candidates.order} operations with every "
+                       "translation of their rotations turn the initial moments" + (
+            "" if noncollinear else " or the spin axis z"))
+    if kept.order < magnetic.order:
+        dropped.append(f"{magnetic.order - kept.order} more do not map the k-point mesh onto itself")
+    if group.time_reversal:
+        body = (
+            f"the {group.element_count} operations of the space group and time reversal (the initial moments are "
+            "zero; the magnetization is averaged to zero)"
+        )
+    else:
+        body = (
+            f"the magnetic group of the initial moments, {group.element_count} operations of the space group, "
+            f"{group.antiunitary_count} of them with time reversal (k -> -R k)"
+        )
+    if group.translation_count > 1:
+        body += (
+            f" (averaged over its {group.translation_count} pure translations, then over one element of each of their "
+            f"{len(group.coset_indices)} cosets)"
+        )
+    warnings.append(
+        f"Monkhorst_Pack_Shift: the k-point mesh of {what} is reduced to the irreducible wedge of {body}, "
+        f"{wedge.count} of {whole} points, and the density and the magnetization are averaged over it"
+        + (" (" + "; ".join(dropped) + ")" if dropped else "")
+        + f" ({MAGNETIC_KPOINT_WEDGE_ENV}=off keeps the whole mesh)"
+    )
     return True, group
 
 
@@ -10248,6 +10696,8 @@ def summarize_translation(translation: ParsecInputTranslation) -> str:
         + (
             ""
             if problem.mixing.preconditioner == "none"
+            else ", LDOS preconditioner"
+            if problem.mixing.preconditioner == "ldos"
             else (
                 f", Kerker preconditioner q0={problem.mixing.kerker_wavevector:.4g} bohr^-1"
                 + (

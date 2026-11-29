@@ -272,10 +272,19 @@ class WireSlabDetectionTests(unittest.TestCase):
             self.assertIn("wire or slab", periodic_sector_refusal(problem, features=True))
         with mock.patch.dict(os.environ, _ON):
             self.assertIsNone(periodic_sector_refusal(problem, features=True))
-            # an MPI run or a folded mesh (features false) keeps the route of before
+            # a folded mesh (features false) keeps the route of before; the ranks of the MPI full-SCF runner take the
+            # sectors (since 2026-11-28; ranks)
             self.assertIn("wire or slab", periodic_sector_refusal(problem, features=False))
+            # collinear spin takes the sectors since 2026-11-28 (both channels with the guard), as an orthorhombic
+            # bulk cell does under PARSEC_GAMMA_SPIN_SECTORS=auto; off keeps the route of before
+            spin = replace(problem, scf=replace(problem.scf, spin_polarized=True))
+            self.assertIsNone(periodic_sector_refusal(spin, features=True))
+            self.assertIn("wire or slab", periodic_sector_refusal(spin, features=False))
+            with mock.patch.dict(os.environ, {"PARSEC_GAMMA_SPIN_SECTORS": "off"}):
+                self.assertIn("spin", periodic_sector_refusal(spin, features=True))
+            self.assertIsNone(periodic_sector_refusal(problem, ranks=True))
             for scf, reason in (
-                (replace(problem.scf, spin_polarized=True), "spin"),
+                (replace(problem.scf, spin_polarized=True, noncollinear=True), "spin"),
                 (replace(problem.scf, xc_functional="pbe0"), "hybrid"),
                 (replace(problem.scf, symmetrize_density=True), "Symmetrize_Charge_Density"),
             ):
@@ -458,7 +467,17 @@ class ObliqueFrameTests(unittest.TestCase):
         with mock.patch.dict(os.environ, _ON):
             self.assertIsNone(periodic_sector_refusal(problem, features=True))
             self.assertIn("oblique", periodic_sector_refusal(problem, features=False))
-            self.assertIn("spin", periodic_sector_refusal(replace(problem, scf=replace(problem.scf, spin_polarized=True)), features=True))
+            # collinear spin since 2026-11-28 (PARSEC_GAMMA_SPIN_SECTORS=auto; off: the route of before)
+            spin = replace(problem, scf=replace(problem.scf, spin_polarized=True))
+            self.assertIsNone(periodic_sector_refusal(spin, features=True))
+            self.assertIn("oblique", periodic_sector_refusal(spin, features=False))
+            with mock.patch.dict(os.environ, {"PARSEC_GAMMA_SPIN_SECTORS": "off"}):
+                self.assertIn("spin", periodic_sector_refusal(spin, features=True))
+            # the ranks of the MPI full-SCF runner (since 2026-11-28): the unpolarized native LDA or GGA alone
+            self.assertIsNone(periodic_sector_refusal(problem, ranks=True))
+            self.assertIn("spin", periodic_sector_refusal(spin, ranks=True))
+        with mock.patch.dict(os.environ, {_OBLIQUE: "off"}):
+            self.assertIn("oblique", periodic_sector_refusal(problem, ranks=True))
 
     def test_the_force_operations_of_the_frame_are_cartesian(self) -> None:
         # The operations of sectors detected in the frame act on the Cartesian atoms as R = S W S^-1 with
@@ -537,7 +556,9 @@ class ObliqueFrameTests(unittest.TestCase):
 
     def test_the_frame_only_where_the_route_takes_the_cell(self) -> None:
         # a tetragonal cell on the general grid of the Fortran-derived routines (diagonal lattice, unequal steps):
-        # the frame for an unpolarized run in one process, none for spin or an MPI context (the full grid of off)
+        # the frame for an unpolarized run in one process or on the ranks of the MPI runner and, since
+        # 2026-11-28, for collinear spin in one process; none for a hybrid on this general grid or for spin on
+        # the ranks (off: none)
         from types import SimpleNamespace
 
         from parsec_python.Grid.pbc import build_periodic_grid
@@ -557,8 +578,12 @@ class ObliqueFrameTests(unittest.TestCase):
         with mock.patch.dict(os.environ, _ON):
             self.assertIsNotNone(_symmetry_index_frame(grid, problem, None))
             spin = replace(problem, scf=replace(problem.scf, spin_polarized=True))
-            self.assertIsNone(_symmetry_index_frame(grid, spin, None))
-            self.assertIsNone(_symmetry_index_frame(grid, problem, SimpleNamespace(rank=0, root=0, size=2)))
+            self.assertIsNotNone(_symmetry_index_frame(grid, spin, None))
+            hybrid = replace(problem, scf=replace(problem.scf, xc_functional="pbe0"))
+            self.assertIsNone(_symmetry_index_frame(grid, hybrid, None))
+            # the ranks of the MPI full-SCF runner take the frame (since 2026-11-28), not for spin
+            self.assertIsNotNone(_symmetry_index_frame(grid, problem, SimpleNamespace(rank=0, root=0, size=2)))
+            self.assertIsNone(_symmetry_index_frame(grid, spin, SimpleNamespace(rank=0, root=0, size=2)))
         with mock.patch.dict(os.environ, {_OBLIQUE: "off"}):
             self.assertIsNone(_symmetry_index_frame(grid, problem, None))
 
@@ -710,7 +735,39 @@ class ObliqueFrameTests(unittest.TestCase):
         restart = _HCP_MG_FHI.replace("Atom_Types_Num:", "Restart_Run: .true.\nAtom_Types_Num:")
         self.assertTrue(any("Restart_Run" in item and "general grid" in item for item in features(restart)))
         spin = _HCP_MG_FHI.replace("Atom_Types_Num:", "Spin_Polarization: .true.\nAtom_Types_Num:")
-        self.assertTrue(any("spin" in item and "general grid" in item for item in features(spin)))
+        # a spin single point that the route of the frame takes keeps no entry of the general grid (since 2026-11-28;
+        # the spin entry of a periodic cell, here without the Gamma spin route, names it) from 2^21 grid points x states
+        # on (periodic_routes.GENERAL_GRID_SPIN_ENTRIES, here set to 0: this cell is far smaller); below it, its forces
+        # and the off value of PARSEC_OBLIQUE_SECTORS keep the entry
+        # (the package runs with PARSEC_OBLIQUE_SECTORS=off: acceleration/tests/__init__.py)
+        from parsec_python.acceleration.SCF import periodic_routes
+
+        def spin_named(text, environment):
+            return any("spin" in item and "general grid" in item for item in features(text, environment))
+
+        self.assertTrue(spin_named(spin, _ON))
+        with mock.patch.object(periodic_routes, "GENERAL_GRID_SPIN_ENTRIES", 0):
+            self.assertFalse(spin_named(spin, _ON))
+            self.assertTrue(spin_named(spin, {_OBLIQUE: "off"}))
+            spin_forces = spin.replace("Atom_Types_Num:", "Calculate_Force: .true.\nAtom_Types_Num:")
+            self.assertTrue(spin_named(spin_forces, _ON))
+        # TS of a single point: the accelerated driver from 2^20 grid points x states on (GENERAL_GRID_FEATURE_ENTRIES,
+        # here 0; the sectors of the frame from the floor of the cell on, which replaces that of
+        # PARSEC_GAMMA_TS_SECTORS=auto for such a cell, and the full grid of the driver below it); the reference solver
+        # below it, under PARSEC_GAMMA_TS_SECTORS=off and PARSEC_OBLIQUE_SECTORS=off, as before
+        ts = _HCP_MG_FHI.replace(
+            "Atom_Types_Num:", "Correlation_Type: pb\nVan_Der_Waals: .true.\nIgnore_Symmetry: .true.\nAtom_Types_Num:"
+        )
+
+        def ts_named(environment):
+            return any("Tkatchenko" in item for item in features(ts, environment))
+
+        self.assertTrue(ts_named(_ON))
+        with mock.patch.object(periodic_routes, "GENERAL_GRID_FEATURE_ENTRIES", 0):
+            self.assertFalse(ts_named(_ON))
+            self.assertFalse(ts_named({**_ON, "PARSEC_PERIODIC_SECTOR_FLOOR": "auto"}))
+            self.assertTrue(ts_named({**_ON, "PARSEC_GAMMA_TS_SECTORS": "off"}))
+            self.assertTrue(ts_named({_OBLIQUE: "off"}))
 
 
 _SLAB_INPUT = """\
@@ -744,6 +801,48 @@ def _input(folder: Path, text: str, files) -> Path:
     path = folder / "parsec.in"
     path.write_text(text, encoding="utf-8")
     return path
+
+
+class RunnerRankTests(unittest.TestCase):
+    """What the ranks of the MPI full-SCF runner take of oblique cells, slabs and wires (``ranks`` of
+    ``periodic_sector_refusal``, since 2026-11-28): the unpolarized native LDA or GGA alone, whatever the rules of one
+    process (``features``) admit."""
+
+    def test_the_ranks_take_the_unpolarized_native_functionals_alone(self) -> None:
+        from parsec_python.acceleration.driver import periodic_sector_refusal
+
+        a = 10.26
+        oblique = SinglePointInput(
+            atoms=[Atom("Si", (0.0, 0.0, 0.0)), Atom("Si", (a / 4, a / 4, a / 4))],
+            pseudopotentials={"Si": SpeciesPotential(path=DATA / "Si_POTRE.DAT", local_angular_momentum=0)},
+            grid=PeriodicGridSettings(spacing=0.6, expansion_order=8),
+            periodic_cell=PeriodicCell(np.array([[0.0, a / 2, a / 2], [a / 2, 0.0, a / 2], [a / 2, a / 2, 0.0]])),
+            scf=SCFSettings(number_of_states=8),
+        )
+        pair = [Atom("H", (0.0, 0.0, 0.7)), Atom("H", (0.0, 0.0, -0.7))]
+        cases = (("oblique", oblique), ("slab", _hydrogen_problem(2, pair)), ("wire", _hydrogen_problem(1, pair)))
+        with mock.patch.dict(os.environ, _ON):
+            for label, problem in cases:
+                with self.subTest(cell=label, case="unpolarized"):
+                    self.assertIsNone(periodic_sector_refusal(problem, ranks=True))
+                symbol = next(iter(problem.pseudopotentials))
+                variants = [
+                    ("spin", replace(problem, scf=replace(problem.scf, spin_polarized=True))),
+                    ("TS", replace(problem, scf=replace(problem.scf, van_der_waals=True))),
+                    ("LDA+U", replace(problem, pseudopotentials={
+                        symbol: replace(problem.pseudopotentials[symbol], hubbard_u=0.3)
+                    })),
+                ]
+                try:
+                    variants.append(
+                        ("libxc", replace(problem, scf=replace(problem.scf, xc_functional="libxc:lda_x+lda_c_pw")))
+                    )
+                except (TypeError, ValueError):  # (an input reader without libxc names)
+                    pass
+                for name, changed in variants:
+                    with self.subTest(cell=label, case=name):
+                        refusal = periodic_sector_refusal(changed, ranks=True)
+                        self.assertIsNotNone(refusal)
 
 
 @unittest.skipUnless(cupy_available(), "CUDA runtime is unavailable")

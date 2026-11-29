@@ -164,9 +164,11 @@ def run_self_consistent_soc(
     (:mod:`.soc_sectors`); ``auto`` (the default since 2026-11-21) is
     ``kramers`` where the whole-grid spinor basis reaches the floor of
     :func:`.soc_sectors.resolve_soc_sectors`, or where ``--symmetry on`` asks
-    for a reduction (``forced``), and the whole grid below it; under the
-    opt-in ``PARSEC_SOC_AUTO_FOURFOLD=auto`` it is ``fourfold`` (``kramers``
-    split by a four-fold operation about z) from a larger floor on.  ``note``
+    for a reduction (``forced``), and the whole grid below it; under
+    ``PARSEC_SOC_AUTO_FOURFOLD=auto`` (the default since 2026-11-28) it is
+    ``fourfold`` (``kramers`` split by a four-fold operation about z) from a
+    larger floor on for clusters of many states, and where the Kramers sector
+    would not fit the device.  ``note``
     receives a line that says which route the run takes and why.
     ``symmetry=False`` (``Ignore_Symmetry``, ``--symmetry off``) keeps the
     whole grid whatever the switch.
@@ -185,8 +187,12 @@ def run_self_consistent_soc(
     the atoms (the same numbers as made again).
     """
     from .soc_sectors import SWITCH, resolve_soc_sectors, soc_sectors_setting
+    from ..Eigensolvers.chebff_columns import generalized_ritz_routes_setting, generalized_ritz_setting
 
     sectors = soc_sectors_setting()
+    # the Rayleigh-Ritz of the eigensolver (PARSEC_KPOINT_GENERALIZED_RITZ and its routes), read before the SCF
+    generalized_ritz_setting()
+    generalized_ritz_routes_setting()
     requested = sectors
     if sectors == "auto":
         if not symmetry:

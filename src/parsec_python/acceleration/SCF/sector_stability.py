@@ -45,6 +45,10 @@ non-collinear k-point sectors does (:mod:`.noncollinear_stability`, ``PARSEC_NON
   does not fit beside the sectors in device memory go the guard's route of ``off``.
 * The NOTE of a continued state gives the moments of the atoms by label before and after, and says where they no
   longer follow the signs of the start polarizations of the labels (:func:`labelled_moments`).
+* With LDA+U (the opt-in spin sectors of ``PARSEC_LDAU_SPIN_SECTORS``) the occupation matrices of both channels follow
+  the potentials in the input of a step (:class:`CombinedSymmetry`, :class:`HubbardAverage`); no line search is made,
+  so an unstable state is not continued, and the response to the perturbations that keep the group is measured as
+  well (:class:`WithinSymmetry`, reported in the NOTE).
 
 ``off`` (the default): tests 1 and 3 send the run to the full grid and the note keeps a doublet, bit for bit as
 before.  The driver side is :meth:`parsec_python.acceleration.driver._SpinSectorFallback.run`.
@@ -167,6 +171,109 @@ class OrbitSymmetry:
         return combined - self.symmetric(combined)
 
 
+class HubbardAverage:
+    """The average over the group of :class:`OrbitSymmetry` (the row maps of its generators) of the LDA+U occupation
+    matrices ``(channels, atoms, 5, 5)`` of the atoms of ``projectors`` (``HubbardProjectors``).
+
+    A generator moves the projector columns of an atom ``a`` onto those of an atom ``b``, ``P_g phi_a = phi_b D``
+    (``D`` the 5 x 5 least-squares solution on the columns of ``b``, orthogonal for an operation of the atoms), and an
+    occupation matrix with it, ``N_b <- D N_a D^T``; the average over the generated group is the limit of repeated
+    averages over the generators and the identity (the fixed points are the invariant matrices)."""
+
+    #: The largest deviation of a ``D`` from an orthogonal matrix (else the operation does not carry the projectors).
+    TOLERANCE = 1.0e-6
+
+    def __init__(self, projectors, generators, *, iterations: int = 500, tolerance: float = 1.0e-13) -> None:
+        import scipy.sparse as sp
+
+        from parsec_python.Hamiltonian.hubbard import HUBBARD_ORBITALS
+
+        columns = sp.csc_matrix(projectors.projectors)
+        atoms = int(projectors.atom_count)
+        size = HUBBARD_ORBITALS
+        gram = (columns.T @ columns).toarray()
+        self.atoms = atoms
+        self.maps = []
+        for rows in generators:
+            rows = np.asarray(rows, dtype=np.int64).reshape(-1)
+            moved = sp.csc_matrix((columns.data, rows[columns.indices], columns.indptr), shape=columns.shape)
+            overlaps = (columns.T @ moved).toarray()
+            images = np.empty(atoms, dtype=np.int64)
+            matrices = np.empty((atoms, size, size))
+            for a in range(atoms):
+                block = overlaps[:, size * a:size * (a + 1)]
+                weights = [float(np.linalg.norm(block[size * b:size * (b + 1)])) for b in range(atoms)]
+                b = int(np.argmax(weights))
+                local = gram[size * b:size * (b + 1), size * b:size * (b + 1)]
+                matrix = np.linalg.solve(local, block[size * b:size * (b + 1)])
+                if float(np.max(np.abs(matrix.T @ matrix - np.eye(size)))) > self.TOLERANCE:
+                    raise ValueError("an operation of the group does not carry the LDA+U projectors onto each other")
+                images[a] = b
+                matrices[a] = matrix
+            self.maps.append((images, matrices))
+        self.iterations = int(iterations)
+        self.tolerance = float(tolerance)
+
+    def _moved(self, matrices, images, rotations):
+        moved = np.empty_like(matrices)
+        moved[:, images] = np.einsum("amk,cakl,anl->camn", rotations, matrices, rotations)
+        return moved
+
+    def symmetric(self, matrices) -> np.ndarray:
+        values = np.asarray(matrices, dtype=np.float64)
+        if not self.maps:
+            return values.copy()
+        for _ in range(self.iterations):
+            total = values.copy()
+            for images, rotations in self.maps:
+                total += self._moved(values, images, rotations)
+            updated = total / (1 + len(self.maps))
+            change = float(np.max(np.abs(updated - values), initial=0.0))
+            values = updated
+            if change <= self.tolerance:
+                break
+        return values
+
+
+class CombinedSymmetry:
+    """:class:`OrbitSymmetry` of the channel potentials followed by :class:`HubbardAverage` of the occupation matrices
+    of both channels, on one array (the input of a step with LDA+U, :class:`FullGridSpinStep`)."""
+
+    def __init__(self, orbit: OrbitSymmetry, average: HubbardAverage) -> None:
+        self.orbit = orbit
+        self.average = average
+        self.size = orbit.size
+        self.orbits = orbit.orbits
+        self.generators = orbit.generators
+
+    def symmetric(self, combined: np.ndarray) -> np.ndarray:
+        values = np.asarray(combined, dtype=np.float64).reshape(-1)
+        cut = self.orbit.channels * self.size
+        matrices = values[cut:].reshape(self.orbit.channels, self.average.atoms, 5, 5)
+        return np.concatenate([self.orbit.symmetric(values[:cut]), self.average.symmetric(matrices).reshape(-1)])
+
+    def breaking(self, combined: np.ndarray) -> np.ndarray:
+        combined = np.asarray(combined, dtype=np.float64).reshape(-1)
+        return combined - self.symmetric(combined)
+
+
+class WithinSymmetry:
+    """The perturbations that keep the group of ``symmetry`` (its symmetric part) as the space of
+    :func:`response_stability`: a state that is a saddle within the symmetry it keeps (an order of the moments that
+    the operations allow, the collapse of an order) shows there."""
+
+    def __init__(self, symmetry) -> None:
+        self.inner = symmetry
+        self.orbits = symmetry.orbits
+        self.generators = symmetry.generators
+
+    def symmetric(self, combined: np.ndarray) -> np.ndarray:
+        return np.asarray(combined, dtype=np.float64).reshape(-1).copy()
+
+    def breaking(self, combined: np.ndarray) -> np.ndarray:
+        return self.inner.symmetric(combined)
+
+
 @dataclass
 class SpinStabilityReport:
     """What :func:`response_stability` found: ``largest`` the largest real part of the Ritz values of the response
@@ -222,6 +329,23 @@ def first_direction(symmetry: OrbitSymmetry, densities, seed: int = SEED) -> np.
         common = rng.standard_normal(moment.size) * np.abs(moment)
         field = field + np.concatenate([common, -common])
     return symmetry.breaking(field)
+
+
+def within_direction(symmetry: OrbitSymmetry, densities, seed: int = SEED + 1) -> np.ndarray:
+    """The symmetric part of the seeded field of :func:`first_direction` (a perturbation that keeps the group), the
+    common shift of the channel potentials taken out."""
+
+    densities = [np.asarray(item, dtype=np.float64).reshape(-1) for item in densities]
+    scale = max(max(float(np.max(np.abs(item), initial=0.0)) for item in densities), 1.0e-30)
+    rng = np.random.default_rng(seed)
+    noise = rng.standard_normal((len(densities), densities[0].size))
+    field = np.concatenate([noise[index] * densities[index] / scale for index in range(len(densities))])
+    if len(densities) == 2:
+        moment = (densities[0] - densities[1]) / scale
+        common = rng.standard_normal(moment.size) * np.abs(moment)
+        field = field + np.concatenate([common, -common])
+    field = symmetry.symmetric(field)
+    return field - float(np.mean(field))
 
 
 def response_stability(output, base: np.ndarray, symmetry: OrbitSymmetry, start: np.ndarray, *,
@@ -481,6 +605,25 @@ class FullGridSpinStep:
         self.temperature = float(self.settings.fermi_temperature_kelvin)
         self._centre = None
         self.last = None
+        # LDA+U (the opt-in spin sectors of PARSEC_LDAU_SPIN_SECTORS): the occupation matrices of both channels
+        # ``(2, atoms, 5, 5)`` follow the channel potentials in the input and the output of a step, as the loop takes
+        # the term of an iteration from the orbitals of the one before (calcden.f90z)
+        self.points = int(system.grid.size)
+        self.hubbard = getattr(system, "hubbard", None)
+        self.hubbard_device = getattr(system, "hubbard_device", None)
+        if self.hubbard is not None and self.hubbard_device is None:
+            raise NotImplementedError("LDA+U on a full grid whose device Hamiltonians do not hold the term")
+
+    def hubbard_terms(self, combined):
+        """The LDA+U terms (``HubbardTerms``) of the occupation matrices in ``combined`` (``None`` without LDA+U)."""
+
+        if self.hubbard is None:
+            return None
+        from parsec_python.Hamiltonian.hubbard import HUBBARD_ORBITALS, hubbard_terms
+
+        matrices = np.asarray(combined, dtype=np.float64).reshape(-1)[2 * self.points:]
+        matrices = matrices.reshape(2, -1, HUBBARD_ORBITALS, HUBBARD_ORBITALS)
+        return hubbard_terms(self.hubbard, [matrices[0], matrices[1]])
 
     def _channel_solver(self, spin: int):
         """The persistent eigensolver of channel ``spin`` (made here before its first solve)."""
@@ -497,14 +640,22 @@ class FullGridSpinStep:
             )
         return channel.solver
 
-    def _operator(self, potential):
-        bound = self.system.hamiltonian(np.asarray(potential, dtype=np.float64))
+    def _operator(self, potential, spin: int = 0, terms=None):
+        if self.hubbard is None:
+            bound = self.system.hamiltonian(np.asarray(potential, dtype=np.float64))
+        else:
+            from parsec_python.Hamiltonian.hubbard import hubbard_operator
+
+            bound = self.system.hamiltonian(
+                np.asarray(potential, dtype=np.float64), hubbard_operator(self.hubbard, terms, spin)
+            )
         factory = getattr(bound, "as_eigensolver_operator", bound.as_linear_operator)
         return factory()
 
-    def take_orbitals(self, orbitals, potentials, seed: int = SEED) -> None:
+    def take_orbitals(self, orbitals, potentials, seed: int = SEED, terms=None) -> None:
         """The orbitals of the sectors on the full grid (``orbitals``: one host or device ``(n, states)`` array per
-        channel) as the states of each channel's eigensolver at the potentials of the sectors (``potentials``)."""
+        channel) as the states of each channel's eigensolver at the potentials of the sectors (``potentials``; with
+        LDA+U the terms ``terms`` of the sectors' occupation matrices)."""
 
         from ..backends.cupy import require_cupy
         from ..Eigensolvers.eigval import CuPyEigvalDeviceState
@@ -524,7 +675,7 @@ class FullGridSpinStep:
                 block[:, count:] = cp.asarray(rng.standard_normal((given.shape[0], working - count)))
             del given
             block, _ = cp.linalg.qr(block)
-            operator = self._operator(potentials[spin])
+            operator = self._operator(potentials[spin], spin, terms)
             projected = block.T @ operator.apply(block)
             values, rotation = cp.linalg.eigh(0.5 * (projected + projected.T))
             block = cp.asfortranarray(block @ rotation)
@@ -618,12 +769,14 @@ class FullGridSpinStep:
         from parsec_python.Energy import spin_total_energy
         from parsec_python.SCF.spin_polarized import _spin_occupations
 
-        combined = np.asarray(combined, dtype=np.float64).reshape(2, -1)
+        given = np.asarray(combined, dtype=np.float64).reshape(-1)
+        terms = self.hubbard_terms(given)
+        combined = given[: 2 * self.points].reshape(2, -1)
         levels = []
         vectors = []
         for spin in range(2):
             solver = self._channel_solver(spin)
-            operator = self._operator(combined[spin])
+            operator = self._operator(combined[spin], spin, terms)
             solution = None
             for _ in range(int(passes)):
                 solution = self.solvers[spin](operator, self.states, settings=self.eigval_settings,
@@ -648,7 +801,16 @@ class FullGridSpinStep:
         hartree = self.system.solve_hartree(densities[0] + densities[1], initial_potential=self.hartree_potential)
         xc = self.system.evaluate_spin_xc(densities[0], densities[1])
         outputs = [self.ionic_potential + hartree.potential + xc.potentials[spin] for spin in range(2)]
+        if self.hubbard is not None:
+            # (the occupation matrices of the orbitals of this step: the term of the next)
+            outputs += [
+                np.asarray(self.hubbard_device.occupation_matrices(vectors[spin], occupations[spin]),
+                           dtype=np.float64).reshape(-1)
+                for spin in range(2)
+            ]
         free = None
+        if energy and self.hubbard is not None:
+            raise NotImplementedError("the free energy of one SCF step with LDA+U")
         if energy:
             energies = spin_total_energy(
                 levels, occupations, densities, [combined[0], combined[1]], self.ionic_potential, hartree.potential,
@@ -673,6 +835,8 @@ class StabilityOutcome:
     states: tuple | None = None
     seconds: float = 0.0
     setup: float = 0.0
+    # (with LDA+U: the response to the perturbations that keep the group, :class:`WithinSymmetry`)
+    within: SpinStabilityReport | None = None
 
     @property
     def continues(self) -> bool:
@@ -680,27 +844,42 @@ class StabilityOutcome:
 
 
 def test_sector_state(step: FullGridSpinStep, symmetry: OrbitSymmetry, centre, densities, orbitals, levels,
-                      fermi_level: float, labels=None) -> StabilityOutcome:
+                      fermi_level: float, labels=None, *, search: bool = True, hubbard=None) -> StabilityOutcome:
     """The stability test of the converged state of the sectors (the module text) with ``step`` on the full grid:
     ``centre`` the input ``(V_up, V_down)`` of the last step of the sectors, ``densities`` their channel densities,
     ``orbitals`` and ``levels`` their orbitals (full grid) and levels per channel, ``labels()`` the nearest atom of
-    every grid point and the number of atoms (the partition of the flip patterns; ``None``: no patterns)."""
+    every grid point and the number of atoms (the partition of the flip patterns; ``None``: no patterns).  ``search``
+    false: no line search of an unstable state.
+
+    ``hubbard``: the occupation matrices ``(2, atoms, 5, 5)`` of the sectors' last step with LDA+U (``symmetry`` a
+    :class:`CombinedSymmetry`): they follow the potentials in the input of the steps, no line search is made, and the
+    response to the perturbations that keep the group is measured too (:class:`WithinSymmetry`, ``outcome.within``)."""
 
     started = time.perf_counter()
-    base = symmetry.symmetric(np.concatenate([np.asarray(item, dtype=np.float64).reshape(-1) for item in centre]))
-    pair = base.reshape(2, -1)
-    step.take_orbitals(orbitals, pair)
+    parts = [np.asarray(item, dtype=np.float64).reshape(-1) for item in centre]
+    if hubbard is not None:
+        parts.append(np.asarray(hubbard, dtype=np.float64).reshape(-1))
+        search = False
+    base = symmetry.symmetric(np.concatenate(parts))
+    points = step.points if hubbard is not None else base.size // 2
+    pair = base[: 2 * points].reshape(2, -1)
+    step.take_orbitals(orbitals, pair, terms=step.hubbard_terms(base) if hubbard is not None else None)
     del orbitals
-    reference = step(base, CENTRE_PASSES)[0]
-    found, _, _ = step.last
     window = float(fermi_level) + 3.0e-2
-    deviation = 0.0
-    for given, now in zip(levels, found):
-        given = np.sort(np.asarray(given, dtype=np.float64))
-        now = np.sort(np.asarray(now, dtype=np.float64))
-        count = min(given.size, now.size)
-        shown = given[:count] <= window
-        deviation = max(deviation, float(np.max(np.abs(given[:count] - now[:count])[shown], initial=0.0)))
+
+    def deviation_now():
+        found, _, _ = step.last
+        largest = 0.0
+        for given, now in zip(levels, found):
+            given = np.sort(np.asarray(given, dtype=np.float64))
+            now = np.sort(np.asarray(now, dtype=np.float64))
+            count = min(given.size, now.size)
+            shown = given[:count] <= window
+            largest = max(largest, float(np.max(np.abs(given[:count] - now[:count])[shown], initial=0.0)))
+        return largest
+
+    reference = step(base, CENTRE_PASSES)[0]
+    deviation = deviation_now()
     step.keep_centre()
     setup = time.perf_counter() - started
 
@@ -708,10 +887,19 @@ def test_sector_state(step: FullGridSpinStep, symmetry: OrbitSymmetry, centre, d
         step.restore()
         return step(probe, PASSES)[0]
 
-    report = response_stability(output, base, symmetry, first_direction(symmetry, densities), reference=reference)
+    extra = base.size - 2 * points
+    start = first_direction(symmetry.orbit if hubbard is not None else symmetry, densities)
+    if extra:
+        start = np.concatenate([start, np.zeros(extra)])
+    report = response_stability(output, base, symmetry, start, reference=reference)
     report.centre_deviation = deviation
     outcome = StabilityOutcome(report=report, setup=setup)
-    if report.unstable and report.vector is not None:
+    if hubbard is not None:
+        # (the response within the symmetry of the sectors: the seeded field of the first direction kept symmetric)
+        within = within_direction(symmetry.orbit, densities)
+        within = np.concatenate([within, np.zeros(extra)])
+        outcome.within = response_stability(output, base, WithinSymmetry(symmetry), within, reference=reference)
+    if search and report.unstable and report.vector is not None:
         direction = np.asarray(report.vector, dtype=np.float64)
 
         def free_energy(shift):

@@ -24,7 +24,9 @@ repository, so that the matrix can be run unchanged on any later tree.  Groups:
     46012d489, its multicollinear frame: O2 from canted moments off and on grid points and under
     ``PARSEC_GGA_NUCLEAR_GRADIENT=on``, B2 from canted moments, the H3 triangle in its 120-degree state, the Au pair;
     added after 233d98a0a, the Au pair under the default, which takes that frame for collinear moments with
-    spin-orbit coupling).  The force
+    spin-orbit coupling); PBE0 and SCAN of diamond in its primitive cell in the sectors of the frame of its grid
+    indices (added after e4ef47d5c); added after e4ef47d5c, O2 and the NO radical with the spin CA-LDA of a
+    cluster, which the device evaluates since then (``PARSEC_DEVICE_SPIN_XC_CLUSTERS``).  The force
     compared is the total before its net part was removed (``forces_total + forces_net / N``), the derivative of the
     energy.  ``dgrid`` is the distance of the atom from the nearest grid point where the archive holds the grid.
 ``mpi``
@@ -33,7 +35,9 @@ repository, so that the matrix can be run unchanged on any later tree.  Groups:
     a Gamma-point hybrid, ``--mpi`` of the command line for a k-point mesh (and, added after 7e1b4e080, for a
     non-collinear cell against the sectors of its magnetic group in one process, with CA and, added after 2bd841307,
     with PBE, and after 46012d489 in the multicollinear frame; after 233d98a0a the Au pair under the default without
-    sectors, the frame the ranks agree on).  Rank 0 then runs the same input in
+    sectors, the frame the ranks agree on; after e4ef47d5c the forces of spin-orbit and non-collinear cells on the
+    k-point pools on both routine sets, the double-group sectors of their k-points, LDA+U with a mesh and at Gamma, and
+    on the runner oblique cells, slabs and a wire in their sectors).  Rank 0 then runs the same input in
     one process and compares: energies within 1e-8 Ry, forces within 1e-7 Ry/bohr.
 ``symmetry``
     The default route against the same input without symmetry: ``--symmetry off`` with
@@ -231,6 +235,8 @@ ALL_OFF = {
     # after 233d98a0a: the bias of dexx at the orbitals of its operator, the stability test of a spin-symmetric state
     "PARSEC_FOCK_DEXX_FLOOR": "off",
     "PARSEC_FOCK_SPIN_STABILITY": "off",
+    # after e4ef47d5c: the same test on meshes of several k-points
+    "PARSEC_FOCK_SPIN_STABILITY_MESH": "off",
     # defaults changed after b72375f60: the continuous Perdew-Zunger correlation, the exact quadrature of the KB
     # denominators, the Hartree potential of a slab with forces
     "PARSEC_CA_CONTINUITY": "off",
@@ -256,6 +262,12 @@ ALL_OFF = {
     "PARSEC_OBLIQUE_SECTORS": "off",
     # after a6401263f: the starting later-SCF degree back where a loop stalls after lowering it
     "PARSEC_FILTER_DEGREE_STALL": "off",
+    # after e4ef47d5c: the degree of each column of the later-SCF filter from its Ritz value
+    "PARSEC_FILTER_DEGREE_PLAN": "split",
+    # after e4ef47d5c: the converged columns of a converged first solve (band k-points) kept as they are
+    "PARSEC_FIRST_SOLVE_LOCKING": "off",
+    # after e4ef47d5c: the later filter of the k-point solvers with the columns of every degree in the same launches
+    "PARSEC_KPOINT_FILTER_MERGE": "off",
     # after a6401263f: the local potential and the projectors Fourier-filtered to the grid
     "PARSEC_LOCAL_FILTER": "off",
     # after a6401263f: the k-point sectors of meta-GGA loops (off: one task per k-point)
@@ -270,6 +282,10 @@ ALL_OFF = {
     # after 308edad4e: the weighted sectors of the meta-GGA of a Gamma-point cell, and its floor of 2^24 entries
     "PARSEC_ORBITAL_GROUP_META_GGA_CELL": "off",
     "PARSEC_GAMMA_META_GGA_FLOOR": "former",
+    # after e4ef47d5c: the weighted sectors of the hybrid of a Gamma-point cell
+    "PARSEC_ORBITAL_GROUP_HYBRID_CELL": "off",
+    # after e4ef47d5c: every weighted sector through the coset images of its states in the exchange (off: the self form)
+    "PARSEC_WEIGHTED_EXCHANGE_IMAGES": "off",
     # after 308edad4e: the forces, relaxations and dynamics of self-consistent spin-orbit clusters on the device
     # (off: the reference solver)
     "PARSEC_SOC_DEVICE_FORCES": "off",
@@ -280,8 +296,12 @@ ALL_OFF = {
     "PARSEC_DOMAIN_SHELL_SHIFT": "first",
     # after 308edad4e: the double-group sectors of the k-points of a spin-orbit loop
     "PARSEC_SOC_KPOINT_SECTORS": "off",
-    # after 308edad4e: the double-group sectors of the k-points of a spin-polarized spin-orbit loop (opt-in on)
+    # after 308edad4e: the double-group sectors of the k-points of a spin-polarized spin-orbit loop (opt-in on; after
+    # e4ef47d5c auto by default: the operations its spin densities are averaged over)
     "PARSEC_SOC_SPIN_KPOINT_SECTORS": "off",
+    # after e4ef47d5c: the wedge of the magnetic group of the moments of non-collinear and spin-polarized spin-orbit
+    # meshes (off: the whole mesh)
+    "PARSEC_MAGNETIC_KPOINT_WEDGE": "off",
     # after 308edad4e: the weighted sectors of a cluster's hybrid (off: the abelian group)
     "PARSEC_ORBITAL_GROUP_HYBRID": "off",
     # after 308edad4e: the k-point sectors of one process with several GPUs in worker processes (off: the threads, the
@@ -293,8 +313,8 @@ ALL_OFF = {
     # after 7e1b4e080: the exact gradient of the superposed atomic densities in the density gradient of the gradient
     # functionals (opt-in auto and on)
     "PARSEC_GGA_NUCLEAR_GRADIENT": "off",
-    # after 7e1b4e080: the sectors of the magnetic group of the moments of a non-collinear k-point loop (opt-in auto
-    # and on)
+    # after 7e1b4e080: the sectors of the magnetic group of the moments of a non-collinear k-point loop (auto, opt-in
+    # then and the default above its floors after e4ef47d5c; on)
     "PARSEC_NONCOLLINEAR_KPOINT_SECTORS": "off",
     # after 2bd841307: the stability test of the state of such a loop in sectors in place of tests 1 and 3 of its guard
     "PARSEC_NONCOLLINEAR_SECTOR_STABILITY": "off",
@@ -315,11 +335,81 @@ ALL_OFF = {
     # after 233d98a0a: the spin-flip route of antiparallel starts of two labels from the iteration where the two
     # solved channels are images of each other (late, the default since then)
     "PARSEC_SPIN_FLIP_SYMMETRY": "off",
+    # after e4ef47d5c: periodic Pulay steps and an adaptive depth of the Anderson mixer, a mixing parameter of the
+    # magnetization and of the rotation of a non-collinear field, that parameter from a stall on (all opt-in)
+    "PARSEC_ANDERSON_PERIOD": "off",
+    "PARSEC_ANDERSON_DEPTH": "off",
+    "PARSEC_MAGNETIZATION_MIXING": "off",
+    "PARSEC_MAGNETIZATION_ROTATION_MIXING": "off",
+    "PARSEC_MIXING_STALL": "off",
+    # after e4ef47d5c: hybrids and meta-GGAs of oblique cells, slabs and wires in the Gamma sectors
+    "PARSEC_OBLIQUE_SLAB_HYBRID_SECTORS": "off",
+    "PARSEC_OBLIQUE_SLAB_META_GGA_SECTORS": "off",
+    # after e4ef47d5c: the width of the LDOS and the device of the step of Mixing_Preconditioner: ldos (opt-in; the
+    # defaults here: inert without that keyword)
+    "PARSEC_LDOS_TEMPERATURE": "auto",
+    "PARSEC_LDOS_DEVICE": "auto",
+    # after e4ef47d5c: the units of the irreducible representations of a large cluster on one GPU (auto, the default
+    # since then), and the fourfold split of the Kramers sector of a spin-orbit cluster of many states or one the
+    # Kramers sector would not fit (auto, the default since then; off: kramers at every size)
+    "PARSEC_ORBITAL_IRREPS": "off",
+    "PARSEC_SOC_AUTO_FOURFOLD": "off",
+    # after e4ef47d5c: the stability test of the state of a collinear spin run on the full grid (opt-in auto)
+    "PARSEC_SPIN_FULL_GRID_STABILITY": "off",
+    # after e4ef47d5c: the local moments held at the signs of the start polarizations in the first iterations of a
+    # collinear spin loop (opt-in auto)
+    "PARSEC_SPIN_CONSTRAINED_START": "off",
+    # after e4ef47d5c: the generalized Rayleigh-Ritz of the k-point solver of one device and of the rows route of the
+    # pools (block: on the block route of the pools alone, as before)
+    "PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES": "block",
+    # defaults changed after e4ef47d5c: the generalized Rayleigh-Ritz of the CHEBFF first solve of a basis on one
+    # device (0: the QR in every cycle)
+    "PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ": "0",
+    # after e4ef47d5c: the test of the converged state of a loop of the late spin-flip route
+    "PARSEC_SPIN_FLIP_LATE_CHECK": "off",
+    # after e4ef47d5c: the band k-points of a chunk whose subspaces do not fit the host memory solved in parts
+    "PARSEC_BAND_HOST_CHECK": "off",
+    # after e4ef47d5c: the spinors of an MPI run on the k-point pools (off: the row-distributed solver; inert in one
+    # process)
+    "PARSEC_MPI_SPINOR_POOLS": "off",
+    # after e4ef47d5c: the pseudo-atomic first subspace of CHEBFF (random first vectors under off)
+    "PARSEC_ATOMIC_START": "off",
+    # after e4ef47d5c: the interpolated pair densities of the exchange (ISDF; opt-in, off is the default)
+    "PARSEC_FOCK_ISDF": "off",
+    # after e4ef47d5c: the spin CA-LDA of a cluster on the device (off: NumPy on the host, as before), and the device
+    # meta-GGA on the orbits of a cluster's commuting signed permutations (off: the host functional, as before)
+    "PARSEC_DEVICE_SPIN_XC_CLUSTERS": "off",
+    "PARSEC_DEVICE_META_GGA_ORBITS": "off",
+    # after e4ef47d5c: run_spin_scf from the start of the collinear k-point loop (off: PARSEC 1.5's start, whose
+    # channels add up to twice the starting density)
+    "PARSEC_SPIN_SCF_START": "off",
+    # after e4ef47d5c: the CHEBDAV first solve of a spin loop on the driver's full grid converged to the k-point
+    # solver's test (off: the first solve as it comes)
+    "PARSEC_SPIN_FIRST_SOLVE": "off",
+    # after e4ef47d5c: the residual test of the spin loops that test one norm of the joined channels (max: PARSEC 1.5's
+    # larger channel; joined is the default)
+    "PARSEC_SPIN_SRE_TEST": "joined",
 }
 NO_SYMMETRY_ENV = {"PARSEC_PERIODIC_SYMMETRY": "off", "PARSEC_KPOINT_SECTORS": "off"}
+#: The sectors of an oblique cell for a hybrid at any size (its forces: PARSEC_GAMMA_HYBRID_SECTOR_FORCES=sectors) and
+#: for a meta-GGA (the floors off), the cases added after e4ef47d5c
+OBLIQUE_HYBRID_SECTORS = {"PARSEC_PERIODIC_SECTOR_FLOOR": "off", "PARSEC_GAMMA_HYBRID_SECTOR_FORCES": "sectors"}
+OBLIQUE_META_GGA_SECTORS = {"PARSEC_PERIODIC_SECTOR_FLOOR": "off", "PARSEC_GAMMA_META_GGA_FLOOR": "0"}
+#: The Fock-loop stop of those hybrid cases
+EXX_TIGHT = "Exx_Tolerance: 1e-10 Ry\n"
 #: The cases of the gradient averaged over the group of the lattice of an oblique grid (added after 233d98a0a)
 SYMMETRIC_GRADIENT = {"PARSEC_SYMMETRIC_GRADIENT": "on"}
 NO_SYMMETRY_ARGS = ("--symmetry", "off")
+#: The atomic start of PARSEC_ATOMIC_START=auto on every basis it fills (added after d1f10a8a0): the cases of the
+#: matrix lie below its size floor, so that without this no default run would start from it.
+ANY_SIZE_START = {"PARSEC_ATOMIC_START_MIN_SIZE": "0"}
+
+
+def with_start(structure):
+    """``structure`` with :data:`ANY_SIZE_START` on all its runs."""
+
+    structure.env = {**structure.env, **ANY_SIZE_START}
+    return structure
 
 # ---------------------------------------------------------------------------------------------------------------
 # Species: (file in the repository, file name in the run folder, block of the input)
@@ -352,6 +442,8 @@ PP_FILES = {
     "Cs_POTRE": "src/parsec_python/tests/data/spin_ca_C_POTRE.DAT",
     "Ns_POTRE": "src/parsec_python/tests/data/spin_ca_N_POTRE.DAT",
     "Os_POTRE": "src/parsec_python/tests/data/spin_ca_O_POTRE.DAT",
+    "Mn_POTRE": "src/parsec_python/tests/data/spin_pbe_Mn_POTRE.DAT",
+    "Fe_POTRE": "src/parsec_python/tests/data/spin_pbe_Fe_POTRE.DAT",
 }
 
 
@@ -402,6 +494,8 @@ SPECIES = {
     "Cs_POTRE": ("C_POTRE.DAT", _potre("C", "d")),
     "Ns_POTRE": ("N_POTRE.DAT", _potre("N", "d")),
     "Os_POTRE": ("O_POTRE.DAT", _potre("O", "p")),
+    "Mn_POTRE": ("Mn_POTRE.DAT", _potre("Mn", "s")),
+    "Fe_POTRE": ("Fe_POTRE.DAT", _potre("Fe", "s")),
 }
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -617,8 +711,9 @@ def c7n(name, *, fortran=False, mesh=None, criterion=1.0e-10, forces=True, move=
     return Structure(name, text, positions, ("Ns_POTRE", "Cs_POTRE"), vectors, 3)
 
 
-def ag4(name, *, fortran=False, u=False, move=(0.05, 0.05, 0.05), criterion=1.0e-10, forces=True):
-    """fcc Ag (four atoms, local s: p and d projectors), every site on a grid point of h = a/16; atom 0 moved."""
+def ag4(name, *, fortran=False, u=False, move=(0.05, 0.05, 0.05), criterion=1.0e-10, forces=True, mesh=None):
+    """fcc Ag (four atoms, local s: p and d projectors), every site on a grid point of h = a/16; atom 0 moved;
+    ``mesh``: a Monkhorst-Pack mesh (Gamma alone by default)."""
 
     positions = FCC * A_AG + 0.5 * A_AG / 16
     positions[0] += np.asarray(move, dtype=float)
@@ -629,6 +724,7 @@ def ag4(name, *, fortran=False, u=False, move=(0.05, 0.05, 0.05), criterion=1.0e
         return (
             cell_head(vectors, A_AG / 16, fortran=fortran)
             + scf_block("ca", 36, criterion=criterion, diag=criterion / 10, forces=forces)
+            + (mesh_text(mesh) if mesh is not None else "")
             + atom_blocks([("Ag_POTRE", p, block)])
         )
 
@@ -652,8 +748,9 @@ def mgo8(name, *, fortran=False):
     return Structure(name, text, positions, ("Mg_FHI", "O_FHI"), vectors, 3)
 
 
-def primitive_c2(name, mesh, *, move=0.03, criterion=1.0e-9):
-    """Diamond in its primitive fcc cell (C POTRE, PBE), atom 1 moved along [111] (C3v), h about 0.25."""
+def primitive_c2(name, mesh, *, move=0.03, criterion=1.0e-9, xc="pbe", extra=""):
+    """Diamond in its primitive fcc cell (C POTRE, PBE or ``xc``), atom 1 moved along [111] (C3v), h about 0.25;
+    ``extra`` lines of the SCF block."""
 
     half = 0.5 * A_C
     vectors = np.array([[0.0, half, half], [half, 0.0, half], [half, half, 0.0]])
@@ -664,7 +761,7 @@ def primitive_c2(name, mesh, *, move=0.03, criterion=1.0e-9):
     def text(p):
         return (
             cell_head(vectors, 0.25, fortran=False)
-            + scf_block("pbe", 8, criterion=criterion, diag=criterion / 10)
+            + scf_block(xc, 8, criterion=criterion, diag=criterion / 10, extra=extra)
             + kpoints + atom_blocks([("C_POTRE", p, "")])
         )
 
@@ -910,8 +1007,9 @@ def ge5_soc(name, *, criterion=1.0e-10, env=None):
 
 def au20_soc(name, *, criterion=1.0e-9):
     """The Au20 tetrahedron (Td, the group D2 of its axes on the grid) with self-consistent spin-orbit coupling, forces
-    (h = 0.4 bohr, 16 bohr sphere, 236 states).  Added after 308edad4e: the base structure in the Kramers sector of
-    PARSEC_SOC_SECTORS=auto, the moved atom leaves no two-fold operation (the whole grid)."""
+    (h = 0.4 bohr, 16 bohr sphere, 236 states).  Added after 308edad4e: the base structure in the sectors of
+    PARSEC_SOC_SECTORS=auto (the Kramers sector, split by S4z under PARSEC_SOC_AUTO_FOURFOLD=auto after e4ef47d5c), the
+    moved atom leaves no two-fold operation (the whole grid)."""
 
     unit = 2.88 / 2 ** 0.5 / 0.529177 * 0.98
     found = []
@@ -1243,7 +1341,7 @@ def au2_gga(name, *, xc="pbe", cluster=False):
     return Structure(name, text, positions, ("Au_POTRE",), vectors, 3)
 
 
-def o2_broken(name, *, criterion=1.0e-10):
+def o2_broken(name, *, criterion=1.0e-10, max_iter=400):
     """O2 (O FHI, PBE, spin) from opposite starting polarizations of its two atoms (labels O_a and O_b)."""
 
     positions = np.array([[0.0, 0.0, -1.15], [0.02, -0.01, 1.17]])
@@ -1251,12 +1349,32 @@ def o2_broken(name, *, criterion=1.0e-10):
     def text(p):
         return (
             cluster_head(9.0, 0.23)
-            + scf_block("pbe", 10, criterion=criterion, diag=criterion / 10, extra="Spin_Polarization: .true.\n")
+            + scf_block("pbe", 10, criterion=criterion, diag=criterion / 10, max_iter=max_iter,
+                        extra="Spin_Polarization: .true.\n")
             + atom_blocks([("Oa_FHI", p[:1], "Initial_Spin_Polarization: 0.5\n"),
                            ("Ob_FHI", p[1:], "Initial_Spin_Polarization: -0.5\n")])
         )
 
     return Structure(name, text, positions, ("Oa_FHI", "Ob_FHI"), None, 0)
+
+
+def open_dimer(name, symbol, distance, *, spacing, spin, temperature):
+    """A transition-metal dimer on the z axis (PBE, 12 states) whose level at the Fermi level is a degenerate pair
+    that random first vectors leave and a start that keeps the symmetry (the atomic orbitals) does not: the random
+    start is the state of the run.  ``spin``: ferromagnetic starting moments."""
+
+    positions = np.array([[0.0, 0.0, 0.5 * distance], [0.0, 0.0, -0.5 * distance]])
+    key = f"{symbol}_POTRE"
+
+    def text(p):
+        return (
+            cluster_head(12.0, spacing)
+            + scf_block("pbe", 12, temperature=temperature, criterion=1.0e-7, diag=1.0e-8, max_iter=600, forces=False,
+                        extra="Spin_Polarization: .true.\n" if spin else "")
+            + atom_blocks([(key, p, "Initial_Spin_Polarization: 0.8\n" if spin else "")])
+        )
+
+    return Structure(name, text, positions, (key,), None, 0, args=NO_SYMMETRY_ARGS)
 
 
 def o2(name, *, symmetric=False, criterion=1.0e-10, xc="pbe"):
@@ -1277,6 +1395,55 @@ def o2(name, *, symmetric=False, criterion=1.0e-10, xc="pbe"):
         )
 
     return Structure(name, text, positions, ("O_FHI",), None, 0)
+
+
+def o2_hexagonal(name, *, fortran=False, criterion=1.0e-9, forces=True, move=0.03, repeat=1, spacing=0.3):
+    """O2 triplet (O POTRE, CA, spin) along c of a hexagonal cell (a 6.5, c 8.0 bohr, ``repeat`` x ``repeat`` in the
+    plane) at h ``spacing``, the upper atom of the first molecule moved by ``move`` along c (C6v about the axis): a spin
+    cell in the sectors of the frame of its grid indices (added after e4ef47d5c; ``PARSEC_OBLIQUE_SECTORS``), on the
+    default routines or (``fortran``) Fortran's general grid, where a single point takes the accelerated driver from
+    2^21 grid points x states on (``SCF/periodic_routes.GENERAL_GRID_SPIN_ENTRIES``: the 2 x 2 cell at h 0.25)."""
+
+    a, c = 6.5, 8.0
+    unit = np.array([[a, 0.0, 0.0], [-0.5 * a, 0.5 * np.sqrt(3.0) * a, 0.0], [0.0, 0.0, c]])
+    vectors = unit * np.array([repeat, repeat, 1.0])[:, None]
+    # (inside the cell: an atom outside it takes the Fortran-derived routines)
+    positions = []
+    for i in range(repeat):
+        for j in range(repeat):
+            shift = i * unit[0] + j * unit[1]
+            positions += [shift + [0.0, 0.0, c - 1.14], shift + [0.0, 0.0, 1.14]]
+    positions = np.array(positions)
+    positions[1, 2] += move
+    states = 10 * repeat * repeat
+
+    def text(p):
+        return (
+            cell_head(vectors, spacing, fortran=fortran)
+            + scf_block("ca", states, criterion=criterion, diag=criterion / 10, forces=forces,
+                        extra="Spin_Polarization: .true.\n")
+            + atom_blocks([("Os_POTRE", p, "Initial_Spin_Polarization: 0.3\n")])
+        )
+
+    return Structure(name, text, positions, ("Os_POTRE",), vectors, 3)
+
+
+def no_radical(name, *, criterion=1.0e-10):
+    """The NO radical (N and O POTRE of the spin fixtures, CA, spin doublet), N on the grid point (0, 0, -1.15) of
+    h = 0.23, O off the grid points and off the axis (added after e4ef47d5c: the spin CA-LDA of a cluster on the
+    device)."""
+
+    positions = np.array([[0.0, 0.0, -1.15], [0.03, -0.02, 1.02]])
+
+    def text(p):
+        return (
+            cluster_head(9.0, 0.23)
+            + scf_block("ca", 10, criterion=criterion, diag=criterion / 10, extra="Spin_Polarization: .true.\n")
+            + atom_blocks([("Ns_POTRE", p[:1], "Initial_Spin_Polarization: 0.2\n"),
+                           ("Os_POTRE", p[1:], "Initial_Spin_Polarization: 0.2\n")])
+        )
+
+    return Structure(name, text, positions, ("Ns_POTRE", "Os_POTRE"), None, 0)
 
 
 def o2_cell(name, *, mesh=(2, 2, 2)):
@@ -1317,10 +1484,10 @@ def bn_slab(name, *, fortran=None, mesh=None, snap=True, criterion=1.0e-10, potr
     return Structure(name, text, positions, (boron, nitrogen), lattice, 2, snap=0 if snap else None)
 
 
-def bn_rect_slab(name, *, nx=4, ny=2, criterion=1.0e-9):
-    """Rectangular h-BN (four atoms a cell, B FHI with a core correction, N FHI, PBE) repeated nx x ny as a slab of
-    half height 8 bohr at h 0.25, the origin on a B atom, no forces (which take a slab to the reference solver).  The
-    4 x 2 cell (2.4e7 grid points x states) lies below the floor of the sectors of a wire or slab
+def bn_rect_slab(name, *, nx=4, ny=2, criterion=1.0e-9, xc="pbe", extra=""):
+    """Rectangular h-BN (four atoms a cell, B FHI with a core correction, N FHI, PBE or ``xc``) repeated nx x ny as a
+    slab of half height 8 bohr at h 0.25, the origin on a B atom, no forces (which take a slab to the reference
+    solver).  The 4 x 2 cell (2.4e7 grid points x states) lies below the floor of the sectors of a wire or slab
     (``PARSEC_SLAB_WIRE_SECTORS``, ``driver.WIRE_SLAB_FLOOR_ENTRIES``): its runs take
     ``PARSEC_PERIODIC_SECTOR_FLOOR=off``, so that the route of the sectors is checked at the cost of a small cell."""
 
@@ -1343,7 +1510,7 @@ def bn_rect_slab(name, *, nx=4, ny=2, criterion=1.0e-9):
     def text(p):
         return (
             cell_head([[lx, 0.0], [0.0, ly]], 0.25, boundary="slab", radius=8.0, sad=False)
-            + scf_block("pbe", states, criterion=criterion, diag=criterion / 10, forces=False, order=12)
+            + scf_block(xc, states, criterion=criterion, diag=criterion / 10, forces=False, order=12, extra=extra)
             + atom_blocks([("B_FHI", p[:count], ""), ("N_FHI", p[count:], "")])
         )
 
@@ -1351,7 +1518,7 @@ def bn_rect_slab(name, *, nx=4, ny=2, criterion=1.0e-9):
     return Structure(name, text, positions, ("B_FHI", "N_FHI"), lattice, 2, env={"PARSEC_PERIODIC_SECTOR_FLOOR": "off"})
 
 
-def ribbon_wire(name, *, half=12.0, criterion=1.0e-9):
+def ribbon_wire(name, *, half=12.0, criterion=1.0e-9, xc="ca"):
     """An H-passivated armchair graphene ribbon along x as a wire (C FHI, H POTRE, CA; period 3 d = 8.049 bohr, the
     carbons within ``half`` bohr of the axis, the origin at a hexagon centre: the eight operations of D2h), radius
     ``half`` + 9 bohr at h 0.3, no forces: 26 atoms for 12 bohr (2.5e7 grid points x states, below the floor of the
@@ -1385,7 +1552,7 @@ def ribbon_wire(name, *, half=12.0, criterion=1.0e-9):
     def text(p):
         return (
             cell_head([period], 0.3, boundary="wire", radius=radius, sad=False)
-            + scf_block("ca", states, criterion=criterion, diag=criterion / 10, forces=False, order=12)
+            + scf_block(xc, states, criterion=criterion, diag=criterion / 10, forces=False, order=12)
             + atom_blocks([("C_FHI", p[:count], ""), ("H_POTRE", p[count:], "")])
         )
 
@@ -1773,6 +1940,8 @@ class SwitchCheck(Check):
     structure: Structure = None
     env: dict = field(default_factory=dict)
     pinning: bool = False  # only the run of the off values (recorded as a pin)
+    # switch values that must not move the default run of this case: a third run, the defaults with these
+    still: dict = field(default_factory=dict)
 
     def structures(self):
         return [self.structure]
@@ -1786,6 +1955,9 @@ class SwitchCheck(Check):
             # the default values beside: how far the switches move this case (0: it exercises none of them)
             jobs["default"] = Job(f"{self.name}/default", self.structure, self.structure.positions.copy(),
                                   env=dict(self.env), keep_output=True)
+            if self.still:
+                jobs["still"] = Job(f"{self.name}/still", self.structure, self.structure.positions.copy(),
+                                    env=dict(self.env, **self.still), keep_output=True)
         return jobs
 
     def judge(self, results, pins=None):
@@ -1813,7 +1985,19 @@ class SwitchCheck(Check):
                 text += f" dF {float(np.max(np.abs(default.forces - run.forces))):.2e}"
             text += f" it {default.iterations}"
         elif default is not None:
+            # the defaults must reach a state where the off values do
             text += f" | default {default.why()}"
+            ok = False
+        still = results.get("still")
+        if still is not None:
+            named = ",".join(f"{key}={value}" for key, value in sorted(self.still.items()))
+            if still.ok and default is not None and default.ok:
+                ds = abs(still.free - default.free)
+                text += f" | {named} dE {ds:.2e} it {still.iterations}"
+                ok = ok and _within(ds, SWITCH_ENERGY_TOLERANCE)
+            else:
+                text += f" | {named} {still.why()}"
+                ok = False
         return [("PASS" if ok else "FAIL", ("bits " if bits else "") + text + f" base {pin.get('commit', '?')}")]
 
 
@@ -2215,6 +2399,9 @@ def force_checks():
         ("f_h2o_5e-4", h2o("h2o"), ((0, 1),), (0, 5.0e-4)),
         ("f_ag3_grid", ag3("ag3"), ((0, 0), (1, 0)), on),
         ("f_o2s_grid", o2("o2s"), ((0, 2), (1, 0)), on),
+        # the spin CA-LDA of a cluster on the device (PARSEC_DEVICE_SPIN_XC_CLUSTERS, added after e4ef47d5c)
+        ("f_o2s_ca_grid", o2("o2s_ca", xc="ca"), ((0, 2), (1, 0)), on),
+        ("f_nos_ca_grid", no_radical("nos_ca"), ((0, 2), (1, 0)), on),
         ("f_bnslab_f_grid", bn_slab("bnslab_f"), ((0, 0), (0, 2), (1, 0)), on),
         ("f_bnslab_d_grid", bn_slab("bnslab_d", fortran=False), ((0, 2), (1, 0)), on),
         ("f_cwire_grid", c_wire("cwire"), ((0, 0), (0, 2), (1, 0)), on),
@@ -2230,6 +2417,13 @@ def force_checks():
         # step, which takes the input to the Fortran-derived routines and their grid
         ("f_mg2g_f", hcp_mg2("mg2g_f", "", criterion=1.0e-10), ((0, 2), (1, 2)), on),
         ("f_c2g_d", primitive_c2("c2g_d", "", criterion=1.0e-10), ((1, 0), (1, 2)), on),
+        # a hybrid and a meta-GGA of that cell in the sectors of the frame of its grid indices (added after e4ef47d5c:
+        # PARSEC_OBLIQUE_SLAB_HYBRID_SECTORS, PARSEC_OBLIQUE_SLAB_META_GGA_SECTORS); the floors off, the hybrid's forces
+        # in the sectors at any size (its displaced single points below the floor of the Gamma hybrids: the full grid)
+        ("f_c2g_pbe0_sec", replace(primitive_c2("c2g_pbe0_sec", "", criterion=1.0e-10, xc="pbe0", extra=EXX_TIGHT),
+                                   env=dict(OBLIQUE_HYBRID_SECTORS)), ((1, 0), (1, 2)), on),
+        ("f_c2g_scan_sec", replace(primitive_c2("c2g_scan_sec", "", criterion=1.0e-10, xc="scan"),
+                                   env=dict(OBLIQUE_META_GGA_SECTORS)), ((1, 0), (1, 2)), on),
         # primitive cubic supercells in the sectors of their full cubic group (PARSEC_OBLIQUE_FULL_GROUP=auto, added
         # after 308edad4e): the moved atom along z and an atom on its site
         ("f_si16_fcc_fg", primitive_cubic("si16_fcc_fg", "fcc", criterion=1.0e-10), ((1, 2), (2, 0)), on),
@@ -2410,6 +2604,8 @@ def symmetry_checks():
         ("s_c8p_c3v_gamma", diamond("c8p_c3v", "C_POTRE", A_C, "pbe", 20, criterion=1.0e-9), None),
         ("s_c8p_cs_gamma", diamond("c8p_cs", "C_POTRE", A_C, "pbe", 20, move=(0.04, 0.04, 0.0), criterion=1.0e-9),
          None),
+        # the atomic start in the sectors and on the full grid (ANY_SIZE_START)
+        ("s_c8p_c3v_start", with_start(diamond("c8p_c3v_start", "C_POTRE", A_C, "pbe", 20, criterion=1.0e-9)), None),
         ("s_c8p_td_f_gamma", diamond("c8p_td_f", "C_POTRE", A_C, "pbe", 20, fortran=True, move=(0.0, 0.0, 0.0),
                                      criterion=1.0e-9), None),
         ("s_ag4_oh_gamma", ag4("ag4_oh", move=(0.0, 0.0, 0.0), criterion=1.0e-9), None),
@@ -2432,6 +2628,13 @@ def symmetry_checks():
                                       env={"PARSEC_PERIODIC_SECTOR_FLOOR": "off"}), None),
         ("s_c2_fcc_gamma", replace(primitive_c2("c2g_sym", "", criterion=1.0e-9),
                                    env={"PARSEC_PERIODIC_SECTOR_FLOOR": "off"}), None),
+        # collinear spin in the sectors of the frame (added after e4ef47d5c): an O2 crystal of a hexagonal cell, its
+        # forces on the default routines, the single point of a 2 x 2 cell on Fortran's general grid (whose spin forces,
+        # whose run with --symmetry off and whose cells below 2^21 grid points x states keep the reference solver)
+        ("s_o2_hex_spin_gamma", replace(o2_hexagonal("o2hex_sym"), env={"PARSEC_PERIODIC_SECTOR_FLOOR": "off"}), None),
+        ("s_o2_hex_spin_gamma_f",
+         replace(o2_hexagonal("o2hex_sym_f", fortran=True, forces=False, repeat=2, spacing=0.25),
+                 env={"PARSEC_PERIODIC_SECTOR_FLOOR": "off"}), None),
         # primitive cubic supercells in the sectors of their full cubic group (PARSEC_OBLIQUE_FULL_GROUP=auto, added
         # after 308edad4e), both routine sets for Si
         ("s_si16_fcc_fg", primitive_cubic("si16_fcc_fg_sym", "fcc"), None),
@@ -2461,6 +2664,9 @@ def symmetry_checks():
         # against the full grid, unpolarized and spin
         ("s_ch4_td_pbe0", ch4("ch4_td_pbe0", perturb=False, criterion=1.0e-9, xc="pbe0"), None),
         ("s_o2_spin_pbe0", o2("o2_sym_pbe0", symmetric=True, criterion=1.0e-9, xc="pbe0"), None),
+        # the hybrid of a Gamma-point cell in the weighted sectors of the group of the cell with its translations
+        # (PARSEC_ORBITAL_GROUP_HYBRID_CELL, added after e4ef47d5c) against the full grid
+        ("s_si64_pbe0_gamma", si64_pbe0("si64_pbe0_sym"), None),
         ("s_c7n_spin_gamma", c7n("c7n", criterion=1.0e-9), None),
         ("s_c7n_spin_k333_list", c7n("c7n_k333", mesh=(3, 3, 3), criterion=1.0e-9),
          c7n("c7n_k333_list", mesh=full_mesh_list(np.diag([A_C] * 3), (3, 3, 3)), criterion=1.0e-9)),
@@ -2477,6 +2683,19 @@ def symmetry_checks():
         # against the full grid
         ("s_bnslab_rect_gamma", bn_rect_slab("bn_rect"), None),
         ("s_ribbon_wire_gamma", ribbon_wire("ribbon"), None),
+        # hybrids and meta-GGAs of oblique cells, slabs and wires in the sectors (added after e4ef47d5c:
+        # PARSEC_OBLIQUE_SLAB_HYBRID_SECTORS, PARSEC_OBLIQUE_SLAB_META_GGA_SECTORS; the floors off) against the full
+        # grid: diamond in its primitive cell with PBE0 (its forces in the sectors at any size) and SCAN, the h-BN slab
+        # (2.4e7 grid points x states, above the floor of the Gamma hybrids) with HSE06 and SCAN, the ribbon with SCAN
+        ("s_c2_fcc_gamma_pbe0", replace(primitive_c2("c2g_sym_pbe0", "", criterion=1.0e-9, xc="pbe0", extra=EXX_TIGHT),
+                                        env=dict(OBLIQUE_HYBRID_SECTORS)), None),
+        ("s_c2_fcc_gamma_scan", replace(primitive_c2("c2g_sym_scan", "", criterion=1.0e-9, xc="scan"),
+                                        env=dict(OBLIQUE_META_GGA_SECTORS)), None),
+        ("s_bnslab_rect_gamma_hse", bn_rect_slab("bn_rect_hse", xc="hse06", extra=EXX_TIGHT), None),
+        ("s_bnslab_rect_gamma_scan", replace(bn_rect_slab("bn_rect_scan", xc="scan"),
+                                             env=dict(OBLIQUE_META_GGA_SECTORS)), None),
+        ("s_ribbon_wire_gamma_scan", replace(ribbon_wire("ribbon_scan", xc="scan"),
+                                             env=dict(OBLIQUE_META_GGA_SECTORS)), None),
         # the weighted sectors of a meta-GGA of a Gamma-point cell (added after 308edad4e)
         ("s_si8td_scan_gamma", si8_td_meta("si8td_sym", steps=0.37, criterion=1.0e-9), None),
         # the sectors under PARSEC_GGA_NUCLEAR_GRADIENT=on (added after 7e1b4e080): the correction is a vector field
@@ -2501,6 +2720,8 @@ def switch_checks():
     table = [
         ("w_c8p_d_grid", c8p("w_c8p_d", False)),
         ("w_c8p_perfect_d", c8p("w_c8p_perfect", False, move=(0.0, 0.0, 0.0), forces=False)),
+        # its default run from the atomic start (ANY_SIZE_START)
+        ("w_c8p_perfect_start", with_start(c8p("w_c8p_perfect_start", False, move=(0.0, 0.0, 0.0), forces=False))),
         ("w_c8p_perfect_d_4gpu", c8p("w_c8p_perfect4", False, move=(0.0, 0.0, 0.0), forces=False)),
         ("w_c8f_f_5e-4", diamond("w_c8f_f", "C_FHI", A_C, "pbe", 20, fortran=True)),
         ("w_ge8_f", diamond("w_ge8_f", "Ge_POTRE", A_GE, "ca", 24, fortran=True)),
@@ -2531,14 +2752,21 @@ def switch_checks():
         ("w_na2_hcp_list", hcp_na2("w_na2_list", full_mesh_list(hcp_na2("lattice", (1, 1, 1)).lattice, (3, 3, 3),
                                                                 images="centred"), criterion=1.0e-10)),
         # starting polarizations of both signs (PARSEC_SPIN_START); 1e-6 Ry: from the former start (no polarization)
-        # the loop stalls near 3e-7 Ry in 400 steps
-        ("w_o2_broken", o2_broken("w_o2_broken", criterion=1.0e-6)),
+        # the loop stalls near 3e-7 Ry in 400 steps; 1500 steps: a chaotic loop that took 437 from another start
+        ("w_o2_broken", o2_broken("w_o2_broken", criterion=1.0e-6, max_iter=1500)),
+        # open shells that PARSEC_ATOMIC_START=auto must leave to the random start (added after 0abb15db1), on the
+        # full grid: Mn2 ferromagnetic (a spin loop; at 300 K the start reached a state 38 mRy above) and Fe2 without
+        # spin on a grid whose basis reaches the size floor (a degenerate pair of the start at the Fermi level; 15.6
+        # mRy above at 80 K and h = 0.3; 2000 K here, where the loop of the random start converges)
+        ("w_mn2_fm_open", open_dimer("w_mn2_fm_open", "Mn", 3.66, spacing=0.3, spin=True, temperature=300.0)),
+        ("w_fe2_open", open_dimer("w_fe2_open", "Fe", 3.8, spacing=0.2, spin=False, temperature=2000.0)),
     ]
+    still = {name: {"PARSEC_ATOMIC_START": "off"} for name in ("w_mn2_fm_open", "w_fe2_open")}
     checks = []
     for name, structure in table:
         if name.endswith("_4gpu"):
             structure.gpus = 4
-        checks.append(SwitchCheck("switch", name, "", structure))
+        checks.append(SwitchCheck("switch", name, "", structure, still=still.get(name, {})))
     return checks
 
 
@@ -2546,6 +2774,9 @@ def repeat_checks():
     table = [
         ("r_ch4_td", ch4("r_ch4", perturb=False)),
         ("r_c8p_perfect", diamond("r_c8p", "C_POTRE", A_C, "pbe", 20, move=(0.0, 0.0, 0.0), forces=False)),
+        # the atomic start of a first solve repeats to the bit (ANY_SIZE_START)
+        ("r_c8p_start", with_start(diamond("r_c8p_start", "C_POTRE", A_C, "pbe", 20, move=(0.0, 0.0, 0.0),
+                                           forces=False))),
         ("r_si8_k333", diamond("r_si8_k333", "Si_POTRE", A_SI, "ca", 24, mesh=(3, 3, 3))),
         ("r_o2_spin", o2("r_o2")),
         ("r_ge8o_soc", diamond("r_ge8o", "Ge_POTRE", A_GE, "ca", 24, soc=True)),
@@ -2768,6 +2999,9 @@ def mpi_checks():
         # D-infinity-h: the runner divides the sectors of both spin channels over the ranks (a spin run without a
         # group is refused there by name)
         ("m_o2_spin", o2("m_o2", symmetric=True), "runner"),
+        # the same with CA, whose spin form the root's device evaluates (PARSEC_DEVICE_SPIN_XC_CLUSTERS, added after
+        # e4ef47d5c)
+        ("m_o2_spin_ca", o2("m_o2_ca", symmetric=True, xc="ca"), "runner"),
         ("m_c8p_k222", diamond("m_c8p_k222", "C_POTRE", A_C, "pbe", 20, mesh=(2, 2, 2)), "cli"),
         # a band path after a k-point SCF (added after the first run)
         ("m_si8_bands", diamond("m_si8_bands", "Si_POTRE", A_SI, "ca", 24, move=(0.0, 0.0, 0.0), mesh=(2, 2, 2),
@@ -2796,12 +3030,81 @@ def mpi_checks():
         # and the default after 233d98a0a (no switch set, one task per k-point): the multicollinear frame of collinear
         # moments with spin-orbit coupling where every rank has a device (their agreement), the axis frame otherwise
         ("m_au2k_nc_pbe_auto", au2_nc_pbe("m_au2k_nc_pbe_auto", forces=False), "cli"),
+        # the spinors on the k-point pools (PARSEC_MPI_SPINOR_POOLS=auto, added after e4ef47d5c): the forces of
+        # spin-orbit cells (also with collinear spin) and of non-collinear ones, which the row-distributed solver does
+        # not form (Ge8 with atom 0 moved along z, 2x2x2; the Au pair; O2 from canted moments in the multicollinear
+        # frame, 2x2x2)
+        ("m_ge8k_soc_f", diamond("m_ge8k_soc_f", "Ge_POTRE", A_GE, "ca", 24, soc=True, mesh=(2, 2, 2),
+                                 move=(0.0, 0.0, 0.05)), "cli"),
+        # (spin without Zero_Average_Vxc, which takes the Fortran-derived routines: those are m_ge8k_socspin_ff below)
+        ("m_ge8k_socspin_f", diamond("m_ge8k_socspin_f", "Ge_POTRE", A_GE, "ca", 24, soc=True, spin=True,
+                                     mesh=(2, 2, 2), move=(0.0, 0.0, 0.05)).with_text(
+            "m_ge8k_socspin_f", lambda text: text.replace("Zero_Average_Vxc: .true.\n", "")), "cli"),
+        # and on the Fortran-derived routines, their Kleinman-Bylander and spin-orbit terms summed by the ranks over
+        # their columns (Forces.spin_orbit_fortran; the spin case takes them by its Zero_Average_Vxc)
+        ("m_ge8k_soc_ff", diamond("m_ge8k_soc_ff", "Ge_POTRE", A_GE, "ca", 24, soc=True, mesh=(2, 2, 2), fortran=True,
+                                  move=(0.0, 0.0, 0.05)), "cli"),
+        ("m_ge8k_socspin_ff", diamond("m_ge8k_socspin_ff", "Ge_POTRE", A_GE, "ca", 24, soc=True, spin=True,
+                                      mesh=(2, 2, 2), move=(0.0, 0.0, 0.05)), "cli"),
+        ("m_au2k_nc_f", au2_noncollinear("m_au2k_nc_f", [[0, 0, 1], [0, 0, 1]]), "cli"),
+        # (non-collinear on the Fortran-derived routines with a 4x4x2 mesh, which their group reduces to k-points of
+        # unequal weights, 12 of them for the unmoved pair: the terms of every k-point at its own weight; its forces
+        # vanish by symmetry; with an atom moved along z the routines keep the whole mesh)
+        ("m_au2k442_nc_ff", au2_noncollinear("m_au2k442_nc_ff", [[0, 0, 1], [0, 0, 1]], criterion=1.0e-9,
+                                             move=0.0).with_text(
+            "m_au2k442_nc_ff", lambda text: text.replace(
+                "Lattice_Vector_Scale: 1.0 bohr\n", "Lattice_Vector_Scale: 1.0 bohr\nUse_Fortran_Routines: .true.\n"
+            ).replace("\n2 2 2\nend Monkhorst_Pack_Grid", "\n4 4 2\nend Monkhorst_Pack_Grid")), "cli"),
+        # a BFGS relaxation of three steps on both routine sets (the warm starts of the moved structures)
+        ("m_ge8k_soc_bfgs", diamond("m_ge8k_soc_bfgs", "Ge_POTRE", A_GE, "ca", 24, soc=True, mesh=(2, 2, 2),
+                                    move=(0.0, 0.0, 0.05), criterion=1.0e-9, extra_scf=RELAX_LINES), "cli"),
+        ("m_ge8k_soc_bfgs_f", diamond("m_ge8k_soc_bfgs_f", "Ge_POTRE", A_GE, "ca", 24, soc=True, mesh=(2, 2, 2),
+                                      fortran=True, move=(0.0, 0.0, 0.05), criterion=1.0e-9, extra_scf=RELAX_LINES),
+         "cli"),
+        # (and at the Gamma point alone: one task, whose basis one pool of every rank shares by columns)
+        ("m_ge8_soc_gamma_f", diamond("m_ge8_soc_gamma_f", "Ge_POTRE", A_GE, "ca", 24, soc=True,
+                                      move=(0.0, 0.0, 0.05)), "cli"),
+        ("m_o2k_nc_pbe_mc_f", multicollinear(o2_nc_pbe("m_o2k_nc_pbe_mc_f", mesh=(2, 2, 2), moments=CANTED_45)),
+         "cli"),
+        # the sectors of the magnetic group of antiparallel moments, in Kramers pairs, as the tasks of the pools (the
+        # guard off, in both runs: PARSEC_NONCOLLINEAR_KPOINT_SECTORS=on)
+        ("m_au2k_nc_pairs", au2_noncollinear("m_au2k_nc_pairs", [[0, 0, 1], [0, 0, -1]], move=0.0, forces=False),
+         "cli"),
+        # the double-group sectors of the k-points as the tasks of the pools (PARSEC_SOC_KPOINT_SECTORS=on at any size,
+        # in both runs), with forces
+        ("m_ge8k_soc_sectors_f", diamond("m_ge8k_soc_sectors_f", "Ge_POTRE", A_GE, "ca", 24, soc=True, mesh=(2, 2, 2),
+                                         move=(0.0, 0.0, 0.05)), "cli"),
+        # LDA+U on the k-point pools (added after e4ef47d5c; refused under --mpi before): fcc Ag4 with U = 4 eV and the
+        # 2x2x2 mesh, the occupation matrices summed by the ranks over their columns (no forces: those of LDA+U with
+        # k-points are not implemented)
+        ("m_ag4k_ldau", ag4("m_ag4k_ldau", u=True, mesh=(2, 2, 2), forces=False), "cli"),
+        # (and at the Gamma point, which --mpi refused as well: every rank runs the accelerated Gamma route of one
+        # process)
+        ("m_ag4_ldau_gamma", ag4("m_ag4_ldau_gamma", u=True, forces=False), "cli"),
+        # oblique cells, slabs and wires on the runner in their sectors (added after e4ef47d5c; refused there before):
+        # the 2 x 2 x 2 supercell of primitive fcc Si with forces (the full cubic group of PARSEC_OBLIQUE_FULL_GROUP),
+        # hcp Na2 with forces, a rectangular and a hexagonal h-BN slab and a graphene ribbon as a wire (no forces: those
+        # of a wire or slab stay with the reference solver)
+        ("m_si16_fcc_gamma", primitive_cubic("m_si16_fcc", "fcc"), "runner"),
+        ("m_na2_hcp_gamma", hcp_na2("m_na2_hcp", ""), "runner"),
+        # (hcp Na2 without its group, PARSEC_PERIODIC_SYMMETRY=off: the one sector of the identity whose basis the ranks
+        # share, against the full grid of one process; hcp Mg2 on the general grid of the Fortran-derived routines)
+        ("m_na2_hcp_nosym", replace(hcp_na2("m_na2_hcp_nosym", ""), env={"PARSEC_PERIODIC_SYMMETRY": "off"}), "runner"),
+        ("m_mg2_hcp_gamma", hcp_mg2("m_mg2_hcp", ""), "runner"),
+        ("m_bn_rect_slab", bn_rect_slab("m_bn_rect_slab"), "runner"),
+        # (the hexagonal slab with its atoms on their sites, D3h: its sectors in the frame of the grid indices; the
+        # displaced one keeps no group, and the runner refuses the one sector of the identity of Fortran's general grid)
+        ("m_bn_slab_gamma", replace(bn_slab("m_bn_slab", forces=False),
+                                    positions=np.array([[0.0, 0.0, 0.0], [0.0, 2.7308667733, 0.0]])), "runner"),
+        ("m_ribbon_wire", ribbon_wire("m_ribbon_wire"), "runner"),
     ]
     checks = [MpiCheck("mpi", name, "", structure, launcher) for name, structure, launcher in table]
     for check in checks:
-        if check.name in ("m_au2k_nc", "m_au2k_nc_pbe", "m_au2k_nc_pbe_mc"):
+        if check.name in ("m_au2k_nc", "m_au2k_nc_pbe", "m_au2k_nc_pbe_mc", "m_au2k_nc_pairs"):
             check.structure.env = {**check.structure.env, "PARSEC_NONCOLLINEAR_KPOINT_SECTORS": "on",
                                    "PARSEC_KPOINT_SECTOR_GUARD": "off"}
+        if check.name == "m_ge8k_soc_sectors_f":
+            check.structure.env = {**check.structure.env, "PARSEC_SOC_KPOINT_SECTORS": "on"}
     return checks
 
 

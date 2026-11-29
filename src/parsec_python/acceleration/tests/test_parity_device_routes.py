@@ -9,8 +9,9 @@ routes every combination the device paths do not carry to a path that does, by n
 * ``Dynamic_Diag_Tol`` reaches the device workers (the tolerance of the iteration, which the device
   CHEBDAV counterpart uses as its residual test);
 * the MPI-distributed solver refuses ARPACK/DIAGLA, and the accelerated CLI refuses under ``--mpi``
-  what needs whole orbitals (LDA+U, periodic or non-collinear forces/relaxation/MD, the Ylm DOS,
-  Output_GW);
+  what needs whole orbitals (the forces/relaxation/MD of a scalar Gamma point alone, of spin, of hybrids and
+  of spinors on the row-distributed solver of ``PARSEC_MPI_SPINOR_POOLS=off``, the Ylm DOS, Output_GW); LDA+U
+  and the forces of spinors on the k-point pools (both routine sets) run;
 * the fast periodic setup (index-box support, FFT local potential) is for the plain orthorhombic grid
   only: Fortran's general grid and the wire/slab grids keep the readable definitions;
 * a Gamma-only periodic spin run goes through the k-point driver on a device, except with LDA+U (a
@@ -109,9 +110,10 @@ class DynamicToleranceOnDeviceWorkersTests(unittest.TestCase):
         seen = []
         original = kpoint_driver._eigval_settings
 
-        def recording(system_, degree, tolerance=None):
+        def recording(system_, degree, tolerance=None, **keywords):
+            # (keywords: the occupied level of PARSEC_FILTER_DEGREE_PLAN that the k-point loop hands on)
             seen.append(tolerance)
-            return original(system_, degree, tolerance)
+            return original(system_, degree, tolerance, **keywords)
 
         records = []
         with mock.patch.dict(os.environ, _DEVICE), mock.patch.object(
@@ -154,10 +156,12 @@ class MPIRoutingTests(unittest.TestCase):
             return SimpleNamespace(**fields)
 
         self.assertEqual(_mpi_unsupported_features(translation(problem())), [])
+        # LDA+U runs on the k-point pools (their ranks sum the occupation matrices of their columns)
+        self.assertEqual(
+            _mpi_unsupported_features(translation(problem(pseudopotentials={"Zn": SimpleNamespace(has_hubbard=True)}))),
+            [],
+        )
         cases = {
-            "LDA+U": translation(
-                problem(pseudopotentials={"Zn": SimpleNamespace(has_hubbard=True)})
-            ),
             "Eigensolver: arpack": translation(problem(eigensolver=SimpleNamespace(method="arpack"))),
             "Eigensolver: diagla": translation(problem(eigensolver=SimpleNamespace(method="diagla"))),
             "forces": translation(problem(scf=SimpleNamespace(noncollinear=False, spin_polarized=True)), compute_forces=True),
@@ -173,18 +177,30 @@ class MPIRoutingTests(unittest.TestCase):
                     self.assertEqual(len(found), 1)
                     self.assertIn(name, found[0])
             # the forces of the scalar k-point SCF are summed on the ranks of the k-point pools; those of a Gamma
-            # point alone, spin, spinors and hybrid functionals read the orbitals of one process
+            # point alone, spin and hybrid functionals read the orbitals of one process
             self.assertEqual(_mpi_unsupported_features(translation(problem(), compute_forces=True)), [])
             self.assertEqual(
                 _mpi_unsupported_features(translation(problem(), relaxation=object())), []
             )
-            for scf in (
+            spinors = (
                 SimpleNamespace(noncollinear=True),
                 SimpleNamespace(noncollinear=False, self_consistent_spin_orbit=True),
-                SimpleNamespace(noncollinear=False, is_hybrid=True, xc_functional="pbe0"),
-            ):
-                found = _mpi_unsupported_features(translation(problem(scf=scf), compute_forces=True))
+            )
+            for scf in spinors + (SimpleNamespace(noncollinear=False, is_hybrid=True, xc_functional="pbe0"),):
+                # the spinors on the k-point pools (PARSEC_MPI_SPINOR_POOLS=off: the row-distributed solver of before)
+                with mock.patch.dict(os.environ, {"PARSEC_MPI_SPINOR_POOLS": "off"}):
+                    found = _mpi_unsupported_features(translation(problem(scf=scf), compute_forces=True))
                 self.assertEqual(sum("forces" in item for item in found), 1)
+            for scf in spinors:
+                # under the default the ranks of the pools sum the forces of the spinors over their columns, on both
+                # routine sets
+                for fortran in (False, True):
+                    with mock.patch.dict(os.environ, {"PARSEC_MPI_SPINOR_POOLS": "auto"}):
+                        found = _mpi_unsupported_features(
+                            translation(problem(scf=scf), compute_forces=True,
+                                        routines=SimpleNamespace(fortran=fortran))
+                        )
+                    self.assertEqual(found, [])
         with mock.patch.object(accelerated_cli, "_gamma_point_only", lambda problem: True):
             self.assertEqual(len(_mpi_unsupported_features(translation(problem(), compute_forces=True))), 1)
         # a cluster's forces do not run through the distributed k-point solver

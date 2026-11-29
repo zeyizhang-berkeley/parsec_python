@@ -710,11 +710,14 @@ fbar = f_n + sum_i c_i (f_(n-i)-f_n)
 x_(n+1) = xbar + beta fbar.
 ```
 
-No Kerker preconditioner is applied in this default isolated path. A 3-D
-periodic cell may filter the residual by `Mixing_Preconditioner: kerker`
+No preconditioner is applied in this default path. Any geometry may
+filter the residual by `Mixing_Preconditioner: kerker`
 (`Mixer/preconditioner.py`, opt-in; Fortran PARSEC has no such option):
 `R -> P R` with `P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2)`, `P(0) = 1`, before the
-mixer sees it.
+mixer sees it (a slab, wire or cluster on the box of its grid), or take the
+step `(1 - v_c chi0)^-1 R` of the local density of states at the Fermi level
+by `Mixing_Preconditioner: ldos` (`Mixer/ldos_preconditioner.py`, opt-in;
+Herbst and Levitt's model).
 
 ## Total energy
 

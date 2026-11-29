@@ -58,6 +58,82 @@ class OrbitSymmetryTests(unittest.TestCase):
             OrbitSymmetry(5, [np.arange(4)])
 
 
+class HubbardAverageTests(unittest.TestCase):
+    """LDA+U: the occupation matrices averaged over the group the row maps generate, with the potentials in one
+    array (CombinedSymmetry), and the space of the perturbations that keep the group (WithinSymmetry)."""
+
+    def _projectors(self, swap):
+        from types import SimpleNamespace
+
+        import scipy.sparse as sp
+
+        points = 12
+        rng = np.random.default_rng(3)
+        first = np.zeros((points, 5))
+        first[:6] = rng.standard_normal((6, 5))
+        # the second atom carries the columns of the first moved by the swap, turned by an orthogonal D
+        rotation, _ = np.linalg.qr(rng.standard_normal((5, 5)))
+        moved = np.zeros_like(first)
+        moved[swap] = first
+        columns = sp.csc_matrix(np.hstack([first, moved @ rotation]))
+        return SimpleNamespace(projectors=columns, atom_count=2), rotation
+
+    def test_the_average_of_two_atoms_a_swap_exchanges(self) -> None:
+        from parsec_python.acceleration.SCF.sector_stability import HubbardAverage
+
+        points = 12
+        swap = np.concatenate([np.arange(6, 12), np.arange(0, 6)])
+        projectors, rotation = self._projectors(swap)
+        average = HubbardAverage(projectors, [swap])
+        rng = np.random.default_rng(4)
+        matrices = rng.standard_normal((2, 2, 5, 5))
+        matrices = matrices + matrices.transpose(0, 1, 3, 2)
+        symmetric = average.symmetric(matrices)
+        # invariant: N_b = D N_a D^T for the D that carries a onto b, and the average of an invariant set is itself
+        for channel in range(2):
+            for a, b in ((0, 1), (1, 0)):
+                images, matrices_of = average.maps[0]
+                self.assertEqual(images[a], b)
+                np.testing.assert_allclose(
+                    matrices_of[a] @ symmetric[channel, a] @ matrices_of[a].T, symmetric[channel, b], atol=1e-10
+                )
+        np.testing.assert_allclose(average.symmetric(symmetric), symmetric, atol=1e-12)
+        self.assertEqual(points, swap.size)
+
+    def test_combined_and_within(self) -> None:
+        from parsec_python.acceleration.SCF.sector_stability import (
+            CombinedSymmetry,
+            HubbardAverage,
+            OrbitSymmetry,
+            WithinSymmetry,
+        )
+
+        swap = np.concatenate([np.arange(6, 12), np.arange(0, 6)])
+        projectors, _ = self._projectors(swap)
+        combined = CombinedSymmetry(OrbitSymmetry(12, [swap]), HubbardAverage(projectors, [swap]))
+        rng = np.random.default_rng(5)
+        vector = rng.standard_normal(2 * 12 + 2 * 2 * 25)
+        symmetric = combined.symmetric(vector)
+        np.testing.assert_allclose(combined.symmetric(symmetric), symmetric, atol=1e-12)
+        np.testing.assert_allclose(combined.breaking(symmetric), 0.0, atol=1e-12)
+        within = WithinSymmetry(combined)
+        np.testing.assert_allclose(within.breaking(vector), symmetric, atol=1e-12)
+        np.testing.assert_array_equal(within.symmetric(vector), vector)
+
+    def test_an_operation_that_does_not_carry_the_projectors(self) -> None:
+        from types import SimpleNamespace
+
+        import scipy.sparse as sp
+
+        from parsec_python.acceleration.SCF.sector_stability import HubbardAverage
+
+        rng = np.random.default_rng(6)
+        columns = sp.csc_matrix(rng.standard_normal((12, 10)))
+        swap = np.concatenate([np.arange(6, 12), np.arange(0, 6)])
+        with self.assertRaises(ValueError):
+            HubbardAverage(SimpleNamespace(projectors=columns, atom_count=2), [swap])
+
+
 class ResponseTests(unittest.TestCase):
     def _linear(self, top: float, seed: int = 0):
         from parsec_python.acceleration.SCF.sector_stability import OrbitSymmetry
@@ -159,8 +235,9 @@ class SwitchTests(unittest.TestCase):
             self.assertEqual(spin_sector_stability_setting(), "off")
         with mock.patch.dict(os.environ, {SWITCH: "AUTO"}):
             self.assertEqual(spin_sector_stability_setting(), "auto")
-        with mock.patch.dict(os.environ, {SWITCH: "on"}), self.assertRaises(ValueError):
-            spin_sector_stability_setting()
+        for value in ("on", "guard"):
+            with mock.patch.dict(os.environ, {SWITCH: value}), self.assertRaises(ValueError):
+                spin_sector_stability_setting()
 
     def test_the_notes(self) -> None:
         from parsec_python.Output.parsec_output import spin_sector_fallback_lines
@@ -222,9 +299,13 @@ class DeferralTests(unittest.TestCase):
                 {"scalar_field_adapter": SimpleNamespace(guard=False)},
             ):
                 self.assertFalse(fallback._stability_wanted(system(**changes), None), changes)
+            # the sectors of the ranks of the full-SCF runner, and a full grid shared by the GPUs of the process
             fallback.mpi_context = object()
             self.assertFalse(fallback._stability_wanted(system(), None))
             fallback.mpi_context = None
+            fallback.plan = SimpleNamespace(layout="shared", refuses=False)
+            self.assertFalse(fallback._stability_wanted(system(), None))
+            fallback.plan = None
             # a run under auto that does not take the test says why, once
             from parsec_python.Output.parsec_output import spin_sector_fallback_lines
 
@@ -486,6 +567,41 @@ class ContinuationTests(unittest.TestCase):
         with self.assertRaises(SpinSectorsAbandoned):
             self._call([("the SCF loop", report)], run)
 
+    def test_an_unstable_state_without_a_line_search(self) -> None:
+        """LDA+U: the test makes no line search; an unstable state is kept with a NOTE that says it is unstable and
+        names the routes without these sectors, or, where a guard fired, the guard's route follows."""
+
+        from contextlib import ExitStack
+
+        from parsec_python.acceleration.SCF import sector_stability as stab
+        from parsec_python.acceleration.SCF.spin_sectors import FractionalOccupations, SpinSectorsAbandoned
+
+        def call(deferred):
+            fallback, system, sectors, deferred, patches = self._setup(deferred, None)
+            report = stab.SpinStabilityReport(largest=1.6033, history=(1.6033,), ritz=(1.6033,), probes=8,
+                                              seconds=0.1)
+            outcome = stab.StabilityOutcome(report=report, seconds=0.2, setup=0.1)
+            patches[2] = mock.patch.object(stab, "test_sector_state", lambda *args, **keywords: outcome)
+            notes = []
+            with ExitStack() as stack:
+                for patch in patches:
+                    stack.enter_context(patch)
+                result = fallback._tested_result(system, None, sectors, deferred, callback=notes.append)
+            return sectors, result, notes
+
+        sectors, result, notes = call([])
+        self.assertIs(result, sectors)
+        self.assertEqual(notes[-1].route, "spin_unstable")
+        self.assertIn("kept although it is unstable", notes[-1].reason)
+        self.assertIn("largest eigenvalue 1.6033", notes[-1].reason)
+        self.assertIn("PARSEC_LDAU_SPIN_SECTORS=off", notes[-1].reason)
+        self.assertIn("Spin_Symmetry_Sectors: off", notes[-1].reason)
+        self.assertIn("the test 0.10 s)", notes[-1].multiplets[0])
+        self.assertNotIn("line search 0.10", notes[-1].multiplets[0])
+        report = FractionalOccupations(largest=0.5, tolerance=0.05, lines=("up",))
+        with self.assertRaises(SpinSectorsAbandoned):
+            call([("the SCF loop", report)])
+
     def test_where_a_guard_fired_a_converged_continuation_waits(self) -> None:
         from types import SimpleNamespace
 
@@ -628,6 +744,63 @@ class RouteTests(unittest.TestCase):
         self.assertAlmostEqual(runs["auto"][0], runs["restart"][0], delta=1e-7)
         np.testing.assert_allclose(runs["auto"][1], runs["restart"][1], atol=1e-5)
         self.assertAlmostEqual(_last_total_energy(runs["auto"][2]), runs["auto"][0], delta=1e-7)
+
+
+    def test_lda_u_in_the_sectors_with_its_occupation_matrices(self) -> None:
+        """Rock-salt MnO8 AFM-I with U = 5 eV on Mn in the opt-in spin sectors of PARSEC_LDAU_SPIN_SECTORS (forced
+        below the floor): under auto the test takes the occupation matrices into the input of its steps, finds the
+        state stable within and against the symmetry of the sectors and keeps it, the result of the run without the
+        test bit for bit."""
+
+        import parsec_python.acceleration.cli as cli_module
+        from parsec_python.tests.spin_reference import pseudopotential_file
+
+        sectors = {"PARSEC_LDAU_SPIN_SECTORS": "auto", "PARSEC_GAMMA_LDAU_SECTORS": "on"}
+        runs = {}
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as name:
+            for label, environment in (
+                ("off", dict(sectors)),
+                ("auto", dict(sectors, PARSEC_SPIN_SECTOR_STABILITY="auto")),
+            ):
+                directory = Path(name) / label
+                directory.mkdir()
+                (directory / "parsec.in").write_text(_manganese_oxide_input())
+                for target, source in (("Mn_a_POTRE.DAT", "spin_pbe_Mn_POTRE.DAT"),
+                                       ("Mn_b_POTRE.DAT", "spin_pbe_Mn_POTRE.DAT"),
+                                       ("Mn_POTRE.DAT", "spin_pbe_Mn_POTRE.DAT"),
+                                       ("O_POTRE.DAT", "spin_pbe_O_POTRE.DAT")):
+                    shutil.copyfile(pseudopotential_file(f"tests/data/{source}"), directory / target)
+                errors = StringIO()
+                with mock.patch.dict(os.environ, environment), redirect_stdout(StringIO()), redirect_stderr(errors):
+                    status = cli_module.main([str(directory / "parsec.in"), "--quiet", "--backend", "cupy", "--gpus", "1"])
+                log = (directory / "parsec.out").read_text(encoding="utf-8")
+                self.assertEqual(status, 0, f"{label}: {errors.getvalue()}\n{log[-3000:]}")
+                with np.load(directory / "parsec_python_results.npz", allow_pickle=True) as data:
+                    runs[label] = (float(data["energy_total_ry"]), log)
+        self.assertNotIn("point group of the sectors", runs["off"][1])
+        self.assertIn("stable against perturbations that break their point group", runs["auto"][1])
+        self.assertIn("within the symmetry of the sectors", runs["auto"][1])
+        self.assertEqual(runs["auto"][0], runs["off"][0])
+
+
+def _manganese_oxide_input() -> str:
+    lines = [
+        "Spin_Polarization: .true.", "Periodic_System: .true.", "Boundary_Conditions: bulk", "begin Cell_Shape",
+        "  8.40000000 8.40000000 8.40000000", "end Cell_Shape", "Lattice_Vector_Scale: 1.0 bohr",
+        "Coordinate_Unit: Cartesian_Bohr", "Grid_Spacing: 0.22", "Expansion_Order: 12", "States_Num: 40",
+        "Fermi_Temp: 300.0", "Max_Iter: 150", "Convergence_Criterion: 1.0e-6", "Diag_Tolerance: 1.0e-6",
+        "Mixing_Method: Anderson", "Mixing_Param: 0.15", "Correlation_Type: pbe", "Atom_Types_Num: 3",
+    ]
+    for label, polarization, positions in (
+        ("Mn_a", 0.5, ("0.0 0.0 0.0", "4.2 4.2 0.0")),
+        ("Mn_b", -0.5, ("0.0 4.2 4.2", "4.2 0.0 4.2")),
+    ):
+        lines += [f"Atom_Type: {label}", "Element_Symbol: Mn", "Local_Component: s", "ldaplusu_u 5.0 eV",
+                  f"Initial_Spin_Polarization: {polarization}", "begin Atom_Coord", *(f"  {p}" for p in positions),
+                  "end Atom_Coord"]
+    lines += ["Atom_Type: O", "Local_Component: d", "Initial_Spin_Polarization: 0.0", "begin Atom_Coord",
+              "  4.2 0.0 0.0", "  4.2 4.2 4.2", "  0.0 0.0 4.2", "  0.0 4.2 0.0", "end Atom_Coord"]
+    return "\n".join(lines) + "\n"
 
 
 def _last_total_energy(log: str) -> float:

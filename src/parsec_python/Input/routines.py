@@ -238,6 +238,9 @@ NEUTRAL_KEYS = frozenset(
         "pseudopot_file",
         "hartree_cg_tolerance",
         "hartree_cg_criterion",
+        # Kpoint_Method generalized: the k-point lists of both sets of routines (Input.generalized_kpoints)
+        "kpoint_min_distance",
+        "kpoint_include_gamma",
         "generate_complete_parsec_in",
         "output_ascii_data",
         "print_unconverged_density",
@@ -282,7 +285,7 @@ NEUTRAL_KEYS = frozenset(
         "exx_divergence",
         "exx_slab_coulomb",
         "exx_auxiliary_exponent",
-        # The Kerker preconditioner of the mixing of bulk cells (PARSEC.py, Mixer/preconditioner.py, 2026-11-08):
+        # The preconditioners of the mixing (PARSEC.py, Mixer/preconditioner.py and ldos_preconditioner.py):
         # the shared SCF loops wrap their mixer the same way under both sets.
         "mixing_preconditioner",
         "kerker_wavevector",
@@ -330,8 +333,11 @@ SMALL15_SHARED_KEYS = frozenset(
     }
 )
 
-#: Blocks that choose nothing for the same reason: the lateral points of an FDET AFM scan (``FDET_BLOCKS``).
-NEUTRAL_BLOCK_KEYS = frozenset({"afm_scan_lateral_points"})
+#: Blocks that choose nothing for the same reason: the lateral points of an FDET AFM scan (``FDET_BLOCKS``) and the
+#: superlattice of a grid of ``Kpoint_Method: generalized`` (both sets of routines read it).
+NEUTRAL_BLOCK_KEYS = frozenset(
+    {"afm_scan_lateral_points", "kpoint_superlattice", "kpoint_superlattice_shift"}
+)
 
 #: The symmetry keywords of this port that act on the symmetry sectors of the accelerated driver alone, read the same
 #: way under both sets of routines: ``Spin_Symmetry_Sectors`` (both spin channels in the sectors or on the full grid,
@@ -838,6 +844,8 @@ def _with_kpoints(scalar, blocks) -> bool:
         return "monkhorst_pack_grid" in blocks
     if methods == ["manual"]:
         return "kpoint_list" in blocks or bool(_texts(scalar, "kpoint_file"))
+    if methods == ["generalized"]:
+        return bool(_texts(scalar, "kpoint_min_distance")) or "kpoint_superlattice" in blocks
     return False
 
 
@@ -949,6 +957,8 @@ def _bulk_kpoint_reduction(scalar, blocks) -> bool:
         return "monkhorst_pack_shift" in blocks
     if methods == ["manual"]:
         return "kpoint_list" in blocks or bool(_texts(scalar, "kpoint_file"))
+    if methods == ["generalized"]:
+        return bool(_texts(scalar, "kpoint_min_distance")) or "kpoint_superlattice" in blocks
     return False
 
 

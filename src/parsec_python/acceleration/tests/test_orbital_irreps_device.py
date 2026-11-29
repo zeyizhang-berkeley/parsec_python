@@ -328,6 +328,36 @@ class UnitSCFTests(unittest.TestCase):
                     self.assertEqual(operator.irrep_projection.applications, calls[id(operator)])
                 self.assert_same(units, before, f"Ge5 {mode}")
 
+    def test_auto_takes_the_units_on_one_gpu(self) -> None:
+        # PARSEC_ORBITAL_IRREPS=auto (the default since 2026-11-28): the units of once (on the partner rows of the
+        # default PARSEC_ORBITAL_IRREP_ROWS) where one process solves on one GPU from the floor of the basis on (lowered
+        # here to the basis of Ge5), the sectors of before below it and with two GPUs
+        import cupy as cp
+
+        from parsec_python.acceleration.Symmetry import axis_reflection
+
+        before = _run(self.ge5, {"PARSEC_ORBITAL_IRREPS": "off", "PARSEC_CUPY_DEVICES": "0"})
+        once = _run(self.ge5, {"PARSEC_ORBITAL_IRREPS": "once", "PARSEC_CUPY_DEVICES": "0"})
+        with mock.patch.object(axis_reflection, "ORBITAL_IRREPS_MINIMUM_ENTRIES", 1):
+            environment = {"PARSEC_CUPY_DEVICES": "0"}
+            with mock.patch.dict(os.environ):
+                os.environ.pop("PARSEC_ORBITAL_IRREPS", None)
+                auto = _run(self.ge5, environment)
+        self.assertEqual(len(auto[2].decomposition.projected_sectors), len(once[2].decomposition.projected_sectors))
+        self.assertGreater(len(auto[2].decomposition.projected_sectors), 0)
+        self.assertAlmostEqual(auto[0].energies.total, once[0].energies.total, delta=1.0e-10)
+        self.assert_same(auto, before, "Ge5 auto on one GPU")
+        # below the floor (the default floor of 2^33 entries): the sectors of before, bit for bit
+        with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_IRREPS": "auto", "PARSEC_CUPY_DEVICES": "0"}):
+            small = _run(self.ge5, {})
+        self.assertEqual(small[2].decomposition.projected_sectors, ())
+        self.assertAlmostEqual(small[0].energies.total, before[0].energies.total, delta=1.0e-10)
+        if cp.cuda.runtime.getDeviceCount() > 1:
+            with mock.patch.object(axis_reflection, "ORBITAL_IRREPS_MINIMUM_ENTRIES", 1):
+                two = _run(self.ge5, {"PARSEC_ORBITAL_IRREPS": "auto", "PARSEC_CUPY_DEVICES": "0,1"})
+            self.assertEqual(two[2].decomposition.projected_sectors, ())
+            self.assertIsNone(two[2].decomposition.reduction.sector_projected)
+
     def test_a_coarse_grid_with_a_high_first_filter_degree(self) -> None:
         # Spacing 0.7 bohr, first-filter degree 90 in four cycles (review of 2026-11-20): the orthonormalizations
         # and Ritz steps of the units leave up to 9e-6 of their states outside the range of the projectors, which

@@ -244,14 +244,17 @@ class DeviceRouteTests(unittest.TestCase):
         # (translation classes off); auto_tiles: the sector blocks paired tile by tile, without the pooled full-grid
         # block; auto_full: auto on a device whose free memory (mocked) takes neither the coset blocks nor the pooled
         # block, so every build falls back to those tiles; auto_late: the first build pooled, every later one on
-        # those tiles (translation classes off)
-        for setting in ("off", "auto", "auto_pool", "auto_tiles", "auto_full", "auto_late", "kpoint"):
+        # those tiles (translation classes off).  Since 2026-11-28 these take the weighted sectors of the group of
+        # the cube (PARSEC_ORBITAL_GROUP_HYBRID_CELL=auto, the coset images among the sources); auto_abelian the
+        # abelian sectors of before (off of that switch).
+        for setting in ("off", "auto", "auto_pool", "auto_tiles", "auto_full", "auto_late", "auto_abelian", "kpoint"):
             path = _write_silicon(folder / setting, spacing="0.57")
             errors = StringIO()
             environment = {
                 "PARSEC_GAMMA_HYBRID_SECTORS": setting.split("_")[0],
                 "PARSEC_CUPY_EXCHANGE_POOL": "off" if setting == "auto_tiles" else "auto",
                 "PARSEC_CUPY_EXCHANGE_TRANSLATIONS": "off" if setting in ("auto_pool", "auto_late") else "auto",
+                "PARSEC_ORBITAL_GROUP_HYBRID_CELL": "off" if setting == "auto_abelian" else "auto",
             }
             with ExitStack() as stack:
                 stack.enter_context(mock.patch.dict(os.environ, environment))
@@ -298,8 +301,13 @@ class DeviceRouteTests(unittest.TestCase):
         self.assertEqual(int(found.group(1)), int(found.group(2)) - 1)
         self.assertAlmostEqual(energies["auto_late"], energies["auto_pool"], delta=3.0e-8)
         self.assertIn("does not take a hybrid functional; the full grid is used", logs["off"])
-        # the 16 commuting involutions of the cube with its face-centring translations
-        self.assertIn("exact commuting group of 16 operations detected", logs["auto"])
+        # the weighted sectors of the group of the cube with its translations; under off of
+        # PARSEC_ORBITAL_GROUP_HYBRID_CELL the 16 commuting involutions of the cube with its face-centring translations
+        self.assertIn("the orbitals use the one-dimensional sectors of a subgroup of", logs["auto"])
+        self.assertIn(classes, logs["auto_abelian"])
+        self.assertIn("exact commuting group of 16 operations detected", logs["auto_abelian"])
+        self.assertNotIn("one-dimensional sectors of a subgroup", logs["auto_abelian"])
+        self.assertAlmostEqual(energies["auto_abelian"], energies["off"], delta=3.0e-8)
         self.assertNotIn("Gamma-point cell", notes["auto"])
         self.assertIn("NOTE: the hybrid functional of this Gamma-point cell", notes["kpoint"])
         self.assertRegex(logs["kpoint"], r"K-point sectors\s+:\s+16\s+tasks")

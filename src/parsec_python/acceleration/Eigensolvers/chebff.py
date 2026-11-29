@@ -30,9 +30,16 @@ from .spectral_bounds import LanczosBoundResult, lanczos_upper_bound
 
 
 def _generalized_cycles_requested() -> bool:
-    """Whether CHEBFF cycles may use the audited non-orthogonal Ritz solve."""
+    """Whether CHEBFF cycles may use the audited non-orthogonal Ritz solve (``PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ``).
 
-    value = os.environ.get("PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ", "0").strip().lower()
+    ``1`` (``on``, ``true``; the default since 2026-11-28, also unset or empty): a cycle of a basis on one device
+    solves the Rayleigh-Ritz of its filtered basis, with the audits of :func:`.rayleigh_ritz.generalized_rayleigh_ritz`
+    and the QR of before for a cycle they refuse (the first, of a random start, as a rule).  ``0`` (``off``,
+    ``false``): every cycle orthonormalizes first, the former default, bit for bit.  A basis that several devices
+    share takes the generalized solve in every cycle either way (:mod:`.distributed_state`).
+    """
+
+    value = os.environ.get("PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ", "1").strip().lower() or "1"
     if value not in {"0", "1", "on", "off", "true", "false"}:
         raise ValueError("PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ must be on or off")
     return value in {"1", "on", "true"}
@@ -112,6 +119,7 @@ def run_chebff(
     spectral_bound: LanczosBoundResult | None = None,
     handover: str = "rotation",
     start_columns: SavedColumns | None = None,
+    atomic_start: bool = True,
 ) -> DeviceChebFFResult:
     """Build the initial buffered eigensubspace without host round trips.
 
@@ -124,6 +132,13 @@ def run_chebff(
 
     ``start_columns``, for a sector that grows during the SCF
     (:mod:`sector_growth`), replaces the leading columns of the trial basis.
+    ``atomic_start``: the operator's pseudo-atomic start where
+    ``PARSEC_ATOMIC_START`` asks for one (:mod:`atomic_start`) and the solver
+    has not used it (``operator.atomic_start_blocked``): its Ritz vectors (with
+    5 % of a device random column) are the trial basis where they fill it (the
+    random stream is not drawn then), their Ritz values set the first window,
+    and the cycles are those of ``PARSEC_ATOMIC_START_CYCLES``, one more of
+    ``FF_MaxIter`` while the values still move (``atomic_values_moving``).
     """
 
     cp, _ = require_cupy()
@@ -135,7 +150,20 @@ def run_chebff(
         raise ValueError("wanted_states is outside the operator dimension")
 
     basis_generator = LapackRandom(settings.basis_seed)
-    if os.environ.get("PARSEC_CUPY_DEVICE_RANDOM", "0").lower() in {"1", "true", "on"}:
+    atomic = None
+    if start_columns is None and atomic_start:
+        # PARSEC_ATOMIC_START: the trial basis from the pseudo-atomic orbitals where they fill it
+        # (Eigensolvers/atomic_start.py), without PARSEC's random stream, whatever the cycles orthonormalize by (QR or
+        # the generalized Ritz solve of PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ=1; auto's guards in operator_atomic_start)
+        from .atomic_start import operator_atomic_start
+
+        atomic = operator_atomic_start(operator, wanted_states)
+    if atomic is not None:
+        vectors = cp.empty((dimension, wanted_states), dtype=cp.float64, order="F")
+        atomic.write_into(vectors, 0, settings.random_seed)
+        # (the start's arrays and the chunks of its columns back to the device before the filter allocates)
+        atomic.release()
+    elif os.environ.get("PARSEC_CUPY_DEVICE_RANDOM", "0").lower() in {"1", "true", "on"}:
         vectors = basis_generator.device_uniform_minus_1_1(
             (dimension, wanted_states), column_major=True
         )
@@ -164,17 +192,35 @@ def run_chebff(
     upper_bound = float(bound.upper_bound)
     smallest_ritz = float(bound.lower_bound)
     lower_bound = _initial_filter_lower_bound(smallest_ritz, upper_bound)
+    filled = atomic is not None
+    previous_values = None if atomic is None else np.asarray(atomic.values)
+    if filled:
+        # The Ritz values of the atomic start, which fills the basis, set the first window as a cycle's would.
+        smallest_ritz = float(atomic.values[0])
+        lower_bound, upper_bound = _updated_filter_bounds(
+            lower_bound, upper_bound, smallest_ritz, float(atomic.values[-1])
+        )
+    del atomic
+    # PARSEC_ATOMIC_START_CYCLES: fewer cycles where the atomic start fills the basis, one more of the input's while
+    # its values still move (atomic_values_moving); the triangular hand-over plans its cycles ahead and keeps the
+    # input's
+    from parsec_python.Eigensolvers.atomic_start import atomic_first_cycles, atomic_values_moving
+
+    extendable = filled and handover == "rotation"
+    filter_cycles = atomic_first_cycles(settings.filter_cycles, extendable)
     records: list[ChebFFCycle] = []
     last_ritz: DeviceRayleighRitzResult | None = None
     generalized = _generalized_cycles_requested()
-    modes = first_solve_modes(handover, settings.filter_cycles)
+    modes = first_solve_modes(handover, filter_cycles)
     handover_cycles: list[dict] = []
 
-    for cycle_number in range(1, settings.filter_cycles + 1):
+    cycle_number = 0
+    while cycle_number < filter_cycles:
+        cycle_number += 1
         lower_in = lower_bound
         upper_in = upper_bound
         last_ritz = None
-        asked = modes[cycle_number - 1]
+        asked = modes[cycle_number - 1] if cycle_number <= len(modes) else "rotation"
         note = None
         with device_stage(operator, "initial_filter_seconds"):
             vectors = chebff_filter(
@@ -258,6 +304,12 @@ def run_chebff(
             handover_cycles.append(summary)
         if eigenvalues.shape != (wanted_states,):
             raise RuntimeError("Rayleigh--Ritz changed the working state count")
+        if extendable:
+            current_values = cp.asnumpy(eigenvalues)
+            if cycle_number == filter_cycles < settings.filter_cycles:
+                if atomic_values_moving(previous_values, current_values):
+                    filter_cycles += 1
+            previous_values = current_values
         smallest_ritz = float(eigenvalues[0].item())
         largest_ritz = float(eigenvalues[-1].item())
         lower_bound, upper_bound = _updated_filter_bounds(

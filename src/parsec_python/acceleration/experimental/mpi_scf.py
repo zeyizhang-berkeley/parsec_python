@@ -1301,6 +1301,9 @@ class MPISectorContext:
 
 class MPISymmetryDensityBuilder:
     """Root SCF density hook; reduce physical wedge densities, not orbitals."""
+    # Its density command releases the results of the solve: one density per solve (the LDOS preconditioner of the
+    # mixing, which needs a second one, is refused with it, Mixer/preconditioner.py).
+    builds_once_per_solve = True
     def __init__(self, local_builder, context, solver):
         self.local_builder, self.context, self.solver = local_builder, context, solver
 

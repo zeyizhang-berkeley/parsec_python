@@ -782,6 +782,15 @@ class CuPyEigvalSolver:
             if start_columns is not None and first_solver is not run_chebdav:
                 # Only CHEBFF starts from saved columns (stage_growth_start).
                 first_options["start_columns"] = start_columns
+            if first_solver is not run_chebdav:
+                # PARSEC_ATOMIC_START: the pseudo-atomic orbitals of the structure the solver was made for start its
+                # first solve only (a later first solve, after a growth or a reset, starts as before); the operator
+                # carries the answer to this call (the channels of a spin loop share it and solve in turn).
+                try:
+                    self.operator.atomic_start_blocked = bool(getattr(self, "_atomic_start_spent", False))
+                except AttributeError:  # an operator that takes no attributes has no atomic start either
+                    pass
+                self._atomic_start_spent = True
             del start_columns
             if first_solver is run_distributed_chebff:
                 first_options["group"] = group

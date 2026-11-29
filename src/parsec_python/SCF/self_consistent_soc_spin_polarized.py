@@ -43,6 +43,7 @@ from typing import Callable
 
 import numpy as np
 
+from .spin_residual import spin_loop_residual_metrics
 from ..Eigensolvers import (
     ChebDavSettings,
     ChebFFSettings,
@@ -55,6 +56,7 @@ from ..Eigensolvers.perturbative_soc import AtomSpinOrbitProjectors
 from ..Energy import total_energy_no_degeneracy_spin_polarized
 from ..Hamiltonian.spinor_operator import SpinorKohnShamHamiltonian
 from ..Mixer import make_mixer, potential_residual_metrics
+from ..Mixer.schemes import mixer_note, scheme_mixer
 from ..Occupations import fermi_occupations
 from ..SCF.single_point import (
     PreparedSinglePointSystem,
@@ -114,15 +116,19 @@ def _number_of_states(system: PreparedSinglePointSystem) -> int:
 
 
 def _eigval_settings(
-    system: PreparedSinglePointSystem, filter_degree: int, tolerance: float | None = None
+    system: PreparedSinglePointSystem,
+    filter_degree: int,
+    tolerance: float | None = None,
+    occupied_level: float | None = None,
 ) -> EigvalSettings:
     # ``tolerance`` replaces Diag_Tolerance (Dynamic_Diag_Tol); CHEBFF and
-    # SUBSPACE use none, ARPACK and DIAGLA do.
+    # SUBSPACE use none, ARPACK and DIAGLA do.  ``occupied_level``: the highest
+    # occupied level of the step before (PARSEC_FILTER_DEGREE_PLAN).
     eigensolver_settings = system.input.eigensolver
     if tolerance is None:
         tolerance = eigensolver_settings.tolerance
     chebff_options, chebdav_options, subspace_options = solver_option_fields(
-        eigensolver_settings, tolerance, filter_degree
+        eigensolver_settings, tolerance, filter_degree, occupied_level
     )
     if eigensolver_settings.method in ("arpack", "diagla"):
         # The complex ARPACK (znaupd) and zdiagla_diag paths.
@@ -261,7 +267,7 @@ def run_self_consistent_soc_spin_polarized(
         if warm_start is None
         else warm_start.eigensolver_state
     )
-    mixer = make_mixer(system.input.mixing)
+    mixer = scheme_mixer(make_mixer(system.input.mixing), channels=2)
     filter_degree = system.input.eigensolver.filter_degree
     minimum_filter_degree = max(10, system.input.eigensolver.filter_degree_delta + 1)
     degree_schedule = LaterFilterDegree.for_loop(filter_degree, minimum_filter_degree)
@@ -283,6 +289,7 @@ def run_self_consistent_soc_spin_polarized(
             system,
             filter_degree,
             diagonalization_tolerance if dynamic_tolerance else None,
+            degree_schedule.occupied_level,
         )
 
         effective_potential_avg = 0.5 * (input_potential_up + input_potential_down)  # what enters this eigenproblem
@@ -338,7 +345,7 @@ def run_self_consistent_soc_spin_polarized(
         input_combined = np.concatenate([input_potential_up, input_potential_down])
         output_combined = np.concatenate([output_potential_up, output_potential_down])
         density_combined = np.concatenate([density_up_out, density_down_out])
-        metrics = potential_residual_metrics(
+        metrics = spin_loop_residual_metrics(
             input_combined,
             output_combined,
             density_combined,
@@ -374,14 +381,14 @@ def run_self_consistent_soc_spin_polarized(
         if dynamic_tolerance:
             # parsec.F90:1302-1311 with this loop's SRE.
             diagonalization_tolerance = next_diagonalization_tolerance(
-                system.input.eigensolver, diagonalization_tolerance, (metrics.weighted,)
+                system.input.eigensolver, diagonalization_tolerance, metrics.tolerance_residuals
             )
         if callback is not None:
             callback(
                 SelfConsistentSOCIteration(
                     iteration=iteration,
                     # PARSEC_FILTER_DEGREE_STALL: the NOTE of a restoration (once)
-                    filter_degree_note=degree_schedule.take_note(),
+                    filter_degree_note=degree_schedule.take_note() + mixer_note(mixer),
                     weighted_residual=metrics.weighted,
                     plain_residual=metrics.plain,
                     energies=energies,
@@ -420,6 +427,8 @@ def run_self_consistent_soc_spin_polarized(
         filter_degree = degree_schedule.after_iteration(
             iteration, metrics.weighted, settings.approach_criterion, settings.degree_decrease_after
         )
+        # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py): the occupied level the next filter's plan reads
+        degree_schedule.note_levels(eigenvalues, occupations)
         if selected_residual < settings.convergence_criterion:
             converged = True
             break

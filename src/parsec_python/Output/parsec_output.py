@@ -484,6 +484,25 @@ def spin_sector_fallback_lines(record) -> list[str]:
             *(f"       {line}" for line in getattr(record, "multiplets", ())),
             "",
         ]
+    if getattr(record, "route", "spin") == "spin_constrained":
+        # PARSEC_SPIN_CONSTRAINED_START=auto: the penalty on the local moments released (SCF/moment_constraint.py)
+        return [
+            "",
+            f" NOTE: {record.reason}:",
+            *(f"       {line}" for line in getattr(record, "multiplets", ())),
+            "",
+        ]
+    if getattr(record, "route", "spin") in ("spin_full_grid_stable", "spin_full_grid_unstable",
+                                            "spin_full_grid_continued"):
+        # PARSEC_SPIN_FULL_GRID_STABILITY=auto: the state of a spin run on the full grid tested there
+        # (acceleration/SCF/full_grid_stability.py): kept, unstable (the continuation follows), or what was kept
+        return [
+            "",
+            f" NOTE: spin stability test on the full grid: {record.reason}"
+            + (" (kept):" if record.route == "spin_full_grid_stable" else ":"),
+            *(f"       {line}" for line in getattr(record, "multiplets", ())),
+            "",
+        ]
     if getattr(record, "route", "spin") == "kpoint_doublet":
         # PARSEC_SPIN_GUARD_DOUBLETS=note on the k-point sectors: the result is kept.
         return [
@@ -1730,11 +1749,35 @@ def _mixer_lines(mixing) -> list[str]:
     ]
 
 
-def _preconditioner_lines(mixing) -> list[str]:
-    """The line of ``Mixing_Preconditioner`` (PARSEC.py), none at its default."""
+def _preconditioner_lines(mixing, scf=None) -> list[str]:
+    """The line of ``Mixing_Preconditioner`` (PARSEC.py), none at its default.
+
+    ``scf`` (the SCF settings) gives the width of the LDOS of ``ldos``; without a smeared Fermi level
+    (``Fermi_Temp`` 0, ``occup.in``) the line says that the step is the identity.
+    """
 
     if getattr(mixing, "preconditioner", "none") == "none":
         return []
+    if mixing.preconditioner == "ldos":
+        from ..Mixer.ldos_preconditioner import LDOS_KRYLOV_DIMENSION, LDOS_RELATIVE_TOLERANCE, ldos_width
+
+        if scf is not None:
+            width = ldos_width(
+                float(getattr(scf, "fermi_temperature_kelvin", 0.0)),
+                getattr(scf, "fixed_occupations", None) is not None,
+            )
+            if width == 0.0:
+                return [
+                    " LDOS preconditioner of the residual: the identity here (no smeared Fermi level:"
+                    " Fermi_Temp 0 or the occupations of occup.in)"
+                ]
+            width_text = f", LDOS width {width:.4g} Ry"
+        else:
+            width_text = ""
+        return [
+            " LDOS preconditioner of the residual: (1 - v_c chi0_LDOS)^-1 (Herbst-Levitt)"
+            f"{width_text}, GMRES to {LDOS_RELATIVE_TOLERANCE:.0e} in at most {LDOS_KRYLOV_DIMENSION} Krylov vectors"
+        ]
     dielectric = mixing.kerker_dielectric_constant
     return [
         " Kerker preconditioner of the residual: P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2),"
@@ -2556,7 +2599,7 @@ class ParsecTextReporter:
                 )
             ),
             *_mixer_lines(mixing),
-            *_preconditioner_lines(mixing),
+            *_preconditioner_lines(mixing, scf),
             "",
             " Correlation data:",
             " -----------------",
@@ -3019,11 +3062,21 @@ class ParsecTextReporter:
         )
 
     def _initial_moment_lines(self, system) -> list[str]:
-        """The starting magnetic moment, as ``initchrg.f90`` prints it."""
+        """The starting magnetic moment, as ``initchrg.f90`` prints it (that of PARSEC 1.5's channels, which add up to
+        twice the starting density); under ``PARSEC_SPIN_SCF_START=auto`` the moment of the channels the spin loops
+        start from (:func:`parsec_python.SCF.spin_polarized.spin_scf_start_densities`)."""
 
         channels = getattr(system, "initial_spin_densities", None)
         if channels is None:
             return []
+        from ..SCF.spin_polarized import spin_scf_start_densities, spin_scf_start_setting
+
+        if spin_scf_start_setting() == "auto":
+            try:
+                channels = spin_scf_start_densities(system)
+            except AttributeError:
+                # (a system without the species tables of the start: PARSEC 1.5's channels, as printed before)
+                pass
         moment = system.grid.integrate(channels[0]) - system.grid.integrate(channels[1])
         return [f" Initial magnetic moment [Bohr magnetons] = {moment:12.5f}"]
 
@@ -3865,6 +3918,9 @@ class ParsecTextReporter:
             ("extra_cycles", "Extra CHEBFF cycles"),
             ("applications", "Operator applications"),
             ("application_columns", "Application columns"),
+            # the passes of the generalized Rayleigh-Ritz (PARSEC_KPOINT_GENERALIZED_RITZ) and those its audit refused
+            ("generalized_ritz_passes", "Generalized Ritz passes"),
+            ("generalized_ritz_fallbacks", "Generalized Ritz fallbacks"),
         )
         present = [(key, label) for key, label in counters if key in detail]
         if present:

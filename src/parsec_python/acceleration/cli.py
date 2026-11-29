@@ -770,6 +770,7 @@ def _reference_only_features(
     hybrid_on_device: bool = False,
     gamma_spin_on_device: bool = False,
     general_grid_on_device: bool = False,
+    general_grid_symmetry_off: bool = False,
 ) -> list[str]:
     """Input features only the reference :mod:`parsec_python.cli` dispatches.
 
@@ -795,6 +796,8 @@ def _reference_only_features(
     ``general_grid_on_device``: the backend resolves to CuPy (:func:`_cupy_backend_selected`), where a
     Gamma-point cell on Fortran's general grid takes the accelerated driver
     (``PARSEC_GENERAL_GRID_ACCELERATED``); otherwise the reference solver runs it.
+    ``general_grid_symmetry_off``: the run asks for the full grid (``--symmetry off``, or ``Ignore_Symmetry`` of an
+    input without TS), which keeps the spin, libxc, LDA+U and TS of such a cell with the reference solver.
     """
 
     problem = translation.problem
@@ -1086,7 +1089,11 @@ def _reference_only_features(
             # since 2026-11-23) unless one of these keeps it with the reference solver; under off every such cell.
             from .SCF.periodic_routes import general_grid_reference_only
 
-            features.extend(general_grid_reference_only(translation, on_device=general_grid_on_device))
+            features.extend(
+                general_grid_reference_only(
+                    translation, on_device=general_grid_on_device, symmetry_off=general_grid_symmetry_off
+                )
+            )
     if problem.periodic_cell is None and getattr(problem.hartree, "cg_criterion", 1) == 2:
         # PARSEC 1.5's Hartree_CG_Criterion 2 (the CG stops against ||b||): the readable CG
         # (Hartree.poisson.cg_stopping_threshold) and the device CG of wires, slabs and cells
@@ -1120,6 +1127,34 @@ def _forces_on_kpoint_pools(problem) -> bool:
     )
 
 
+def _spinor_forces_on_kpoint_pools(translation) -> bool:
+    """Whether an MPI run sums the forces of its spinors on the ranks of the k-point pools.
+
+    That is a bulk cell with self-consistent spin-orbit coupling (also with collinear spin) or non-collinear magnetism,
+    at the Gamma point or with k-points, without a hybrid functional, under ``PARSEC_MPI_SPINOR_POOLS=auto``: the ranks
+    of each pool sum the force of their columns in the last SCF step, on the default routines the nonlocal force
+    (``Relaxation.spinor_backend``, ``SCF.kpoints_soc.SpinorForceExtras``), on the Fortran-derived ones its
+    Kleinman-Bylander and spin-orbit terms (``Relaxation.fortran_spinor_backend``,
+    ``SCF.kpoints_soc.FortranSpinorForceExtras``), in place of the spinors of every k-point that one process keeps.
+    """
+
+    from .SCF.kpoint_pools import mpi_spinor_pools_setting
+
+    problem = translation.problem
+    scf = problem.scf
+    try:
+        pools = mpi_spinor_pools_setting() == "auto"
+    except ValueError:
+        return False
+    return bool(
+        pools
+        and problem.periodic_cell is not None
+        and int(getattr(getattr(problem, "grid", None), "periodicity", 3)) == 3
+        and (getattr(scf, "noncollinear", False) or getattr(scf, "self_consistent_spin_orbit", False))
+        and not getattr(scf, "is_hybrid", False)
+    )
+
+
 def _mpi_unsupported_features(translation) -> list[str]:
     """Features of the reference drivers that an MPI run (``--mpi``) cannot carry.
 
@@ -1132,13 +1167,10 @@ def _mpi_unsupported_features(translation) -> list[str]:
 
     problem = translation.problem
     features = []
-    if any(
-        getattr(specification, "has_hubbard", False)
-        for specification in problem.pseudopotentials.values()
-    ):
-        features.append(
-            "LDA+U (its occupation matrices need the orbitals on every grid point)"
-        )
+    # LDA+U: its occupation matrices are sums over the states, which the ranks of the k-point pools form from their
+    # columns (every grid point of each) and sum over the ranks, as the density (since 2026-11-28; the spinors, which
+    # PARSEC_MPI_SPINOR_POOLS=off splits by rows, take no LDA+U: the input reader refuses it there); its forces with
+    # k-points are not implemented in one process either (Forces/total.py, correction_forces)
     method = problem.eigensolver.method
     if method in ("arpack", "diagla"):
         features.append(
@@ -1157,12 +1189,14 @@ def _mpi_unsupported_features(translation) -> list[str]:
             or getattr(translation, "molecular_dynamics", None) is not None
         )
         and not _forces_on_kpoint_pools(problem)
+        and not _spinor_forces_on_kpoint_pools(translation)
     ):
         features.append(
             "forces, relaxation or molecular dynamics of a periodic run at the Gamma point alone, "
             "with spin, a hybrid functional or spinors (they read the orbitals, which the distributed "
-            "solver does not gather; those of the scalar k-point SCF are summed on the ranks of its "
-            "k-point pools; the forces and relaxations of a bulk cell at the Gamma point run on "
+            "solver does not gather; those of the scalar k-point SCF and of the spinors of a bulk cell are "
+            "summed on the ranks of its k-point pools; the forces and relaxations of a bulk "
+            "cell at the Gamma point run on "
             "several GPUs and nodes in the sectors of its point group with "
             "scripts/run_multi_gpu_scf.sh [--rank-per-gpu])"
         )
@@ -1354,7 +1388,8 @@ def _cupy_backend_selected(arguments: argparse.Namespace, translation) -> bool:
     return selection.selected == "cupy"
 
 
-def _start_compile_ahead(arguments: argparse.Namespace, resources: Resources, translation) -> bool:
+def _start_compile_ahead(arguments: argparse.Namespace, resources: Resources, translation,
+                         kpoint_solver: bool = False) -> bool:
     """Start the compilations ahead of a GPU run (``PARSEC_CUPY_COMPILE_AHEAD``); ``True`` where threads started.
 
     The setting is read in every run (``ValueError`` for a value it does not know).  Nothing starts in a dry run,
@@ -1370,7 +1405,7 @@ def _start_compile_ahead(arguments: argparse.Namespace, resources: Resources, tr
         return False
     if not _cupy_installed():
         return False
-    return start(translation.problem)
+    return start(translation.problem, kpoint_solver=kpoint_solver)
 
 
 def _gamma_point_only(problem: SinglePointInput) -> bool:
@@ -1753,6 +1788,14 @@ def _join_mpi(arguments: argparse.Namespace) -> int | None:
     from .V_xc.multicollinear_xc import agree_across_ranks
 
     agree_across_ranks(context.comm)
+    # PARSEC_MPI_SPINOR_POOLS (SCF/kpoint_pools.py): a value it does not know stops every rank here, before the SCF
+    from .SCF.kpoint_pools import mpi_spinor_pools_setting
+
+    try:
+        spinor_rows = mpi_spinor_pools_setting() == "off"
+    except ValueError as error:
+        print(f"Input error: {error}", file=sys.stderr)
+        return 2
     if arguments.dry_run:
         return None
     arguments.mpi_rank = context.rank
@@ -1765,10 +1808,37 @@ def _join_mpi(arguments: argparse.Namespace) -> int | None:
     elif context.size > 1:
         print(
             f"MPI: {context.size} ranks, {context.ranks_per_node} per node; the k-points are solved by "
-            "pools of ranks (spin-orbit and non-collinear bases split by blocks of grid rows)",
+            "pools of ranks"
+            + (
+                " (spin-orbit and non-collinear bases split by blocks of grid rows)"
+                if spinor_rows
+                else " (spin-orbit and non-collinear spinors too)"
+            ),
             flush=True,
         )
     return None
+
+
+def _mpi_device_status(arguments: argparse.Namespace) -> int | None:
+    """An MPI run whose ranks compute on different kinds of device (a GPU on some, the CPU on others) stops here with
+    an input error (exit 2 on every rank, :mod:`.Parallel.device_agreement`); ``None`` otherwise.  After the resources
+    of the run are applied, so that ``--device`` counts."""
+
+    from .Parallel import mpi
+
+    if arguments.dry_run or not mpi.requested():
+        return None
+    context = mpi.context()
+    if context is None or context.size == 1:
+        return None
+    from .Parallel.device_agreement import mixed_device_message
+
+    message = mixed_device_message(context.comm)
+    if message is None:
+        return None
+    if context.is_root:
+        print(f"Input error: {message}", file=sys.stderr, flush=True)
+    return 2
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -1791,7 +1861,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     # calculation only: a process that runs several keeps none of them.
     with resources.applied(), ExitStack() as scope:
         try:
-            status = _run(arguments, resources, scope)
+            status = _mpi_device_status(arguments)
+            if status is None:
+                status = _run(arguments, resources, scope)
         except BaseException as error:
             _abort_mpi(1, error)
             raise
@@ -1990,7 +2062,11 @@ def _run(
         print(_trim_route.note)
     if _found_supercell is not None:
         translation = replace(translation, problem=_found_supercell[0])
-    elif _supercell_kpoints_handover(translation_of_input):
+    elif translation.problem.monkhorst_pack_dimensions is not None or translation.problem.kpoints is not None:
+        # the mesh stays a k-point loop: the kernels of the generalized Rayleigh-Ritz of its solver compiled ahead
+        # (PARSEC_CUPY_COMPILE_AHEAD, backends/compile_ahead.py)
+        _start_compile_ahead(arguments, resources, translation, kpoint_solver=True)
+    if _found_supercell is None and _supercell_kpoints_handover(translation_of_input):
         # the reference command line decides on the structure of the input, before its restarts (the
         # route of PARSEC_SUPERCELL_KPOINTS is asked only where no TRIM supercell was taken; a k-point input, which
         # TRIM takes, never repeats into a smaller cell there, so the two routes never hand one run back and forth)
@@ -2044,6 +2120,10 @@ def _run(
         oblique_sectors_setting()
         oblique_full_group_setting()
         general_grid_accelerated_setting()
+        from .SCF.oblique_slab_functionals import oblique_slab_settings
+
+        # (and PARSEC_OBLIQUE_SLAB_HYBRID_SECTORS, PARSEC_OBLIQUE_SLAB_META_GGA_SECTORS)
+        oblique_slab_settings()
         if _found_supercell is not None:
             # the mesh solved as its supercell: said in parsec.out too
             restart_notes = [*restart_notes, f" {_trim_route.note}"]
@@ -2164,6 +2244,12 @@ def _run(
         hybrid_on_device=hybrid_on_device,
         gamma_spin_on_device=gamma_spin_on_device,
         general_grid_on_device=_cupy_backend_selected(arguments, translation),
+        general_grid_symmetry_off=arguments.symmetry == "off"
+        or (
+            arguments.symmetry is None
+            and bool(getattr(translation, "ignore_symmetry", False))
+            and not bool(getattr(translation.problem.scf, "van_der_waals", False))
+        ),
     )
     if unsupported:
         features = ", ".join(unsupported)
@@ -2474,6 +2560,22 @@ def _run(
         from parsec_python.SCF.filter_degree import filter_degree_stall_setting
 
         filter_degree_stall_setting()
+        # PARSEC_ANDERSON_PERIOD / _DEPTH, PARSEC_MAGNETIZATION_MIXING / _ROTATION_MIXING, PARSEC_MIXING_STALL
+        from parsec_python.Mixer.schemes import validate_mixer_switches
+
+        validate_mixer_switches()
+        # PARSEC_FILTER_DEGREE_PLAN: the degree of each column of the later-SCF filter from its Ritz value
+        from parsec_python.Eigensolvers.filter_plan import (
+            filter_degree_plan_setting,
+            first_solve_locking_setting,
+            kpoint_filter_merge_setting,
+        )
+
+        filter_degree_plan_setting()
+        # PARSEC_FIRST_SOLVE_LOCKING: the converged columns of a converged first solve (band k-points) kept as they are
+        first_solve_locking_setting()
+        # PARSEC_KPOINT_FILTER_MERGE: the later filter of the k-point solvers with every degree in the same launches
+        kpoint_filter_merge_setting()
         # PARSEC_KPOINT_WAVEFUNCTIONS and PARSEC_GAMMA_PARSEC_DAT (parsec.dat of the k-point loops)
         from parsec_python.Output.parsec_dat import validate_settings as validate_parsec_dat_settings
 
@@ -2502,11 +2604,30 @@ def _run(
             from .SCF.sector_stability import spin_sector_stability_setting
 
             spin_sector_stability_setting()
+            # PARSEC_SPIN_FULL_GRID_STABILITY and PARSEC_SPIN_CONSTRAINED_START (the test of the state of the full grid,
+            # the moments held in the first iterations), read on every route of a spin run
+            from parsec_python.SCF.moment_constraint import spin_constrained_start_setting
+
+            from .SCF.full_grid_stability import spin_full_grid_stability_setting
+
+            spin_full_grid_stability_setting()
+            spin_constrained_start_setting()
             # PARSEC_SPIN_START: the start of the spin loops of the reference solver (a spin cell on its k-point loop)
-            from parsec_python.SCF.spin_polarized import spin_start_setting
+            from parsec_python.SCF.spin_polarized import (
+                spin_first_solve_setting,
+                spin_scf_start_setting,
+                spin_start_setting,
+            )
             from parsec_python.cli import spin_ionic_kpoint_setting
 
             spin_start_setting()
+            # PARSEC_SPIN_SCF_START, PARSEC_SPIN_FIRST_SOLVE: the start of run_spin_scf and its first solve
+            spin_scf_start_setting()
+            spin_first_solve_setting()
+            # PARSEC_SPIN_SRE_TEST: the residual test of the spin loops with one joined norm
+            from parsec_python.SCF.spin_residual import spin_sre_test_setting
+
+            spin_sre_test_setting()
             spin_ionic_kpoint_setting()
     except ValueError as error:
         print(f"Input error: {error}", file=sys.stderr)

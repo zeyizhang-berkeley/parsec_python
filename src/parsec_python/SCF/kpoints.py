@@ -44,6 +44,7 @@ from typing import Callable
 
 import numpy as np
 
+from .spin_residual import spin_loop_residual_metrics
 from ..Eigensolvers import (
     ChebDavSettings,
     ChebFFSettings,
@@ -59,6 +60,8 @@ from ..Hartree.variational import electrostatic_hartree
 from ..Hamiltonian.kpoint_operator import KPointExchangeHamiltonian, KPointKohnShamHamiltonian
 from ..Laplacian.finite_difference import bloch_laplacian_or_none
 from ..Mixer import make_mixer, potential_residual_metrics, preconditioned_mixer
+from ..Mixer.schemes import mixer_note, scheme_mixer
+from ..Mixer.ldos_preconditioner import refresh_ldos
 from ..SCF.pbc import PeriodicPreparedSinglePointSystem
 from ..SCF.spin_polarized import (
     _number_of_states_per_channel,
@@ -618,7 +621,9 @@ def run_scf_kpoints(
             KPointJob(
                 n_kpoints,
                 number_of_states,
-                lambda degree, tolerance=None: _eigval_settings(system, degree, tolerance),
+                lambda degree, tolerance=None: _eigval_settings(
+                    system, degree, tolerance, occupied_level=degree_schedule.occupied_level
+                ),
                 make_hamiltonian,
                 accumulate,
                 extras=kpoint_nonlocal_force if compute_forces else None,
@@ -672,7 +677,7 @@ def run_scf_kpoints(
         for iteration in range(1, settings.max_iterations + 1 + int(level_tolerance is not None)):
             if iteration > settings.max_iterations and not refining:
                 break
-            eigval_settings = _eigval_settings(system, filter_degree)
+            eigval_settings = _eigval_settings(system, filter_degree, occupied_level=degree_schedule.occupied_level)
 
             solve_potentials = {"V": input_potential}
             if meta is not None and meta.kinetic_potential(0) is not None:
@@ -751,6 +756,22 @@ def run_scf_kpoints(
                         density, density_symmetry, system.grid.volume_element
                     )
                     symmetrization = (report,)
+                if not refining:
+                    # Mixing_Preconditioner: ldos (Mixer/ldos_preconditioner.py): the LDOS at the Fermi level, the
+                    # density of the levels of every k-point with the LDOS weights in place of the occupations.
+                    def ldos_fields(target):
+                        ldos_weights = target.state_weights(stacked, fermi_level, state_weights)
+                        if ldos_weights is None:
+                            return [None]
+                        field = solver.accumulate(split_pooled(ldos_weights, eigenvalues_by_k))["density"]
+                        if density_symmetry is not None:
+                            # (the levels of the irreducible k-points: the group average, as for the density)
+                            field, _ = getattr(solver, "density_symmetrizer", symmetrize_density)(
+                                field, density_symmetry, system.grid.volume_element
+                            )
+                        return [field]
+
+                    refresh_ldos(mixer, ldos_fields)
 
             with timer.stage("hartree"):
                 hartree = system.solve_hartree(density, initial_potential=hartree_potential)
@@ -909,6 +930,8 @@ def run_scf_kpoints(
                 ),
                 settings.degree_decrease_after,
             )
+            # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py): the occupied level of every k-point
+            degree_schedule.note_levels(pooled_eigenvalues, pooled_occupations)
             if selected_residual < (
                 criterion if warm_start is None else loop_criterion(warm_start, criterion, first_residual)
             ):
@@ -1391,7 +1414,9 @@ def _spin_kpoint_loop(
             KPointJob(
                 2 * n_kpoints,
                 number_of_states,
-                lambda degree, tolerance=None: _eigval_settings(system, degree, tolerance),
+                lambda degree, tolerance=None: _eigval_settings(
+                    system, degree, tolerance, occupied_level=degree_schedule.occupied_level
+                ),
                 make_hamiltonian,
                 accumulate,
                 geometry=sector_geometry,
@@ -1405,7 +1430,7 @@ def _spin_kpoint_loop(
     # channels' residual (Mixer.preconditioner).
     mixer = warm_start_mixer(
         warm_start,
-        (lambda: preconditioned_mixer(build_mixer(system.input.mixing), system, channels=2))
+        (lambda: scheme_mixer(preconditioned_mixer(build_mixer(system.input.mixing), system, channels=2), channels=2))
         if meta is None
         else (lambda: meta.mixer(build_mixer, system.input.mixing)),
     )
@@ -1417,6 +1442,14 @@ def _spin_kpoint_loop(
     # Dynamic_Diag_Tol: 0.1 for the first iteration (parsec.F90:1106-1111).
     dynamic_tolerance = system.input.eigensolver.dynamic_tolerance
     diagonalization_tolerance = first_diagonalization_tolerance(system.input.eigensolver)
+    # PARSEC_SPIN_CONSTRAINED_START (SCF/moment_constraint.py): the local moments held in the first iterations
+    from .moment_constraint import MomentConstraint, constraint_record
+
+    constraint = (
+        None
+        if initial_potentials is not None
+        else MomentConstraint.for_loop(system, warm_start=warm_start, exchange_term=exchange_term)
+    )
 
     eigenvalues_up = eigenvalues_down = np.empty(0)
     occupations_up = occupations_down = np.empty(0)
@@ -1512,7 +1545,7 @@ def _spin_kpoint_loop(
         for iteration in range(1, settings.max_iterations + 1 + int(level_tolerance is not None)):
             if iteration > settings.max_iterations and not refining:
                 break
-            eigval_settings = _eigval_settings(system, filter_degree)
+            eigval_settings = _eigval_settings(system, filter_degree, occupied_level=degree_schedule.occupied_level)
 
             solve_potentials = {"up": input_potential_up, "down": input_potential_down}
             if meta is not None and meta.kinetic_potential(0) is not None:
@@ -1637,6 +1670,26 @@ def _spin_kpoint_loop(
                         density_down, density_symmetry, volume_element
                     )
                     symmetrization = (total_report, up_report, down_report)
+                if not refining:
+                    # Mixing_Preconditioner: ldos: the LDOS of each channel at the one Fermi level (run_scf_kpoints).
+                    def ldos_fields(target):
+                        ldos_weights = target.state_weights(pooled, fermi_level, state_weights)
+                        if ldos_weights is None:
+                            return [None, None]
+                        by_task_weights = split_pooled(ldos_weights[: eigenvalues_up.size], eigenvalues_by_spin_k[0]) + (
+                            split_pooled(ldos_weights[eigenvalues_up.size :], eigenvalues_by_spin_k[1])
+                        )
+                        ldos_parts = solver.accumulate(by_task_weights)
+                        fields = [ldos_parts.get("up", np.zeros(n_grid)), ldos_parts.get("down", np.zeros(n_grid))]
+                        if density_symmetry is not None:
+                            symmetrize_ldos = getattr(solver, "density_symmetrizer", symmetrize_density)
+                            fields = [
+                                symmetrize_ldos(field, density_symmetry, system.grid.volume_element)[0]
+                                for field in fields
+                            ]
+                        return fields
+
+                    refresh_ldos(mixer, ldos_fields)
 
             with timer.stage("hartree"):
                 hartree = system.solve_hartree(
@@ -1658,7 +1711,7 @@ def _spin_kpoint_loop(
                 input_combined = np.concatenate([input_potential_up, input_potential_down])
                 output_combined = np.concatenate([output_potential_up, output_potential_down])
                 density_combined = np.concatenate([density_up, density_down])
-                metrics = potential_residual_metrics(
+                metrics = spin_loop_residual_metrics(
                     input_combined,
                     output_combined,
                     density_combined,
@@ -1701,12 +1754,15 @@ def _spin_kpoint_loop(
                         energies, float(np.sum(parts["exchange_cross"]))
                     )
 
+                mixer_outputs = [output_potential_up, output_potential_down]
+                if constraint is not None:
+                    mixer_outputs = constraint.outputs_for_mixer(mixer_outputs, [density_up, density_down])
                 if meta is not None:
                     mixed_combined = np.concatenate(
                         meta.mix(
                             mixer,
                             [input_potential_up, input_potential_down],
-                            [output_potential_up, output_potential_down],
+                            mixer_outputs,
                             xc.kinetic_potentials,
                             iteration=iteration,
                             join=np.concatenate,
@@ -1716,23 +1772,25 @@ def _spin_kpoint_loop(
                     )
                 else:
                     mixed_combined = mixer.mix(
-                        input_combined, output_combined, iteration=iteration
+                        input_combined,
+                        output_combined if constraint is None else np.concatenate(mixer_outputs),
+                        iteration=iteration,
                     )
             lap = timer.lap()
             selected_residual = (
                 metrics.plain if settings.use_plain_residual else metrics.weighted
             )
             if dynamic_tolerance:
-                # parsec.F90:1302-1311 with this loop's one (combined) SRE.
+                # parsec.F90:1302-1311 with this loop's one joined SRE, or the per-channel ones (PARSEC_SPIN_SRE_TEST=max).
                 diagonalization_tolerance = next_diagonalization_tolerance(
-                    system.input.eigensolver, diagonalization_tolerance, (metrics.weighted,)
+                    system.input.eigensolver, diagonalization_tolerance, metrics.tolerance_residuals
                 )
             if callback is not None or exchange_term is not None or warm_start is not None:
                 first_k = eigenvalues_by_spin_k[0][0].size
                 record = SpinPolarizedSCFIteration(
                     iteration=iteration,
                     # PARSEC_FILTER_DEGREE_STALL: the NOTE of a restoration (once)
-                    filter_degree_note=degree_schedule.take_note(),
+                    filter_degree_note=degree_schedule.take_note() + mixer_note(mixer),
                     weighted_residual=metrics.weighted,
                     plain_residual=metrics.plain,
                     energies=energies,
@@ -1803,6 +1861,9 @@ def _spin_kpoint_loop(
                 if warm_start is None and convergence_criterion is None
                 else loop_criterion(warm_start, criterion, first_residual)
             )
+            if constraint is not None and constraint.holds():
+                # (no iteration converges while the penalty on the moments is held)
+                met = False
             if met and guard is not None and (fock_exact or not fock_loop):
                 # Test 2 of the guard: the channel densities keep the symmetry the sectors assume.  As on a
                 # cluster, noise shrinks with the residual and a broken state keeps its asymmetry: between the
@@ -1832,9 +1893,14 @@ def _spin_kpoint_loop(
             filter_degree = degree_schedule.after_iteration(
                 iteration, metrics.weighted, settings.approach_criterion, settings.degree_decrease_after
             )
+            # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py): the occupied level of both channels
+            degree_schedule.note_levels(pooled, pooled_occupations)
             if met:
                 converged = True
                 break
+            if constraint is not None and constraint.after_iteration(iteration, float(metrics.weighted), mixer):
+                if callback is not None:
+                    callback(constraint_record(constraint))
             if meta is not None:
                 meta.advance()
         # a loop that met its criterion and ran out of iterations while tightening it (test 2) has converged

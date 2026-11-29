@@ -329,6 +329,19 @@ def fortran_periodic_backend(
     )
 
 
+def _spinors_on_mpi_pools() -> bool:
+    """Whether the spinor k-point drivers of this run solve on the MPI k-point pools (``--mpi`` and
+    ``PARSEC_MPI_SPINOR_POOLS=auto``, ``parsec_python.acceleration.SCF.kpoint_pools``); ``False`` in one process or
+    without the accelerated package."""
+
+    try:
+        from ..acceleration.Parallel import mpi
+        from ..acceleration.SCF.kpoint_pools import mpi_spinor_pools_setting
+    except ImportError:
+        return False
+    return bool(mpi.requested() and mpi_spinor_pools_setting() == "auto")
+
+
 def fortran_spinor_backend(k_sampling=None, *, periodic: bool = False) -> IonicBackend:
     """The readable path of the spin-orbit and non-collinear drivers (Fortran-derived routines).
 
@@ -424,12 +437,17 @@ def fortran_spinor_backend(k_sampling=None, *, periodic: bool = False) -> IonicB
                 driver = run_self_consistent_soc_kpoints_spin_polarized
             else:
                 driver = run_self_consistent_soc_kpoints
+            # An MPI run on the k-point pools (PARSEC_MPI_SPINOR_POOLS=auto), which gather no spinors of the k-points:
+            # the terms of the forces summed by the ranks over their columns in the last step (compute_forces
+            # "fortran"); otherwise the spinors of every k-point kept for the forces, as before
+            pooled = _spinors_on_mpi_pools()
             return driver(
                 system,
                 k_points,
                 weights,
                 callback=callback,
-                keep_wavefunctions=True,
+                keep_wavefunctions=not pooled,
+                **({"compute_forces": "fortran"} if pooled else {}),
                 **start,
                 **start_state,
             )

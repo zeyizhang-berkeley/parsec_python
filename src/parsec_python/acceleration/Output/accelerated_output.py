@@ -451,6 +451,15 @@ class AcceleratedTextReporter:
                     ),
                 ]
             )
+        if getattr(stats, "atomic_start_solves", 0):
+            # PARSEC_ATOMIC_START: the first solves that started from the pseudo-atomic orbitals
+            lines.append(
+                f" GPU initial-eigensolver atomic starts = {stats.atomic_start_solves:12d}"
+                f" (orbitals {stats.atomic_start_build_seconds:.6f} s, Ritz step {stats.atomic_start_seconds:.6f} s)"
+            )
+        if getattr(stats, "atomic_start_refusal", ""):
+            # PARSEC_ATOMIC_START=auto kept the random start (an open shell at the Fermi level)
+            lines.append(f" GPU initial-eigensolver atomic start not taken: {stats.atomic_start_refusal}")
         if (
             stats.initial_bound_seconds
             or stats.initial_filter_seconds

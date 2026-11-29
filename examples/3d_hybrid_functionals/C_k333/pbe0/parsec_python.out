@@ -4,7 +4,7 @@
   PARSEC-PYTHON - Modular real-space DFT program
   PARSEC-like report; Python real-space implementation
 
- starting run on 24-Nov-2026 03:46:33 -0800
+ starting run on 28-Nov-2026 18:23:15 -0800
  input file: examples/3d_hybrid_functionals/C_k333/pbe0/parsec.in
  Routines: Fortran-derived, the default for bulk cells whose space group sets the grid (Use_Fortran_Routines: .false. selects Andrew Grieder's); Andrew Grieder's routines would not compute: Pseudopotential_Format: fhipp
 
@@ -82,7 +82,7 @@
  -------------------------------------------
  Device            = GPU (NVIDIA A100-SXM4-80GB)
  GPUs              = 1 active, index 0
- Eigensolver       = device-resident Ritz subspaces (filter, QR and Rayleigh-Ritz on the device)
+ Eigensolver       = device-resident Ritz subspaces (filter and Rayleigh-Ritz on the device)
  Workers           = one thread per GPU; the k-points and spin channels are dealt out to them
 
  Atom data:
@@ -221,22 +221,22 @@ Abelian subgroup contains only the Identity operation
 
  Setup timings [sec]
  --------------------------------------------------
- Pseudopotential loading       :     0.010070
- Grid-domain construction      :     0.002768
- Finite-difference construction:     0.140500
- Local ionic potential setup   :     0.065550
- Nonlocal ionic projector setup:     0.037399
- Initial valence-density setup :     0.006822
- Core-density setup            :     0.000064
- Ion-ion energy setup           :     0.002868
- Preparation wall time          :     0.297097
+ Pseudopotential loading       :     0.010957
+ Grid-domain construction      :     0.003638
+ Finite-difference construction:     0.143694
+ Local ionic potential setup   :     0.063082
+ Nonlocal ionic projector setup:     0.035819
+ Initial valence-density setup :     0.005231
+ Core-density setup            :     0.000056
+ Ion-ion energy setup           :     0.002822
+ Preparation wall time          :     0.297234
  --------------------------------------------------
 
  kpoint_symmetry_detection = skipped: the k-point sectors take a bulk orthorhombic box of row-major points, not this grid
  SCF iter #   1
 
- Diagonalization time [sec] :       4.56,      tdiag_sum =        4.56
- Iteration time [sec]       :       4.60
+ Diagonalization time [sec] :       3.24,      tdiag_sum =        3.24
+ Iteration time [sec]       :       3.26
 
  Eigensolver residual max [Ry] :   2.8231e-06
 
@@ -273,8 +273,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.39,      tdiag_sum =        4.95
- Iteration time [sec]       :       0.41
+ Diagonalization time [sec] :       0.18,      tdiag_sum =        3.42
+ Iteration time [sec]       :       0.20
 
  Eigensolver residual max [Ry] :   1.5697e-02
 
@@ -312,8 +312,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.39,      tdiag_sum =        5.34
- Iteration time [sec]       :       0.41
+ Diagonalization time [sec] :       0.18,      tdiag_sum =        3.60
+ Iteration time [sec]       :       0.20
 
  Eigensolver residual max [Ry] :   3.0843e-02
 
@@ -351,8 +351,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.39,      tdiag_sum =        5.73
- Iteration time [sec]       :       0.41
+ Diagonalization time [sec] :       0.18,      tdiag_sum =        3.78
+ Iteration time [sec]       :       0.20
 
  Eigensolver residual max [Ry] :   1.8281e-02
 
@@ -390,8 +390,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.39,      tdiag_sum =        6.12
- Iteration time [sec]       :       0.41
+ Diagonalization time [sec] :       0.18,      tdiag_sum =        3.96
+ Iteration time [sec]       :       0.20
 
  Eigensolver residual max [Ry] :   1.1059e-02
 
@@ -429,8 +429,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   6
 
- Diagonalization time [sec] :       0.37,      tdiag_sum =        6.49
- Iteration time [sec]       :       0.39
+ Diagonalization time [sec] :       0.18,      tdiag_sum =        4.13
+ Iteration time [sec]       :       0.19
 
  Eigensolver residual max [Ry] :   6.3707e-03
 
@@ -468,8 +468,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   7
 
- Diagonalization time [sec] :       0.35,      tdiag_sum =        6.84
- Iteration time [sec]       :       0.37
+ Diagonalization time [sec] :       0.20,      tdiag_sum =        4.34
+ Iteration time [sec]       :       0.22
 
  Eigensolver residual max [Ry] :   3.3949e-03
 
@@ -511,13 +511,13 @@ Abelian subgroup contains only the Identity operation
    E_x (start orbitals)          =          -6.42665499 [Ry]
    Total Energy (PBE0) of them   =         -22.75927603 [Ry]
    The start stopped below a residual of 1.00E-04 Ry (adaptive criterion): its energy is that of a start, not a converged semilocal energy
-   ACE operator: 8 orbitals, max|M - M^T|/max|M| = 2.6E-16
-   Exact exchange: 9230 pair-density Poisson solves, 0.21 s of 0.45 s (FFT pair potentials on the 32x32x32 box, exchange kernel: bulk, k-mesh 3x3x3, q+G=0: gygi-baldereschi (x_gamma extrapolation: 1/r component, auxiliary exponent 0 bohr^2 (the limit a -> 0), element 803.3629385 Ry); 14 k-points of the time-reversal-reduced mesh 3x3x3; W = V_x U by cuFFT on 1 GPU(s), ACE of every k-point on the GPU of its eigensolver)
+   ACE operator: 8 orbitals, max|M - M^T|/max|M| = 2.8E-16
+   Exact exchange: 9230 pair-density Poisson solves, 0.18 s of 0.34 s (FFT pair potentials on the 32x32x32 box, exchange kernel: bulk, k-mesh 3x3x3, q+G=0: gygi-baldereschi (x_gamma extrapolation: 1/r component, auxiliary exponent 0 bohr^2 (the limit a -> 0), element 803.3629385 Ry); 14 k-points of the time-reversal-reduced mesh 3x3x3; W = V_x U by cuFFT on 1 GPU(s), ACE of every k-point on the GPU of its eigensolver)
 
  SCF iter #   1
 
- Diagonalization time [sec] :       0.65,      tdiag_sum =        7.50
- Iteration time [sec]       :       0.68
+ Diagonalization time [sec] :       0.44,      tdiag_sum =        4.77
+ Iteration time [sec]       :       0.46
 
  Eigensolver residual max [Ry] :   2.3041e-02
 
@@ -558,8 +558,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =        7.91
- Iteration time [sec]       :       0.45
+ Diagonalization time [sec] :       0.22,      tdiag_sum =        4.99
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   1.3329e-02
 
@@ -600,8 +600,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =        8.32
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        5.20
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   8.2654e-03
 
@@ -642,8 +642,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =        8.73
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        5.41
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   5.5217e-03
 
@@ -684,8 +684,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =        9.15
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        5.62
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   3.6864e-03
 
@@ -726,8 +726,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   6
 
- Diagonalization time [sec] :       0.39,      tdiag_sum =        9.54
- Iteration time [sec]       :       0.42
+ Diagonalization time [sec] :       0.22,      tdiag_sum =        5.84
+ Iteration time [sec]       :       0.25
 
  Eigensolver residual max [Ry] :   2.4620e-03
 
@@ -776,12 +776,12 @@ Abelian subgroup contains only the Identity operation
    Total Energy (PBE0)            =         -22.76124711 [Ry]
    Inner SCF: stopped below a residual of 3.76E-05 Ry (adaptive criterion)
    ACE operator: 8 orbitals, max|M - M^T|/max|M| = 2.4E-16
-   Exact exchange: 9230 pair-density Poisson solves, 0.09 s of 0.21 s (FFT pair potentials on the 32x32x32 box, exchange kernel: bulk, k-mesh 3x3x3, q+G=0: gygi-baldereschi (x_gamma extrapolation: 1/r component, auxiliary exponent 0 bohr^2 (the limit a -> 0), element 803.3629385 Ry); 14 k-points of the time-reversal-reduced mesh 3x3x3; W = V_x U by cuFFT on 1 GPU(s), ACE of every k-point on the GPU of its eigensolver)
+   Exact exchange: 9230 pair-density Poisson solves, 0.09 s of 0.22 s (FFT pair potentials on the 32x32x32 box, exchange kernel: bulk, k-mesh 3x3x3, q+G=0: gygi-baldereschi (x_gamma extrapolation: 1/r component, auxiliary exponent 0 bohr^2 (the limit a -> 0), element 803.3629385 Ry); 14 k-points of the time-reversal-reduced mesh 3x3x3; W = V_x U by cuFFT on 1 GPU(s), ACE of every k-point on the GPU of its eigensolver)
 
  SCF iter #   1
 
- Diagonalization time [sec] :       0.65,      tdiag_sum =       10.19
- Iteration time [sec]       :       0.67
+ Diagonalization time [sec] :       0.44,      tdiag_sum =        6.28
+ Iteration time [sec]       :       0.46
 
  Eigensolver residual max [Ry] :   1.7857e-03
 
@@ -822,8 +822,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =       10.60
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        6.49
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   1.1460e-03
 
@@ -864,8 +864,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =       11.01
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        6.70
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   7.8611e-04
 
@@ -906,8 +906,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =       11.42
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        6.92
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   5.2433e-04
 
@@ -948,8 +948,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =       11.84
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        7.13
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   3.5327e-04
 
@@ -997,13 +997,13 @@ Abelian subgroup contains only the Identity operation
    Estimated exchange error      =            1.392E-06 [Ry]   (tolerance 1.0E-08): continue
    Total Energy (PBE0)            =         -22.76126206 [Ry]
    Inner SCF: stopped below a residual of 1.66E-06 Ry (adaptive criterion)
-   ACE operator: 8 orbitals, max|M - M^T|/max|M| = 2.4E-16
-   Exact exchange: 9230 pair-density Poisson solves, 0.09 s of 0.20 s (FFT pair potentials on the 32x32x32 box, exchange kernel: bulk, k-mesh 3x3x3, q+G=0: gygi-baldereschi (x_gamma extrapolation: 1/r component, auxiliary exponent 0 bohr^2 (the limit a -> 0), element 803.3629385 Ry); 14 k-points of the time-reversal-reduced mesh 3x3x3; W = V_x U by cuFFT on 1 GPU(s), ACE of every k-point on the GPU of its eigensolver)
+   ACE operator: 8 orbitals, max|M - M^T|/max|M| = 2.3E-16
+   Exact exchange: 9230 pair-density Poisson solves, 0.09 s of 0.21 s (FFT pair potentials on the 32x32x32 box, exchange kernel: bulk, k-mesh 3x3x3, q+G=0: gygi-baldereschi (x_gamma extrapolation: 1/r component, auxiliary exponent 0 bohr^2 (the limit a -> 0), element 803.3629385 Ry); 14 k-points of the time-reversal-reduced mesh 3x3x3; W = V_x U by cuFFT on 1 GPU(s), ACE of every k-point on the GPU of its eigensolver)
 
  SCF iter #   1
 
- Diagonalization time [sec] :       0.63,      tdiag_sum =       12.46
- Iteration time [sec]       :       0.65
+ Diagonalization time [sec] :       0.41,      tdiag_sum =        7.54
+ Iteration time [sec]       :       0.44
 
  Eigensolver residual max [Ry] :   2.8285e-04
 
@@ -1044,8 +1044,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =       12.88
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        7.75
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   1.6939e-04
 
@@ -1086,8 +1086,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =       13.29
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        7.96
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   1.1182e-04
 
@@ -1128,8 +1128,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =       13.70
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        8.17
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   7.6668e-05
 
@@ -1170,8 +1170,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =       14.12
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        8.39
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   5.1792e-05
 
@@ -1212,8 +1212,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   6
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =       14.53
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        8.60
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   3.5094e-05
 
@@ -1261,13 +1261,13 @@ Abelian subgroup contains only the Identity operation
    Estimated exchange error      =            1.864E-08 [Ry]   (tolerance 1.0E-08): continue
    Total Energy (PBE0)            =         -22.76126224 [Ry]
    Inner SCF: levels converged by 1 eigensolver passes at its last Hamiltonian (last move 1.1E-10 Ry)
-   ACE operator: 8 orbitals, max|M - M^T|/max|M| = 2.4E-16
-   Exact exchange: 9230 pair-density Poisson solves, 0.09 s of 0.20 s (FFT pair potentials on the 32x32x32 box, exchange kernel: bulk, k-mesh 3x3x3, q+G=0: gygi-baldereschi (x_gamma extrapolation: 1/r component, auxiliary exponent 0 bohr^2 (the limit a -> 0), element 803.3629385 Ry); 14 k-points of the time-reversal-reduced mesh 3x3x3; W = V_x U by cuFFT on 1 GPU(s), ACE of every k-point on the GPU of its eigensolver)
+   ACE operator: 8 orbitals, max|M - M^T|/max|M| = 2.3E-16
+   Exact exchange: 9230 pair-density Poisson solves, 0.09 s of 0.22 s (FFT pair potentials on the 32x32x32 box, exchange kernel: bulk, k-mesh 3x3x3, q+G=0: gygi-baldereschi (x_gamma extrapolation: 1/r component, auxiliary exponent 0 bohr^2 (the limit a -> 0), element 803.3629385 Ry); 14 k-points of the time-reversal-reduced mesh 3x3x3; W = V_x U by cuFFT on 1 GPU(s), ACE of every k-point on the GPU of its eigensolver)
 
  SCF iter #   1
 
- Diagonalization time [sec] :       0.62,      tdiag_sum =       15.15
- Iteration time [sec]       :       0.65
+ Diagonalization time [sec] :       0.44,      tdiag_sum =        9.04
+ Iteration time [sec]       :       0.47
 
  Eigensolver residual max [Ry] :   8.9634e-05
 
@@ -1308,8 +1308,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =       15.56
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        9.25
+ Iteration time [sec]       :       0.24
 
  Eigensolver residual max [Ry] :   3.1830e-05
 
@@ -1350,8 +1350,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =       15.98
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.25,      tdiag_sum =        9.51
+ Iteration time [sec]       :       0.28
 
  Eigensolver residual max [Ry] :   1.1781e-05
 
@@ -1392,8 +1392,8 @@ Abelian subgroup contains only the Identity operation
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.41,      tdiag_sum =       16.39
- Iteration time [sec]       :       0.44
+ Diagonalization time [sec] :       0.28,      tdiag_sum =        9.78
+ Iteration time [sec]       :       0.30
 
  Eigensolver residual max [Ry] :   7.9818e-06
 
@@ -1441,7 +1441,7 @@ Abelian subgroup contains only the Identity operation
    Estimated exchange error      =            3.038E-10 [Ry]   (tolerance 1.0E-08): converged
    Total Energy (PBE0)            =         -22.76126224 [Ry]
    Inner SCF: levels converged by 1 eigensolver passes at its last Hamiltonian (last move 3.2E-11 Ry)
-   Exact exchange: 3182 pair-density Poisson solves, 0.04 s of 0.12 s (FFT pair potentials on the 32x32x32 box, exchange kernel: bulk, k-mesh 3x3x3, q+G=0: gygi-baldereschi (x_gamma extrapolation: 1/r component, auxiliary exponent 0 bohr^2 (the limit a -> 0), element 803.3629385 Ry); 14 k-points of the time-reversal-reduced mesh 3x3x3; W = V_x U by cuFFT on 1 GPU(s), ACE of every k-point on the GPU of its eigensolver)
+   Exact exchange: 3182 pair-density Poisson solves, 0.04 s of 0.10 s (FFT pair potentials on the 32x32x32 box, exchange kernel: bulk, k-mesh 3x3x3, q+G=0: gygi-baldereschi (x_gamma extrapolation: 1/r component, auxiliary exponent 0 bohr^2 (the limit a -> 0), element 803.3629385 Ry); 14 k-points of the time-reversal-reduced mesh 3x3x3; W = V_x U by cuFFT on 1 GPU(s), ACE of every k-point on the GPU of its eigensolver)
 
 
  Hybrid functional PBE0: generalized Kohn-Sham energies
@@ -1459,7 +1459,7 @@ Abelian subgroup contains only the Identity operation
    Total Energy (PBE0)         =           -22.76126224 [Ry]
 
  Fock loop converged after 4 outer iterations (estimated exchange error 3.04E-10 Ry < 1.0E-08 Ry).
- Exact exchange: 40102 pair-density Poisson solves in 1.18 s (0.52 s in the solver); Fock loop 18.38 s, 7 SCF iterations of the PBE start
+ Exact exchange: 40102 pair-density Poisson solves in 1.09 s (0.51 s in the solver); Fock loop 11.70 s, 7 SCF iterations of the PBE start
  Pair-density Poisson solver: FFT pair potentials on the 32x32x32 box, exchange kernel: bulk, k-mesh 3x3x3, q+G=0: gygi-baldereschi (x_gamma extrapolation: 1/r component, auxiliary exponent 0 bohr^2 (the limit a -> 0), element 803.3629385 Ry); 14 k-points of the time-reversal-reduced mesh 3x3x3; W = V_x U by cuFFT on 1 GPU(s), ACE of every k-point on the GPU of its eigensolver
  Valence band maximum          =           1.51429967 [Ry] =    20.603258 [eV] (k-point 1)
  Conduction band minimum       =           1.97109889 [Ry] =    26.818377 [eV] (k-point 4)
@@ -1468,53 +1468,54 @@ Abelian subgroup contains only the Identity operation
 
 Self-consistency convergence achieved.
 
-Time for self-consistent field [sec] :      18.39,    tdiag_sum =       16.39
+Time for self-consistent field [sec] :      11.71,    tdiag_sum =        9.78
 Time spent on Hartree potential [sec] :        0.17
 
  Initial Hamiltonian component timings [sec]
  --------------------------------------------------
- Finite-difference (-nabla^2) :     0.140500
- V_ion diagonal/local         :     0.065550
- V_ion nonlocal projectors    :     0.037399
- Initial V_xc (PBE0)             :     0.008426
- Component subtotal             :     0.251876
+ Finite-difference (-nabla^2) :     0.143694
+ V_ion diagonal/local         :     0.063082
+ V_ion nonlocal projectors    :     0.035819
+ Initial V_xc (PBE0)             :     0.008545
+ Component subtotal             :     0.251139
  --------------------------------------------------
 
  SCF timing analysis [sec]
  --------------------------------------------------
- Initial Hartree potential      :     0.008079
- Initial exchange-correlation   :     0.008426
+ Initial Hartree potential      :     0.006088
+ Initial exchange-correlation   :     0.008545
  Hamiltonian binding subtotal  :     0.000000
- Diagonalization subtotal       :    16.387872
- Occupation/density subtotal   :     0.300447
- Hartree potential subtotal     :     0.174762
- Exchange-correlation subtotal  :     0.211033
- Mixing/energy subtotal         :     0.021072
- SCF wall time                   :    18.384412
+ Diagonalization subtotal       :     9.781359
+ Occupation/density subtotal   :     0.271706
+ Hartree potential subtotal     :     0.168967
+ Exchange-correlation subtotal  :     0.208805
+ Mixing/energy subtotal         :     0.021129
+ SCF wall time                   :    11.699333
  --------------------------------------------------
 
  K-point solver detail
  --------------------------------------------------
  kpoint_symmetry_detection = skipped: the k-point sectors take a bulk orthorhombic box of row-major points, not this grid
  Workers                        :            1
- Solver and worker start-up     :     0.005440
+ Solver and worker start-up     :     0.010162
  Summed over the workers [worker-sec]
-   Bloch Hamiltonian (projectors) :     0.604344
-   Operator upload              :     0.324690
-   Eigensolver                  :     5.913510
-   Density of the k-points      :     0.048355
+   Bloch Hamiltonian (projectors) :     0.628419
+   Operator upload              :     0.344328
+   Eigensolver                  :     3.361869
+   Density of the k-points      :     0.033953
  Device eigensolver [worker-sec]
-   Lanczos bounds               :     0.550490
-   Chebyshev filter             :     4.266453
-   Orthonormalization           :     0.461083
-   Rayleigh-Ritz                :     0.306339
-   Residuals                    :     0.230030
+   Lanczos bounds               :     0.428099
+   Chebyshev filter             :     2.010037
+   Orthonormalization           :     0.112816
+   Rayleigh-Ritz                :     0.609758
+   Residuals                    :     0.108516
  Eigensolver counters
    First solves                 :           14
    Subspace steps               :           84
    Extra CHEBFF cycles          :          153
-   Operator applications        :         7104
-   Application columns          :        73478
+   Operator applications        :         6054
+   Application columns          :        72806
+   Generalized Ritz passes      :          251
  --------------------------------------------------
 
 Converged eigenvalues by k-point
@@ -1680,5 +1681,5 @@ are not calculated by this Python single-point implementation.
  =================================================================
  parsec.dat: examples/3d_hybrid_functionals/C_k333/pbe0/parsec.dat (potential and density of 1 spin channel(s) on 32768 points, 56 wavefunction(s))
  eigen.dat: examples/3d_hybrid_functionals/C_k333/pbe0/eigen.dat
- Total Python wall time [sec] :       18.74
+ Total Python wall time [sec] :       12.08
 Text log: examples/3d_hybrid_functionals/C_k333/pbe0/parsec.out

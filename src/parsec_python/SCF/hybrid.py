@@ -112,8 +112,8 @@ from .fock_stability import (
     SpinStabilityTest,
     dexx_floor_setting,
     operator_bias,
-    single_point,
     spin_stability_setting,
+    tested_result,
 )
 from ..V_xc.exchange_operator import (
     CompressedExchange,
@@ -451,9 +451,14 @@ INSTABILITY_FACTOR = 10.0
 FRACTIONAL_REPORT = 0.01
 
 
-def fock_loop_diagnostics(records: Sequence[ExchangeLoopIteration], occupations) -> dict:
+def fock_loop_diagnostics(records: Sequence[ExchangeLoopIteration], occupations, *, absolute: bool = False) -> dict:
     """``convergence_ratio``, ``remaining_energy``, ``instability`` and
     ``fractional_occupation`` of a Fock loop (see :class:`FockLoopSummary`).
+
+    ``absolute`` compares ``|dexx|`` (the loop of the interpolated exchange of
+    ``PARSEC_FOCK_ISDF``, whose dexx can be negative on the way without an
+    instability); otherwise a negative dexx counts as zero, and any rise after
+    it as an instability.
 
     Measured on a ring of 12 hydrogen atoms (bond 1.40 bohr, PBE0, 80 K;
     2026-11-06): the PBE start is a symmetric ensemble (the degenerate +-3
@@ -477,6 +482,8 @@ def fock_loop_diagnostics(records: Sequence[ExchangeLoopIteration], occupations)
         error = record.estimated_error
         if error is None:
             continue
+        if absolute:
+            error = abs(float(error))
         if smallest < float("inf") and error > INSTABILITY_FACTOR * smallest and instability is None:
             instability = int(record.iteration)
         smallest = min(smallest, max(float(error), 1.0e-300))
@@ -1170,6 +1177,16 @@ def run_hybrid_scf(
         keywords["iteration_state_callback"] = iteration_state_callback
     # The SCF loops of the Fock loop: the engine's (k-point loops) or run_scf.
     run_loop = getattr(engine, "run_scf", None) or run_scf
+    # PARSEC_FOCK_ISDF: the interpolated pair densities of the device engine of one process (clusters, Gamma cells);
+    # every other engine (MPI ranks, k-points, the host) is refused before the start (the value is checked here too).
+    from ..V_xc.exact_exchange import ISDF_SETTING, fock_isdf_setting
+
+    if fock_isdf_setting() is not None and getattr(engine, "isdf", None) is None:
+        raise NotImplementedError(
+            f"{ISDF_SETTING} interpolates the pair densities of the exchange of a cluster or a cell at the Gamma point "
+            "on the devices of one process; this Fock loop (several MPI ranks, k-points or the host engine) solves "
+            f"every pair: unset {ISDF_SETTING} or set it to off"
+        )
     # An engine whose orbitals may lie in sectors that give the partners of a degenerate level one occupation tests the
     # results of the start and of every inner loop (``weighted_guard``: it raises where a partly filled level would
     # need what those sectors cannot hold, :class:`parsec_python.acceleration.SCF.hybrid.DeviceFockEngine`).
@@ -1346,7 +1363,8 @@ def run_hybrid_scf(
     inner = None
     exchange_energy = previous_energy
     # The last outer iteration allowed: Exx_Max_Iter, and again as many for the stability test of a spin-symmetric
-    # state from where it starts (RETURN_ITERATIONS to go back to that state).
+    # state from where it starts (RETURN_ITERATIONS to go back to that state, at least SETTLE_ITERATIONS after the
+    # first stop of its continuation on an estimated exchange error whose magnitude is not below the tolerance).
     limit = settings.max_iterations
     outer = 0
     while outer < limit:
@@ -1403,8 +1421,12 @@ def run_hybrid_scf(
         # before (an extrapolated one, Exx_Outer_Mixing, or the one a
         # rejected extrapolation went back to): the stop test is dexx of a
         # plain ACE of the orbitals before.
+        # The interpolated exchange of PARSEC_FOCK_ISDF is not exactly quadratic in the density matrix, so its dexx
+        # can fall below zero before the loop has converged: such a loop stops at |dexx| < Exx_Tolerance (as Quantum
+        # ESPRESSO's loop of an approximate exchange does), with a NOTE where dexx is negative.
+        interpolated = getattr(engine, "isdf", None) is not None
         converged = bool(
-            estimated_error < settings.tolerance
+            (abs(estimated_error) if interpolated else estimated_error) < settings.tolerance
             and inner.converged
             and criteria.tight(inner)
             and plain
@@ -1421,7 +1443,14 @@ def run_hybrid_scf(
         returning = False
         if stability.probing:
             verdict = stability.observe(sets, outer)
-            if verdict == "stable" or (last and stability.decide(sets, float(energies.total), converged, outer) == "return"):
+            if verdict != "stable" and last:
+                verdict = stability.decide(sets, float(energies.total), converged, outer, error=estimated_error)
+                if verdict == "continue":
+                    # The continuation stopped on an estimated exchange error whose magnitude is not below the
+                    # tolerance: plain steps on, until it is, up to SETTLE_ITERATIONS from its first such stop.
+                    last = False
+                    limit = max(limit, int(stability.settle_limit))
+            if verdict in ("stable", "return"):
                 special = stability.return_sets(engine, sets)
                 if special is not None:
                     returning = True
@@ -1429,7 +1458,7 @@ def run_hybrid_scf(
                     limit = outer + RETURN_ITERATIONS
                 else:
                     stability.abandon("the copies of its orbitals do not fit the device memory: the loop goes on from where it is")
-        elif converged and stability.waiting and single_point(inner):
+        elif converged and stability.waiting and tested_result(inner):
             special = stability.start(engine, sets, float(energies.total), outer)
             if special is not None:
                 last = False
@@ -1538,6 +1567,11 @@ def run_hybrid_scf(
             )
         else:
             applications = occupied_applications
+        if interpolated and estimated_error < 0.0:
+            note = (note + "; " if note else "") + (
+                "NOTE: dexx is negative (the interpolated exchange of PARSEC_FOCK_ISDF is not exactly quadratic in "
+                "the density matrix): the loop stops at |dexx| below Exx_Tolerance"
+            )
         step_seconds = perf_counter() - step_started
         step_solves = sum(application.pair_solves for application in applications)
         step_poisson = sum(application.poisson_seconds for application in applications)
@@ -1587,16 +1621,20 @@ def run_hybrid_scf(
         after_loop(system, inner, callback=callback, records=tuple(records))
     seconds = perf_counter() - started
     final_occupations = _final_occupations(inner)
-    diagnostics = fock_loop_diagnostics(records, final_occupations)
+    # (a negative dexx of the interpolated exchange is no instability: |dexx| is compared there)
+    absolute = getattr(engine, "isdf", None) is not None
+    diagnostics = fock_loop_diagnostics(records, final_occupations, absolute=absolute)
     if stability.start_iteration is not None:
         # The rise of dexx that the displacement of the stability test makes is not an instability of the loop: that
         # is looked for before the test, the convergence after it.
         diagnostics = {
             **fock_loop_diagnostics(
-                [record for record in records if record.iteration > stability.start_iteration], final_occupations
+                [record for record in records if record.iteration > stability.start_iteration], final_occupations,
+                absolute=absolute,
             ),
             "instability": fock_loop_diagnostics(
-                [record for record in records if record.iteration <= stability.start_iteration], final_occupations
+                [record for record in records if record.iteration <= stability.start_iteration], final_occupations,
+                absolute=absolute,
             )["instability"],
         }
     summary = FockLoopSummary(

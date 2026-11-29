@@ -577,7 +577,11 @@ class TrimTests(unittest.TestCase):
             for result in report["pooled"]:
                 self.assertTrue(result["converged"])
                 self.assertEqual(result["pairs"], serial["pairs"])
-                self.assertEqual(result["iterations"], serial["iterations"])
+                # the pooled loops and the loop of one process agree to round-off, and the residual of their eighth
+                # step lies at the criterion of 1e-7 (9.97e-8, 1.0018e-7, 1.00007e-7 in the runs seen): which of them
+                # stops there and which one step later is chance, with either route of the Rayleigh-Ritz (one process
+                # 8 steps against 9 of three pools on the host before PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES too)
+                self.assertLessEqual(abs(result["iterations"] - serial["iterations"]), 1)
                 self.assertAlmostEqual(result["energy"], serial["energy"], delta=1.0e-8)
 
     def test_the_real_gamma_point_on_pools(self) -> None:

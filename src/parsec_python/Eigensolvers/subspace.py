@@ -28,6 +28,7 @@ from typing import Any
 import numpy as np
 
 from .chebyshev import FilterBlock, subspace_filter, subspace_filter_blocks
+from .filter_plan import later_filter_blocks
 from .orthogonalize import orthonormalize
 from .rayleigh_ritz import rayleigh_ritz
 from .spectral_bounds import LanczosBoundResult, lanczos_upper_bound, spectral_bound
@@ -60,6 +61,10 @@ class SubspaceSettings:
     without a clamp, ``lanczos_steps`` when it is ``None``).  1.5's single filter degree for all vectors is not
     taken over: on Si5H12 (20 states, degree 15) a later SUBSPACE call of 1.5 costs 330 Hamiltonian products
     against 313 with the split degrees, 5 % more, and saves no SCF iterations.
+
+    ``occupied_level`` (Ry) is the highest occupied level of the SCF step before, which the loops set only under
+    ``PARSEC_FILTER_DEGREE_PLAN=rate`` (:mod:`.filter_plan`: the degree of a column from the rate of its Ritz
+    value); ``None`` keeps PARSEC's split.
     """
 
     polynomial_degree: int = 15
@@ -73,6 +78,7 @@ class SubspaceSettings:
     scaled_filter: bool = False
     bounds: str = "parsec"
     bound_steps: int | None = None
+    occupied_level: float | None = None
 
     def __post_init__(self) -> None:
         if self.lower_bound_rule not in ("monotone", "smart", "adaptive"):
@@ -407,12 +413,16 @@ def run_subspace_filter(
     )
     # PARSEC rounds the degree split to complete memory blocks.  The first
     # ceil(number_of_full_blocks/2) blocks get p-delta; all other complete
-    # blocks and any final partial block get p+delta.
-    blocks = subspace_filter_blocks(
-        state.working_states,
-        settings.block_size,
+    # blocks and any final partial block get p+delta (or, under
+    # PARSEC_FILTER_DEGREE_PLAN=rate, the degree of each column's Ritz value).
+    blocks = later_filter_blocks(
+        settings,
+        state.eigenvalues,
+        lower_bound,
+        upper_bound,
         degree,
-        settings.degree_delta,
+        state.working_states,
+        first_pass=state.first_filter,
     )
 
     # Stage 2: in the non-BETA Fortran branch, lower_bound is both the start of
@@ -428,6 +438,7 @@ def run_subspace_filter(
         upper_bound=upper_bound,
         block_size=settings.block_size,
         reset_recurrence_per_block=settings.reset_recurrence_per_block,
+        blocks=blocks,
         # Chebyshev_Scaled (1.5: lowerb0 = aL, subspace.f90z:449-453).
         reference_eigenvalue=(
             float(np.min(state.eigenvalues)) if settings.scaled_filter else None

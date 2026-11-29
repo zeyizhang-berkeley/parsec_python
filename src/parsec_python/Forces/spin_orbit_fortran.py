@@ -555,6 +555,51 @@ def spinor_force_fields(result) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     return density, residual, np.asarray(xc, dtype=np.float64)
 
 
+def kpoint_spinor_force_terms(system, k_point, weight: float, spinors, occupations) -> tuple[np.ndarray, np.ndarray]:
+    """``(Kleinman-Bylander, spin-orbit)`` forces ``(atoms, 3)`` of the spinors ``spinors`` (host, ``(2 n_grid,
+    states)``) at ``k_point`` (``None``: an isolated system) of weight ``weight`` with their occupations: the terms of
+    :func:`compute_spin_orbit_forces` for one block of states, sums over the states (any subset of them gives its part:
+    the ranks of the MPI k-point pools, :class:`parsec_python.SCF.kpoints_soc.FortranSpinorForceExtras`)."""
+
+    from .nonlocal_force import build_nonlocal_projector_gradients
+    from .periodic import build_periodic_projector_gradients, radial_slope_setting
+
+    atoms = system.atoms
+    count = len(atoms)
+    specifications = system.input.pseudopotentials
+    cell = getattr(system.input, "periodic_cell", None)
+    lattice = None if cell is None else np.asarray(cell.lattice_vectors, dtype=np.float64)
+    if lattice is None:
+        operator = system.nonlocal_operator
+        gradients = build_nonlocal_projector_gradients(
+            system.grid, atoms, system.pseudopotentials, specifications
+        )
+    else:
+        from ..V_ion import build_nonlocal_projectors
+
+        operator = build_nonlocal_projectors(
+            system.grid, atoms, system.pseudopotentials, specifications, lattice,
+            k_point=k_point,
+        )
+        gradients = build_periodic_projector_gradients(
+            system.grid, atoms, system.pseudopotentials, specifications, lattice,
+            k_point, radial_slopes=radial_slope_setting(),
+        )
+    separable = spinor_nonlocal_forces(
+        operator, gradients, spinors, occupations, count, weight=weight
+    )
+    soc_projectors = build_spin_orbit_projectors(
+        system.grid, atoms, system.pseudopotentials, specifications, lattice, k_point
+    )
+    soc_gradients = build_spin_orbit_projector_gradients(
+        system.grid, atoms, system.pseudopotentials, specifications, lattice, k_point
+    )
+    spin_orbit = spin_orbit_forces(
+        soc_projectors, soc_gradients, spinors, occupations, count, weight=weight
+    )
+    return separable, spin_orbit
+
+
 def compute_spin_orbit_forces(system, result, *, symmetrize: bool = True, operations=None):
     """Forces of a finished spinor SCF loop (spin-orbit or non-collinear).
 
@@ -574,13 +619,10 @@ def compute_spin_orbit_forces(system, result, *, symmetrize: bool = True, operat
 
     from .ion_ion import ion_ion_forces, point_charge_forces
     from .local import local_forces
-    from .nonlocal_force import build_nonlocal_projector_gradients
     from .ion_ion import ewald_ion_ion_forces
     from .periodic import (
-        build_periodic_projector_gradients,
         periodic_force_operations,
         periodic_local_forces,
-        radial_slope_setting,
         reduced_kpoint_operations,
     )
     from .symmetry import atom_symmetry_operations, symmetrize_forces
@@ -626,36 +668,21 @@ def compute_spin_orbit_forces(system, result, *, symmetrize: bool = True, operat
 
     separable = np.zeros((count, 3))
     spin_orbit = np.zeros((count, 3))
-    slopes = None if lattice is None else radial_slope_setting()
-    for k_point, weight, spinors, occupations in _spinor_blocks(result):
-        if lattice is None:
-            operator = system.nonlocal_operator
-            gradients = build_nonlocal_projector_gradients(
-                system.grid, atoms, system.pseudopotentials, specifications
-            )
-        else:
-            from ..V_ion import build_nonlocal_projectors
-
-            operator = build_nonlocal_projectors(
-                system.grid, atoms, system.pseudopotentials, specifications, lattice,
-                k_point=k_point,
-            )
-            gradients = build_periodic_projector_gradients(
-                system.grid, atoms, system.pseudopotentials, specifications, lattice,
-                k_point, radial_slopes=slopes,
-            )
-        separable += spinor_nonlocal_forces(
-            operator, gradients, spinors, occupations, count, weight=weight
-        )
-        soc_projectors = build_spin_orbit_projectors(
-            system.grid, atoms, system.pseudopotentials, specifications, lattice, k_point
-        )
-        soc_gradients = build_spin_orbit_projector_gradients(
-            system.grid, atoms, system.pseudopotentials, specifications, lattice, k_point
-        )
-        spin_orbit += spin_orbit_forces(
-            soc_projectors, soc_gradients, spinors, occupations, count, weight=weight
-        )
+    terms = getattr(result, "nonlocal_forces", None)
+    if getattr(result, "k_points", None) is not None and getattr(result, "k_spinors", None) is None and (
+        terms is not None and np.ndim(terms) == 3
+    ):
+        # the terms summed over the k-points in the last SCF step (the ranks of the MPI k-point pools over their
+        # columns, :class:`parsec_python.SCF.kpoints_soc.FortranSpinorForceExtras`): Kleinman-Bylander, spin-orbit
+        separable += np.asarray(terms[0], dtype=np.float64)
+        spin_orbit += np.asarray(terms[1], dtype=np.float64)
+        blocks = ()
+    else:
+        blocks = _spinor_blocks(result)
+    for k_point, weight, spinors, occupations in blocks:
+        separable_k, spin_orbit_k = kpoint_spinor_force_terms(system, k_point, weight, spinors, occupations)
+        separable += separable_k
+        spin_orbit += spin_orbit_k
     if lattice is not None:
         completion = reduced_kpoint_operations(system, result)
         if completion is not None:
@@ -696,6 +723,7 @@ __all__ = [
     "build_spin_orbit_projector_gradients",
     "complex_harmonics_with_gradients",
     "compute_spin_orbit_forces",
+    "kpoint_spinor_force_terms",
     "spin_orbit_energy",
     "spin_orbit_forces",
     "spinor_force_fields",

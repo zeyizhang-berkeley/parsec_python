@@ -94,6 +94,9 @@ class LaterFilterDegree:
     _best: float = field(default=math.inf, init=False)
     _since_anchor: int = field(default=0, init=False)
     _note_taken: bool = field(default=False, init=False)
+    #: The highest occupied level of the last iteration (:meth:`note_levels`; PARSEC_FILTER_DEGREE_PLAN=rate, which
+    #: gives the later filter the degree of each column's Ritz value), ``None`` before the first.
+    occupied_level: float | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.degree = int(self.degree)
@@ -130,6 +133,23 @@ class LaterFilterDegree:
                 self._since_anchor = 0
             self.degree -= 1
         return self.degree
+
+    def note_levels(self, eigenvalues, occupations) -> None:
+        """Record the highest occupied level of the iteration just finished (one array of levels and of the
+        occupations of one state each, or one per channel, sector or k-point), which the next later filter's plan
+        reads (:func:`parsec_python.Eigensolvers.filter_plan.occupied_level`)."""
+
+        from ..Eigensolvers.filter_plan import occupied_level
+
+        self.occupied_level = occupied_level(eigenvalues, occupations)
+
+    def plan_fields(self) -> dict:
+        """The fields of the later filter's settings that carry :attr:`occupied_level` under
+        ``PARSEC_FILTER_DEGREE_PLAN=rate`` (empty otherwise: the settings of before)."""
+
+        from ..Eigensolvers.filter_plan import plan_level
+
+        return plan_level(self.occupied_level)
 
     def take_note(self) -> tuple[str, ...]:
         """The NOTE of a restoration for the next iteration record, once; empty otherwise, and empty where PARSEC's

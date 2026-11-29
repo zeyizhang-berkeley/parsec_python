@@ -2347,6 +2347,14 @@ def mpi_device_exchange_for(exchange: DeviceExchange, context, sectors, referenc
         )
     # PARSEC_MPI_EXCHANGE_POOL: a wrong value is refused on every rank before the SCF.
     mpi_exchange_pool_setting()
+    from ..Hamiltonian.exchange_isdf import ISDF_SETTING, fock_isdf_setting
+
+    if fock_isdf_setting() is not None:
+        # (every rank refuses alike, before the SCF: the interpolation is the exchange of one process)
+        raise NotImplementedError(
+            f"{ISDF_SETTING} interpolates the pair densities on the devices of one process; the exchange of a hybrid "
+            f"on several MPI ranks solves every pair: unset {ISDF_SETTING} or set it to off"
+        )
     mpi_exchange = MPIDeviceExchange(
         context=context,
         service=None,

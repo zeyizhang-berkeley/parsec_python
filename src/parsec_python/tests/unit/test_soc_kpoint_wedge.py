@@ -261,12 +261,15 @@ class ParserTests(_Directory):
                 soc_kpoint_wedge_setting()
 
     def test_magnetic_spinors_keep_the_whole_mesh(self) -> None:
+        # under PARSEC_MAGNETIC_KPOINT_WEDGE=off; its default reduces the mesh by the magnetic group of the moments
+        # (test_magnetic_kpoint_wedge)
+        off = {"PARSEC_MAGNETIC_KPOINT_WEDGE": "off"}
         for extra, words in (
             (_SOC + "\nSpin_Polarization: .true.", "spin-polarized spin-orbit coupling"),
             (_SOC + "\nNon_Collinear_magnetism: .true.", "non-collinear magnetism"),
         ):
             with self.subTest(extra=extra):
-                translation = self.parse(_text(extra=extra))
+                translation = self.parse(_text(extra=extra), off)
                 problem = translation.problem
                 self.assertIsNone(problem.space_group)
                 self.assertFalse(problem.kpoint_time_reversal)
@@ -277,7 +280,7 @@ class ParserTests(_Directory):
                 self.assertIn("PARSEC 1.5 reduces such a mesh by the space group of the atoms", note)
                 self.assertNotIn("Use_Fortran_Routines", note)
                 for setting in ("off", "grid"):
-                    with mock.patch.dict(os.environ, {"PARSEC_SOC_KPOINT_WEDGE": setting}):
+                    with mock.patch.dict(os.environ, {"PARSEC_SOC_KPOINT_WEDGE": setting, **off}):
                         again = self.parse(_text(extra=extra)).problem
                     np.testing.assert_array_equal(again.kpoints, problem.kpoints)
 

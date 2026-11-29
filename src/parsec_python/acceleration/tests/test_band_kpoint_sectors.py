@@ -31,6 +31,57 @@ class BandSymmetryTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PARSEC_BAND_KPOINT_SECTORS": "on"}):
             with self.assertRaisesRegex(ValueError, "PARSEC_BAND_KPOINT_SECTORS"):
                 band_kpoint_sectors_setting()
+        # PARSEC_BAND_HOST_CHECK, read with it
+        with mock.patch.dict(os.environ, {"PARSEC_BAND_HOST_CHECK": "maybe"}):
+            with self.assertRaisesRegex(ValueError, "PARSEC_BAND_HOST_CHECK"):
+                band_kpoint_sectors_setting()
+
+    def test_the_host_share_of_a_process(self) -> None:
+        # PARSEC_BAND_HOST_CHECK: the available host memory, shared by the MPI ranks of a node; none under off
+        from types import SimpleNamespace
+
+        from parsec_python.acceleration.Eigensolvers import spill_buffers
+        from parsec_python.acceleration.SCF import band_sectors
+
+        with mock.patch.object(spill_buffers, "host_available_bytes", return_value=8.0e9), mock.patch.object(
+            band_sectors, "_cgroup_room", return_value=None
+        ):
+            self.assertEqual(band_sectors._host_share(None), 8.0e9)
+            self.assertEqual(band_sectors._host_share(SimpleNamespace(ranks_per_node=4)), 2.0e9)
+            with mock.patch.dict(os.environ, {"PARSEC_BAND_HOST_CHECK": "off"}):
+                self.assertIsNone(band_sectors._host_share(None))
+        # a memory cgroup with less room than MemAvailable: its room
+        with mock.patch.object(spill_buffers, "host_available_bytes", return_value=8.0e9), mock.patch.object(
+            band_sectors, "_cgroup_room", return_value=3.0e9
+        ):
+            self.assertEqual(band_sectors._host_share(None), 3.0e9)
+        with mock.patch.object(spill_buffers, "host_available_bytes", return_value=None), mock.patch.object(
+            band_sectors, "_cgroup_room", return_value=None
+        ):
+            self.assertIsNone(band_sectors._host_share(None))
+        # cgroup v2: the least room of the group and the groups above it; "max" is no limit; v1: limit - usage
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            (root / "job" / "step").mkdir(parents=True)
+            (root / "job" / "memory.max").write_text("10000\n")
+            (root / "job" / "memory.current").write_text("4000\n")
+            (root / "job" / "step" / "memory.max").write_text("max\n")
+            (root / "job" / "step" / "memory.current").write_text("3000\n")
+            table = root / "cgroup"
+            table.write_text("0::/job/step\n")
+            self.assertEqual(band_sectors._cgroup_room(str(root), str(table)), 6000)
+            table.write_text("0::/\n")
+            self.assertIsNone(band_sectors._cgroup_room(str(root), str(table)))
+            (root / "memory" / "job").mkdir(parents=True)
+            (root / "memory" / "job" / "memory.limit_in_bytes").write_text("9000\n")
+            (root / "memory" / "job" / "memory.usage_in_bytes").write_text("2500\n")
+            table.write_text("4:memory:/job\n")
+            self.assertEqual(band_sectors._cgroup_room(str(root), str(table)), 6500)
+            self.assertIsNone(band_sectors._cgroup_room(str(root), str(root / "missing")))
+        text = band_sectors._host_message([0.1, 0.0, 0.0], 3.0 * (1 << 30), 2.0 * (1 << 30), 4)
+        self.assertIn("keeps 3.0 GiB of subspaces on the host", text)
+        self.assertIn("2.0 GiB of host memory are available to this process", text)
+        self.assertIn("PARSEC_BAND_HOST_CHECK=off", text)
 
     def test_only_the_operations_of_the_scf_are_admitted(self) -> None:
         from types import SimpleNamespace
@@ -146,6 +197,33 @@ class SectorBandPathTests(unittest.TestCase):
         print(f"\n largest band difference, sectors of the little groups - whole k-points: {difference:.3e} Ry")
         np.testing.assert_allclose(values, reference, rtol=0, atol=1e-8)
         self.assertLess(float(np.nanmax(sectors["residual_norms"])), 1e-6)
+
+    def test_chunks_whose_subspaces_do_not_fit_the_host_are_solved_in_parts(self) -> None:
+        # PARSEC_BAND_HOST_CHECK=auto: the host is made small for the subspaces (200 units, of which a chunk may take
+        # 50 %, each k-point needs 100): every chunk of the devices is solved one k-point at a time, with the bands of
+        # the whole grid; a host smaller than one k-point stops with what it needs
+        from parsec_python.acceleration.SCF import band_sectors
+
+        def need(solver, job, degree):
+            return 100 * int(job.n_tasks)
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as name:
+            root = Path(name)
+            with mock.patch.object(band_sectors, "_host_need", side_effect=need), \
+                    mock.patch.object(band_sectors, "_host_share", return_value=200.0):
+                status, parts, calls, errors = _bands(root / "parts", "auto")
+            self.assertEqual(status, 0, errors[-4000:])
+            self.assertIn("chunk(s) of k-points solved in parts", errors)
+            status, whole, _, errors = _bands(root / "whole", "off")
+            self.assertEqual(status, 0, errors[-4000:])
+            np.testing.assert_allclose(
+                np.asarray(parts["eigenvalues_ry"]), np.asarray(whole["eigenvalues_ry"]), rtol=0, atol=1e-8
+            )
+            with mock.patch.object(band_sectors, "_host_need", side_effect=need), \
+                    mock.patch.object(band_sectors, "_host_share", return_value=50.0):
+                status, _, _, errors = _bands(root / "small", "auto")
+            self.assertNotEqual(status, 0)
+            self.assertIn("of subspaces on the host between the solves of its sectors", errors)
 
     def test_the_bands_of_classes_equal_those_of_the_whole_grid(self) -> None:
         # PARSEC_KPOINT_SECTOR_CLASSES=auto: the sectors of a band k-point that the operations of its little group

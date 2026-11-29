@@ -19,7 +19,8 @@ functionals on the device instead:
 ==============================  =======================================
 
 and the spin-polarized forms of ``pw92``, ``lb94``, ``casida_salahub``,
-``pbe``, ``pw91`` and (periodic cells) ``ca`` that
+``pbe``, ``pw91`` and ``ca`` (periodic cells, and clusters under
+``PARSEC_DEVICE_SPIN_XC_CLUSTERS=auto``) that
 :func:`parsec_python.SCF.run_spin_scf` evaluates (``evaluate_spin_xc``).
 
 The discretization is that of the readable functionals, not a new one.  The
@@ -68,6 +69,17 @@ line-by-line translation of the NumPy one, the host's numbers to round-off.
 ``PARSEC_PERIODIC_CA_XC=host`` (or ``PARSEC_CUPY_XC=off``) keeps the host
 functional, as before.
 
+The native evaluator of a cluster is unpolarized: the loop of two spin
+channels of a cluster with CA-LDA evaluated ``ca_lda_spin`` with NumPy on the
+host at every SCF step until 2026-11-28, the orbit fields of the sectors
+expanded to the full grid for it and reduced again (k07 of the nanodiamond
+series, 11 steps on four A100: 8.3 s of a 35 s SCF).  Since then the device
+evaluates it there too (:func:`cluster_device_xc_selected`,
+``PARSEC_DEVICE_SPIN_XC_CLUSTERS=auto``), with the kernel of the periodic
+cells: on the orbits of the sectors, on the full grid otherwise;
+``PARSEC_DEVICE_SPIN_XC_CLUSTERS=off`` (or ``PARSEC_CUPY_XC=off``) keeps the
+host functional, as before.
+
 Memory: an evaluator keeps a value map and stencil signs per box point and
 a position and multiplicity per value on its device, and takes about a
 dozen fields of the values from CuPy's pool while it evaluates
@@ -110,8 +122,13 @@ DEVICE_SPIN_XC_FUNCTIONALS = frozenset(
 )
 #: Functionals this module evaluates for periodic cells only
 #: (:func:`periodic_device_xc_selected`): CA-LDA, whose clusters keep the
-#: native C++ evaluator (:func:`device_xc_selected` never selects it).
+#: native C++ evaluator (:func:`device_xc_selected` never selects it); its
+#: spin form takes the device in a cluster too (:func:`cluster_device_xc_selected`).
 PERIODIC_ONLY_XC_FUNCTIONALS = frozenset({"ca"})
+#: Spin functionals of a cluster that ``PARSEC_DEVICE_SPIN_XC_CLUSTERS`` puts on the
+#: device (:func:`cluster_device_xc_selected`): CA-LSD, which the native evaluator
+#: (unpolarized) does not evaluate.
+CLUSTER_SPIN_XC_FUNCTIONALS = frozenset({"ca"})
 #: Functionals on the device unless ``PARSEC_CUPY_XC=off``: those added for
 #: parity with Fortran PARSEC, which had no accelerated path before, and PBE
 #: (since 2026-10-30; the host before).
@@ -219,6 +236,42 @@ def periodic_device_xc_selected(
     mode = device_xc_mode() if mode is None else mode
     if functional in PERIODIC_ONLY_XC_FUNCTIONALS:
         return mode != "off" and periodic_ca_xc_mode() == "auto"
+    return device_xc_selected(functional, spin_polarized=spin_polarized, mode=mode)
+
+
+def cluster_spin_xc_mode() -> str:
+    """``PARSEC_DEVICE_SPIN_XC_CLUSTERS``: ``auto`` (unset or empty) or ``off``.
+
+    ``auto``: the spin CA-LSD of a cluster (``ca_lda_spin``, the functional of
+    its loop of two spin channels) on the device wherever ``PARSEC_CUPY_XC``
+    puts the other spin functionals there (:func:`cluster_device_xc_selected`);
+    ``off``: the NumPy functional on the host over the full grid at every SCF
+    step, the orbit fields of the sectors expanded for it, as up to 2026-11-28.
+    """
+
+    raw = os.environ.get("PARSEC_DEVICE_SPIN_XC_CLUSTERS", "auto").strip().lower()
+    if raw in {"", "auto", "on", "device"}:
+        return "auto"
+    if raw in {"off", "host", "0", "false", "no"}:
+        return "off"
+    raise ValueError("PARSEC_DEVICE_SPIN_XC_CLUSTERS must be auto or off")
+
+
+def cluster_device_xc_selected(
+    functional: str, *, spin_polarized: bool = False, mode: str | None = None
+) -> bool:
+    """Whether a cluster evaluates ``functional`` on the device under ``mode`` (``PARSEC_CUPY_XC``).
+
+    :func:`device_xc_selected`, and the spin form of CA-LDA
+    (:data:`CLUSTER_SPIN_XC_FUNCTIONALS`) unless
+    ``PARSEC_DEVICE_SPIN_XC_CLUSTERS=off`` or ``PARSEC_CUPY_XC=off``; the
+    unpolarized CA-LDA keeps the native evaluator.  The grid and the device
+    are the caller's to check (:func:`device_grid_supported`).
+    """
+
+    mode = device_xc_mode() if mode is None else mode
+    if spin_polarized and functional in CLUSTER_SPIN_XC_FUNCTIONALS:
+        return mode != "off" and cluster_spin_xc_mode() == "auto"
     return device_xc_selected(functional, spin_polarized=spin_polarized, mode=mode)
 
 
@@ -704,9 +757,10 @@ class _DeviceEvaluatorBase:
         )
         if functional not in available:
             raise ValueError(f"no device evaluator for the {functional} functional")
-        if functional in PERIODIC_ONLY_XC_FUNCTIONALS and not _is_periodic(grid):
+        if functional in PERIODIC_ONLY_XC_FUNCTIONALS and not _is_periodic(grid) and not self.spin_polarized:
+            # (its spin form takes the device in a cluster too: cluster_device_xc_selected)
             raise ValueError(
-                f"the device evaluates the {functional} functional of periodic cells only "
+                f"the device evaluates the unpolarized {functional} functional of periodic cells only "
                 "(a cluster has the native evaluator)"
             )
         if not device_grid_supported(grid):
@@ -1175,10 +1229,11 @@ def accelerated_xc_evaluators(
     """The device evaluators the accelerated driver uses, ``(unpolarized, spin)``.
 
     Each is ``None`` where the host keeps the functional: another backend
-    than CuPy, CA-LDA of a cluster (the driver's native evaluator), a
-    functional ``PARSEC_CUPY_XC`` (or, for CA-LDA of a periodic cell,
-    ``PARSEC_PERIODIC_CA_XC``) leaves on the host, or a grid this module does
-    not handle.  ``core_density`` returns the frozen core density of the
+    than CuPy, the unpolarized CA-LDA of a cluster (the driver's native
+    evaluator), a functional ``PARSEC_CUPY_XC`` (or, for CA-LDA of a periodic
+    cell, ``PARSEC_PERIODIC_CA_XC``, for CA-LSD of a cluster,
+    ``PARSEC_DEVICE_SPIN_XC_CLUSTERS``) leaves on the host, or a grid this
+    module does not handle.  ``core_density`` returns the frozen core density of the
     present structure (default: that of ``reference``), ``nuclear_gradient`` the correction of its density
     gradient (``PARSEC_GGA_NUCLEAR_GRADIENT``; default: that of ``reference``).
     """
@@ -1226,8 +1281,9 @@ def accelerated_xc_evaluators(
             unpolarized = None if unpolarized is None else ZeroAverageXC(unpolarized)
             spin_evaluator = None if spin_evaluator is None else ZeroAverageXC(spin_evaluator)
         return unpolarized, spin_evaluator
-    # A periodic cell takes CA-LDA too (it has no native evaluator).
-    selected = periodic_device_xc_selected if _is_periodic(grid) else device_xc_selected
+    # A periodic cell takes CA-LDA too (it has no native evaluator), a cluster its spin form
+    # (the native evaluator is unpolarized).
+    selected = periodic_device_xc_selected if _is_periodic(grid) else cluster_device_xc_selected
     if spin:
         # The loop of two channels evaluates the spin functional only; on the
         # orbits where the channels are solved in the symmetry sectors.
@@ -1302,6 +1358,7 @@ class ZeroAverageXC:
 
 
 __all__ = [
+    "CLUSTER_SPIN_XC_FUNCTIONALS",
     "DEFAULT_DEVICE_XC_FUNCTIONALS",
     "DEVICE_SPIN_XC_FUNCTIONALS",
     "DEVICE_XC_FUNCTIONALS",
@@ -1309,6 +1366,8 @@ __all__ = [
     "DeviceXCEvaluator",
     "ZeroAverageXC",
     "accelerated_xc_evaluators",
+    "cluster_device_xc_selected",
+    "cluster_spin_xc_mode",
     "device_grid_supported",
     "nuclear_source",
     "device_xc_mode",

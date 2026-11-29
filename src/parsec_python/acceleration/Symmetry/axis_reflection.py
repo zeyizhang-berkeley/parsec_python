@@ -1227,7 +1227,8 @@ _ORBITAL_IRREPS_SWITCH = "PARSEC_ORBITAL_IRREPS"
 
 
 def orbital_irreps_setting() -> str:
-    """``PARSEC_ORBITAL_IRREPS``: ``off`` (the default), ``once`` or ``split``.
+    """``PARSEC_ORBITAL_IRREPS``: ``auto`` (the default since 2026-11-28), ``off`` (the default before), ``once`` or
+    ``split``.
 
     The weighted sectors of a subgroup ``H`` of the point group ``G`` (:class:`PointGroupReduction`) find a level of
     an irreducible representation ``Gamma`` of ``G`` in every sector that ``Gamma`` restricted to ``H`` holds: the
@@ -1241,16 +1242,49 @@ def orbital_irreps_setting() -> str:
     (:func:`orbital_irrep_rows_setting`, ``partner`` by default; ``sector``).  ``off`` keeps the sectors of before,
     bit for bit; so do ``once`` and ``split`` where the units are the sectors.  Td: five units of ``M/24, M/24, M/12,
     M/8, M/8`` states instead of four of ``M/8`` (rows times states 1.2, Rayleigh-Ritz 1.5 times less work); the
-    largest unit, and with it the peak memory of a sector, is the same.  ``off`` stays the default: the units shorten
-    first runs on A100 only where one GPU holds the sectors of a large cluster, and lengthen them on small clusters,
-    on several GPUs or ranks and, under ``split``, on the cubes of one node (the switch table of
-    ``acceleration/README.md``).
+    largest unit, and with it the peak memory of a sector, is the same.  The units shorten first runs on A100 only
+    where one GPU holds the sectors of a large cluster, and lengthen them on small clusters, on several GPUs or ranks
+    and, under ``split``, on the cubes of one node (the switch table of ``acceleration/README.md``): ``auto`` takes
+    ``once`` there alone (:func:`resolved_orbital_irreps`, ``driver._orbital_irreps_mode``) and ``off`` elsewhere.
     """
 
-    value = os.environ.get(_ORBITAL_IRREPS_SWITCH, "off").strip().lower() or "off"
-    if value not in ("off", "once", "split"):
-        raise ValueError(f"{_ORBITAL_IRREPS_SWITCH} must be off, once or split, not {value!r}")
+    value = os.environ.get(_ORBITAL_IRREPS_SWITCH, ORBITAL_IRREPS_DEFAULT).strip().lower() or ORBITAL_IRREPS_DEFAULT
+    if value not in ("auto", "off", "once", "split"):
+        raise ValueError(f"{_ORBITAL_IRREPS_SWITCH} must be auto, off, once or split, not {value!r}")
     return value
+
+
+#: The value of ``PARSEC_ORBITAL_IRREPS`` where none is named (:func:`orbital_irreps_setting`; since 2026-11-28, ``off``
+#: before).
+ORBITAL_IRREPS_DEFAULT = "auto"
+#: Under ``PARSEC_ORBITAL_IRREPS=auto`` the units of ``once`` from this many grid points times states of a cluster on
+#: one GPU (:func:`resolved_orbital_irreps`, 1.2e10).  One A100, fresh processes with empty kernel caches, CHEBFF first
+#: solves, SCF seconds ``off`` -> ``once`` (2026-11-28): faster on every cluster measured from 1.6e10 on (Ag665 at
+#: 1.6e10 21 %, the nanodiamonds of 2,161 to 4,273 atoms 6 to 13 %, the largest out of memory under ``off``,
+#: Si1213H412 and Si1653H508 18 and 15 %), mixed below (Ag557 at h = 0.33 bohr, 1.06e10, 7 % slower in 24 SCF steps
+#: instead of 21; the nanodiamond of 1,625 atoms at 1.09e10 6 % faster; Si459H204 at 4.1e9 13 and 18 % slower in 19
+#: SCF steps instead of 10); no cluster was measured between 1.09e10 and 1.6e10.
+ORBITAL_IRREPS_MINIMUM_ENTRIES = 12_000_000_000
+def resolved_orbital_irreps(
+    setting: str | None = None, *, devices: int | None = None, ranks: int = 1, basis: int | None = None
+) -> str:
+    """The units ``PARSEC_ORBITAL_IRREPS`` asks for in a process of ``devices`` GPUs among ``ranks`` MPI ranks, for a
+    basis of ``basis`` grid points times states.
+
+    ``off``, ``once`` and ``split`` as they are.  ``auto`` is ``once`` where one process solves every sector on one
+    GPU (``devices == 1``, one rank) and the basis reaches :data:`ORBITAL_IRREPS_MINIMUM_ENTRIES`, and ``off``
+    elsewhere: with several GPUs or ranks
+    every device holds one sector or a share of one and the units do not shorten the largest; below the floor the units' own filters, projections and Rayleigh-Ritz steps cost more than
+    the fewer rows times states save; ``None`` for ``devices`` or ``basis`` (not known) is ``off``.  The driver
+    passes ``off`` for the inputs the units do not serve under ``auto`` (``driver._orbital_irreps_mode``).
+    """
+
+    value = orbital_irreps_setting() if setting is None else str(setting)
+    if value != "auto":
+        return value
+    if devices != 1 or int(ranks) > 1 or basis is None:
+        return "off"
+    return "once" if int(basis) >= ORBITAL_IRREPS_MINIMUM_ENTRIES else "off"
 
 
 _SECTOR_OVERHEAD_SWITCH = "PARSEC_SECTOR_OVERHEAD"
@@ -3034,6 +3068,7 @@ def detect_point_group_reduction(
     atom_tolerance: float = 1.0e-7,
     lattice_tolerance: float = 1.0e-10,
     sector_cost: float = 0.0,
+    irreps: str | None = None,
 ) -> AxisReflectionReduction:
     """``abelian`` (the reduction of before), or a :class:`PointGroupReduction` where that solves less.
 
@@ -3055,9 +3090,13 @@ def detect_point_group_reduction(
     too; the second is taken where it holds one of them and its sectors cost less, the rows times states of the
     chosen sectors plus ``sector_cost`` per solved sector (those of ``abelian`` where the first keeps it), the first
     otherwise.
+
+    ``irreps``: the units of ``PARSEC_ORBITAL_IRREPS`` resolved for the calculation (:func:`resolved_orbital_irreps`;
+    the driver passes it); ``None`` reads the switch, whose ``auto`` is then ``off`` (no layout known).
     """
 
-    keywords = dict(atom_tolerance=atom_tolerance, lattice_tolerance=lattice_tolerance, sector_cost=sector_cost)
+    keywords = dict(atom_tolerance=atom_tolerance, lattice_tolerance=lattice_tolerance, sector_cost=sector_cost,
+                    irreps=resolved_orbital_irreps(irreps))
     if not _general_frame_operations(grid):
         return _detect_point_group_reduction(grid, atoms, abelian, **keywords)[0]
     from .oblique_frame import signed_frame_grid
@@ -3094,9 +3133,11 @@ def _detect_point_group_reduction(
     atom_tolerance: float = 1.0e-7,
     lattice_tolerance: float = 1.0e-10,
     sector_cost: float = 0.0,
+    irreps: str = "off",
 ) -> tuple[AxisReflectionReduction, float | None]:
     """:func:`detect_point_group_reduction` on ``grid`` as it is, with the cost of the sectors taken (the rows times
-    states of the chosen plan plus ``sector_cost`` per solved sector; ``None`` where ``abelian`` is returned)."""
+    states of the chosen plan plus ``sector_cost`` per solved sector; ``None`` where ``abelian`` is returned);
+    ``irreps`` the resolved units of ``PARSEC_ORBITAL_IRREPS``."""
 
     if orbital_group_policy() == "abelian" or not atoms:
         return abelian, None
@@ -3156,7 +3197,6 @@ def _detect_point_group_reduction(
             index for index, operation in enumerate(candidates) if np.array_equal(operation, np.eye(3))
         )
     )
-    irreps = orbital_irreps_setting()
     sector_cost = float(sector_cost)
     plan = orbital_group_plan(elements, modulus=modulus, required=required,
                               units=None if irreps == "off" else irreps,

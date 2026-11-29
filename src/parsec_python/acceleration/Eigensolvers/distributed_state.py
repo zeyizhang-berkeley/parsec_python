@@ -25,9 +25,9 @@ one and ``0`` none.
 
 A shared basis is filtered in FP64 and solved in its filtered form in every
 pass, with QR on the owner only as the fallback after a failed stability
-audit.  That holds for every cycle of the CHEBFF first solve too, where one
-device orthonormalizes the basis unless
-``PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ`` is set.  ``auto`` leaves a basis on
+audit.  That holds for every cycle of the CHEBFF first solve too, as it does
+for a basis on one device unless ``PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ=0``
+orthonormalizes it there.  ``auto`` leaves a basis on
 its owner where ``PARSEC_CUPY_GENERALIZED_RITZ`` and its work threshold
 select orthonormalization for later passes; ``1`` shares it regardless.
 Results differ from a single-device route that also filters in FP64 and
@@ -65,6 +65,7 @@ import numpy as np
 
 from parsec_python.Eigensolvers.chebff import ChebFFCycle, ChebFFSettings
 from parsec_python.Eigensolvers.spectral_bounds import bound_request
+from parsec_python.Eigensolvers.filter_plan import later_filter_blocks
 from parsec_python.Eigensolvers.subspace import SubspaceSettings, subspace_filter_bounds
 
 from ..backends.cupy import device_stage, require_cupy
@@ -4434,6 +4435,7 @@ def run_distributed_chebff(
     group: SectorDeviceGroup,
     handover: str = "rotation",
     start_columns: Any = None,
+    atomic_start: bool = True,
 ) -> DeviceChebFFResult:
     """CHEBFF first solve with the trial basis spread over ``group``.
 
@@ -4444,6 +4446,8 @@ def run_distributed_chebff(
     :func:`chebff.first_solve_modes` (:meth:`SectorDeviceGroup.ritz_handover`).
     ``start_columns``, for a sector that grows during the SCF
     (:mod:`sector_growth`), replaces the leading columns of the trial basis.
+    ``atomic_start`` (the first solve of a solver): the operator's pseudo-atomic
+    start where ``PARSEC_ATOMIC_START`` asks for one (:mod:`atomic_start`).
     """
 
     cp, _ = require_cupy()
@@ -4453,7 +4457,30 @@ def run_distributed_chebff(
         raise ValueError("wanted_states is outside the operator dimension")
     blocks = uniform_filter_blocks(wanted_states, settings.block_size, settings.polynomial_degree)
     basis_generator = LapackRandom(settings.basis_seed)
-    basis = group.random_basis(basis_generator, dimension, group.column_layout(blocks))
+    layout = group.column_layout(blocks)
+    atomic = None
+    if start_columns is None and atomic_start:
+        # PARSEC_ATOMIC_START: the trial basis from the pseudo-atomic orbitals where they fill it
+        # (Eigensolvers/atomic_start.py), without PARSEC's random stream: the devices of one process, or the MPI
+        # ranks of a shared basis, one device each, which take it only where every rank has one, with the Ritz values
+        # of the owner (a nested basis starts from random vectors, as before).
+        from parsec_python.Eigensolvers.atomic_start import atomic_start_shared
+
+        from .atomic_start import atomic_basis, group_atomic_start, shared_atomic_start
+
+        if not atomic_start_shared():
+            pass  # (auto: a basis on one device only)
+        elif isinstance(group, SectorDeviceGroup):
+            # (its Ritz step spread over the devices of the group)
+            atomic = group_atomic_start(group, operator, wanted_states)
+        elif type(group).__name__ == "MPIShardGroup":
+            atomic = shared_atomic_start(group, operator, wanted_states)
+    if atomic is not None:
+        basis = atomic_basis(group, layout, dimension, atomic, settings.random_seed)
+        # (the start's arrays and the chunks of its columns back to the devices before the filter allocates)
+        atomic.release()
+    else:
+        basis = group.random_basis(basis_generator, dimension, layout)
     if start_columns is not None:
         group.fill_leading(basis, start_columns)
     stats = getattr(operator, "timing_stats", None)
@@ -4470,14 +4497,32 @@ def run_distributed_chebff(
     upper_bound = float(bound.upper_bound)
     smallest_ritz = float(bound.lower_bound)
     lower_bound = _initial_filter_lower_bound(smallest_ritz, upper_bound)
+    filled = atomic is not None
+    previous_values = None if atomic is None else np.asarray(atomic.values)
+    if filled:
+        # The Ritz values of the atomic start, which fills the basis, set the first window as a cycle's would.
+        smallest_ritz = float(atomic.values[0])
+        lower_bound, upper_bound = _updated_filter_bounds(
+            lower_bound, upper_bound, smallest_ritz, float(atomic.values[-1])
+        )
+    del atomic
+    # PARSEC_ATOMIC_START_CYCLES: fewer cycles where the atomic start fills the basis, one more of the input's while
+    # its values still move (atomic_values_moving); the triangular hand-over plans its cycles ahead and keeps the
+    # input's
+    from parsec_python.Eigensolvers.atomic_start import atomic_first_cycles, atomic_values_moving
+
+    extendable = filled and handover == "rotation"
+    filter_cycles = atomic_first_cycles(settings.filter_cycles, extendable)
     records: list[ChebFFCycle] = []
     host_eigenvalues = whitened = None
-    modes = first_solve_modes(handover, settings.filter_cycles)
+    modes = first_solve_modes(handover, filter_cycles)
     handover_cycles: list[dict] = []
 
-    for cycle_number in range(1, settings.filter_cycles + 1):
+    cycle_number = 0
+    while cycle_number < filter_cycles:
+        cycle_number += 1
         lower_in, upper_in = lower_bound, upper_bound
-        asked = modes[cycle_number - 1]
+        asked = modes[cycle_number - 1] if cycle_number <= len(modes) else "rotation"
         step = None
         with device_stage(operator, "initial_filter_seconds"):
             filtered = group.filter(
@@ -4513,6 +4558,11 @@ def run_distributed_chebff(
             handover_cycles.append(step.summary())
         if host_eigenvalues.shape != (wanted_states,):
             raise RuntimeError("Rayleigh--Ritz changed the working state count")
+        if extendable:
+            if cycle_number == filter_cycles < settings.filter_cycles:
+                if atomic_values_moving(previous_values, host_eigenvalues):
+                    filter_cycles += 1
+            previous_values = np.asarray(host_eigenvalues, dtype=np.float64).copy()
         smallest_ritz = float(host_eigenvalues[0])
         largest_ritz = float(host_eigenvalues[-1])
         lower_bound, upper_bound = _updated_filter_bounds(
@@ -4601,8 +4651,10 @@ def run_distributed_subspace(
         bound,
     )
     degree = filter_degree(settings, state, lower_bound, upper_bound)
-    blocks = subspace_filter_blocks(
-        state.working_states, settings.block_size, degree, settings.degree_delta
+    # PARSEC's split, or the degrees of the Ritz values (PARSEC_FILTER_DEGREE_PLAN=rate).
+    blocks = later_filter_blocks(
+        settings, state.eigenvalues, lower_bound, upper_bound, degree, state.working_states,
+        ritz_columns=state.handover is None, first_pass=state.first_filter,
     )
     with device_stage(operator, "subspace_filter_seconds"):
         filtered = group.filter(

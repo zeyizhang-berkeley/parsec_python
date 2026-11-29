@@ -583,7 +583,8 @@ the ranks divide the sectors as for a cluster (above). A cell that repeats a
 smaller one adds the translations by half the cell to that group
 (`PARSEC_PERIODIC_TRANSLATIONS=auto`; diamond supercells: 96 or 192 operations,
 5 or 10 sectors of a subgroup of 16 or 32; README "Translations by half the
-cell"). `PARSEC_ORBITAL_IRREPS=split` (default off) solves the 192 operations
+cell"). `PARSEC_ORBITAL_IRREPS=split` (opt-in; the default `auto` takes the
+units of `once` only for a large cluster on one GPU) solves the 192 operations
 of an even diamond cube in 20 units of their irreducible representations
 instead, each representation once (64,000 atoms on 16 A100: SCF 208.7 ->
 170.0 and 175.9 s in two runs, the peak 1.4 % higher, 46.0 -> 46.6 GiB; README

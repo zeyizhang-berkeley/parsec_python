@@ -1,11 +1,12 @@
 """Double-group sectors and Kramers pairs of the self-consistent spin-orbit loop of a cluster.
 
 ``PARSEC_SOC_SECTORS`` (``auto`` by default since 2026-11-21, ``off`` before; ``kramers``, ``on``, ``fourfold``;
-``auto`` is ``kramers`` from :data:`MINIMUM_ENTRIES` on, and ``fourfold`` from :data:`FOURFOLD_MINIMUM_ENTRIES` on
-under the opt-in ``PARSEC_SOC_AUTO_FOURFOLD=auto``, :func:`resolve_soc_sectors`).  PARSEC 1.5 drops to the identity with
-spin-orbit coupling, and so does the accelerated spinor loop of :mod:`.self_consistent_soc` under ``off``: it filters
-``N_e + 6`` complex spinors of ``2 n`` rows.  With it, the loop solves the sectors of the double group of the cluster
-that hold one state of every Kramers pair:
+``auto`` is ``kramers`` from :data:`MINIMUM_ENTRIES` on, and ``fourfold`` from :data:`FOURFOLD_MINIMUM_ENTRIES` on for
+clusters of :data:`FOURFOLD_MINIMUM_STATES` states or more, or where the Kramers sector would not fit the device,
+under ``PARSEC_SOC_AUTO_FOURFOLD=auto``, the default since 2026-11-28, :func:`resolve_soc_sectors`).  PARSEC 1.5
+drops to the identity with spin-orbit coupling, and so does the accelerated spinor loop of :mod:`.self_consistent_soc`
+under ``off``: it filters ``N_e + 6`` complex spinors of ``2 n`` rows.  With it, the loop solves the sectors of the
+double group of the cluster that hold one state of every Kramers pair:
 
 * **The Kramers sector** (``kramers`` and ``on``).  The point group of the atoms on the grid is the subgroup of the
   reflections and two-fold rotations along the axes
@@ -69,13 +70,25 @@ DEFAULT = "auto"
 #: Au13 at h = 0.33 bohr 47.0 -> 26.7 (6.68e7), Au20 74.6 -> 29.1 (1.30e8); with a warm cache the sector is faster
 #: at every size (README, ``PARSEC_SOC_SECTORS``).
 MINIMUM_ENTRIES = 1 << 25
-#: ``PARSEC_SOC_AUTO_FOURFOLD``: ``off`` (the default) keeps ``kramers`` at every size under ``PARSEC_SOC_SECTORS=auto``;
-#: ``auto`` (opt-in since 2026-11-22) lets it take ``fourfold`` from :data:`FOURFOLD_MINIMUM_ENTRIES` on, mainly to save
-#: GPU memory (the peak 18 to 31 % lower on the clusters measured).  It is not on by default because it is not faster
-#: on every cluster above that size: the two sectors' own Lanczos bounds and Rayleigh-Ritz problems cost more per
-#: iteration on clusters with few states, and its gain elsewhere partly comes from SCF loops that happened to take
-#: fewer iterations.
+#: ``PARSEC_SOC_AUTO_FOURFOLD``: ``auto`` (the default since 2026-11-28, opt-in from 2026-11-22) lets
+#: ``PARSEC_SOC_SECTORS=auto`` take ``fourfold`` from :data:`FOURFOLD_MINIMUM_ENTRIES` on where the spinor loop asks for
+#: :data:`FOURFOLD_MINIMUM_STATES` states or more, and at any size from the floor of the Kramers sector on where the
+#: estimate of its device memory (:func:`kramers_device_bytes`) exceeds :data:`FOURFOLD_MEMORY_FRACTION` of the device;
+#: ``off`` keeps ``kramers`` at every size, the default before.  On clusters with few states the two sectors' own
+#: Lanczos bounds and Rayleigh-Ritz problems cost more per iteration than they save (Au4 D2d, Au6 Oh).
 FOURFOLD_SWITCH = "PARSEC_SOC_AUTO_FOURFOLD"
+#: The value of :data:`FOURFOLD_SWITCH` where none is named (since 2026-11-28; ``off`` before).
+FOURFOLD_DEFAULT = "auto"
+#: Under ``PARSEC_SOC_AUTO_FOURFOLD=auto`` the speed rule of ``fourfold`` (with :data:`FOURFOLD_MINIMUM_ENTRIES`):
+#: the states of the spinor loop (``States_Num``, or the electrons and six).  One A100, fresh processes with empty
+#: kernel caches, SCF seconds ``kramers`` -> ``fourfold`` (2026-11-28): faster from 132 states on (Au13 160, Ag13 160,
+#: Ge29 132, Au20 236, Ge35 160, Ag38 460, Au38 460, Ge47 210, Au20 at h = 0.3 bohr 236, Ag55 and Au55 640: 3 to 36 %),
+#: slower below (Au4 D2d at 56 states 13 and 20 %, Au6 Oh at 80 states 2 %).
+FOURFOLD_MINIMUM_STATES = 128
+#: The share of the device's memory above which the estimated peak of the Kramers sector takes ``fourfold`` under
+#: ``PARSEC_SOC_AUTO_FOURFOLD=auto`` at any size (:func:`kramers_device_bytes`; the peak of ``fourfold`` was 3 to 26 %
+#: lower on the clusters measured).
+FOURFOLD_MEMORY_FRACTION = 0.75
 #: The smallest whole-grid spinor basis (complex entries, as :data:`MINIMUM_ENTRIES`) from which
 #: ``PARSEC_SOC_AUTO_FOURFOLD=auto`` splits the Kramers sector by a four-fold operation about z (2^26).  One A100,
 #: fresh processes, process wall seconds ``kramers`` -> ``fourfold``, first runs with an empty kernel cache (warm in
@@ -127,8 +140,10 @@ _NAMES = {
 
 def soc_sectors_setting() -> str:
     """``PARSEC_SOC_SECTORS``: ``auto`` (the default since 2026-11-21: ``kramers`` from :data:`MINIMUM_ENTRIES` on,
-    and ``fourfold`` from :data:`FOURFOLD_MINIMUM_ENTRIES` on under the opt-in ``PARSEC_SOC_AUTO_FOURFOLD=auto``,
-    :func:`resolve_soc_sectors`), ``off``
+    and under ``PARSEC_SOC_AUTO_FOURFOLD=auto``, its default since 2026-11-28, ``fourfold`` from
+    :data:`FOURFOLD_MINIMUM_ENTRIES` on for a loop of :data:`FOURFOLD_MINIMUM_STATES` states or more, and wherever
+    the estimated peak of the Kramers sector, :func:`kramers_device_bytes`, exceeds :data:`FOURFOLD_MEMORY_FRACTION`
+    of the memory of the device; :func:`resolve_soc_sectors`), ``off``
     (the whole grid, the default before), ``kramers`` (the ``+i`` sector of a two-fold operation at every size: one
     state per Kramers pair), ``on`` (that sector split by inversion parity where the cluster has a centre of
     inversion) or ``fourfold`` (since 2026-11-22, at every size: the real sector of C2z split by the eigenvalues of a
@@ -143,15 +158,39 @@ def soc_sectors_setting() -> str:
 
 
 def soc_auto_fourfold_setting() -> str:
-    """``PARSEC_SOC_AUTO_FOURFOLD``: ``off`` (the default: ``kramers`` at every size above :data:`MINIMUM_ENTRIES`)
-    or ``auto`` (opt-in since 2026-11-22: ``PARSEC_SOC_SECTORS=auto`` takes ``fourfold`` where the whole-grid spinor
-    basis reaches :data:`FOURFOLD_MINIMUM_ENTRIES`, which lowers the GPU memory and is faster on some clusters but not
-    on all, :data:`FOURFOLD_SWITCH`).  Another value is an error before the SCF."""
+    """``PARSEC_SOC_AUTO_FOURFOLD``: ``auto`` (the default since 2026-11-28, opt-in from 2026-11-22:
+    ``PARSEC_SOC_SECTORS=auto`` takes ``fourfold`` where the whole-grid spinor basis reaches
+    :data:`FOURFOLD_MINIMUM_ENTRIES` and the loop asks for :data:`FOURFOLD_MINIMUM_STATES` states or more, or where the
+    Kramers sector would not fit the device, :data:`FOURFOLD_SWITCH`) or ``off`` (``kramers`` at every size above
+    :data:`MINIMUM_ENTRIES`, the default before).  Another value is an error before the SCF."""
 
-    text = os.environ.get(FOURFOLD_SWITCH, "off").strip().lower() or "off"
+    text = os.environ.get(FOURFOLD_SWITCH, FOURFOLD_DEFAULT).strip().lower() or FOURFOLD_DEFAULT
     if text not in ("auto", "off"):
         raise ValueError(f"{FOURFOLD_SWITCH} must be auto or off, not {text!r}")
     return text
+
+
+def kramers_device_bytes(system) -> float:
+    """The estimated peak device memory of the Kramers sector loop of ``system`` (bytes): 1.14 GiB and, per point of
+    the grid, 7.2 kB and 22 bytes per state of the spinor loop, fitted to the peaks of 15 clusters of Au, Ag and Ge on
+    one A100 (2026-11-28: 4 to 640 states, 2e5 to 9e5 points; within -12 to +16 % of each)."""
+
+    from parsec_python.SCF.self_consistent_soc import _number_of_states
+
+    points = float(system.grid.size)
+    states = float(_number_of_states(system))
+    return 1.14 * 2.0 ** 30 + points * (7.2e3 + 22.0 * states)
+
+
+def _device_total_bytes() -> float | None:
+    """The memory of the current CUDA device (bytes), ``None`` without CuPy or a device."""
+
+    try:
+        import cupy as cp
+
+        return float(cp.cuda.Device().mem_info[1])
+    except Exception:  # noqa: BLE001 - no device: no estimate
+        return None
 
 
 def whole_grid_spinor_entries(system) -> int:
@@ -170,18 +209,29 @@ def resolve_soc_sectors(setting: str, system, *, forced: bool = False) -> tuple[
 
     ``auto`` takes ``kramers`` where the whole-grid spinor basis (:func:`whole_grid_spinor_entries`) reaches
     :data:`MINIMUM_ENTRIES`, or where ``--symmetry on`` asks for a reduction (``forced``), and ``off`` below it with
-    the ``reason`` of the note; from :data:`FOURFOLD_MINIMUM_ENTRIES` on it takes ``fourfold`` instead under the
-    opt-in ``PARSEC_SOC_AUTO_FOURFOLD=auto`` (since 2026-11-22; ``kramers`` where the cluster has no four-fold
-    operation about z or its sector is complex).  Every other value is its own route (``reason`` empty).  The decision reads only the grid
-    and the input, so it is the same in every process that prepares the run.
+    the ``reason`` of the note.  Under ``PARSEC_SOC_AUTO_FOURFOLD=auto`` (the default since 2026-11-28) it takes
+    ``fourfold`` instead from :data:`FOURFOLD_MINIMUM_ENTRIES` on where the loop asks for
+    :data:`FOURFOLD_MINIMUM_STATES` states or more, and wherever it would take ``kramers`` if the estimated peak of that
+    loop (:func:`kramers_device_bytes`) exceeds :data:`FOURFOLD_MEMORY_FRACTION` of the memory of the device (the
+    detection of the plan takes ``kramers`` where the cluster has no four-fold operation about z or its sector is
+    complex).  Every other value is its own route (``reason`` empty).  The decision reads the grid, the input and the
+    memory of the device, the same in every process of a node.
     """
 
     if setting != "auto":
         return setting, ""
     entries = whole_grid_spinor_entries(system)
-    if entries >= FOURFOLD_MINIMUM_ENTRIES and soc_auto_fourfold_setting() == "auto":
-        return "fourfold", ""
-    if forced or entries >= MINIMUM_ENTRIES:
+    kramers = forced or entries >= MINIMUM_ENTRIES
+    if soc_auto_fourfold_setting() == "auto":
+        from parsec_python.SCF.self_consistent_soc import _number_of_states
+
+        if entries >= FOURFOLD_MINIMUM_ENTRIES and int(_number_of_states(system)) >= FOURFOLD_MINIMUM_STATES:
+            return "fourfold", ""
+        if kramers:
+            total = _device_total_bytes()
+            if total is not None and kramers_device_bytes(system) > FOURFOLD_MEMORY_FRACTION * total:
+                return "fourfold", ""
+    if kramers:
         return "kramers", ""
     return "off", (
         f"the whole-grid spinor basis ({entries} complex entries: 2 x {int(system.grid.size)} rows x states and "

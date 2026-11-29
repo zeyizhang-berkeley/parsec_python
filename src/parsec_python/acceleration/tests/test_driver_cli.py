@@ -399,9 +399,14 @@ class PeriodicDriverTests(unittest.TestCase):
             "_resolve_and_prepare_reference",
             side_effect=AssertionError("the rank prepared a reference"),
         ):
-            for problem, name in ((oblique, "an oblique cell"), (sampled, "k-point sampling")):
+            # (an oblique cell under PARSEC_OBLIQUE_SECTORS=off: under its default the ranks take it in the sectors
+            # of the frame of its grid indices since 2026-11-28, and prepare its reference)
+            for problem, name, environment in (
+                (oblique, "an oblique cell", {"PARSEC_OBLIQUE_SECTORS": "off"}),
+                (sampled, "k-point sampling", {}),
+            ):
                 for rank in (0, 1):
-                    with self.subTest(name=name, rank=rank), self.assertRaisesRegex(
+                    with self.subTest(name=name, rank=rank), patch.dict(os.environ, environment), self.assertRaisesRegex(
                         ValueError, f"{name}.*does not run as an MPI SCF"
                     ):
                         prepare_single_point(
@@ -409,6 +414,10 @@ class PeriodicDriverTests(unittest.TestCase):
                             backend="scipy",
                             mpi_context=SimpleNamespace(rank=rank, root=0, size=2),
                         )
+            with patch.dict(os.environ, {"PARSEC_OBLIQUE_SECTORS": "auto"}), self.assertRaisesRegex(
+                AssertionError, "the rank prepared a reference"
+            ):
+                prepare_single_point(oblique, backend="scipy", mpi_context=SimpleNamespace(rank=0, root=0, size=2))
         # A cell that the route takes, on a backend that has no sectors: refused once
         # the reference shows that it cannot be one sector of the identity.
         with self.assertRaisesRegex(ValueError, "does not take here .*backend scipy"):

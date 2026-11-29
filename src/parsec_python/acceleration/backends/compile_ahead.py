@@ -16,7 +16,11 @@ ones the calculation would have compiled itself; only the time of the compilatio
 that the calculation then does not launch costs a background thread its seconds and nothing else, and a task that
 fails is dropped: the calculation compiles and reports what it needs itself.
 
-The threads load the modules on a device of the process (the first of ``PARSEC_CUPY_DEVICES``) and launch nothing.
+The threads load the modules on a device of the process (the first of ``PARSEC_CUPY_DEVICES``) and launch nothing,
+but for the kernels of CuPy's own elementwise, indexing and reduction routines that the generalized Rayleigh-Ritz of
+the k-point solver takes (:func:`..Eigensolvers.chebff_spinor.warm_generalized_ritz`): CuPy compiles those only where
+they are launched, so that task runs the step once on blocks of 64 x 8 elements on a stream of its own that does not
+wait for the default stream, and drops the numbers.
 An MPI rank that sees several devices and has not been given its own does not compile ahead (it could pick a
 device another rank uses).
 """
@@ -141,6 +145,58 @@ def _hybrid_xc(scf, spin_polarized: bool) -> Callable[[Any, int], Any]:
     return run
 
 
+def _isdf(cp, device_id: int) -> None:
+    # the K-means of the interpolated exchange (PARSEC_FOCK_ISDF, Hamiltonian/exchange_isdf.py)
+    from ..Hamiltonian.exchange_isdf import kernels
+
+    kernels(cp)
+
+
+def _isdf_requested() -> bool:
+    from ..Hamiltonian.exchange_isdf import fock_isdf_setting
+
+    try:
+        return fock_isdf_setting() is not None
+    except ValueError:  # (refused where the exchange is set up)
+        return False
+
+
+def _generalized_ritz(complex_values: bool) -> Callable[[Any, int], Any]:
+    # the kernels of the generalized Rayleigh-Ritz of the k-point and spinor solver of one device
+    # (Eigensolvers/chebff_spinor.py; PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES), run once on a small block
+    def run(cp, device_id: int) -> None:
+        from ..Eigensolvers.chebff_spinor import warm_generalized_ritz
+
+        warm_generalized_ritz(cp, complex_values)
+
+    return run
+
+
+def _generalized_ritz_tasks(problem, scf, kpoint_solver: bool) -> list[Task]:
+    """The tasks of :func:`_generalized_ritz` (the complex blocks of the k-points and spinors and the real ones of the
+    Gamma point and the real sectors, on two threads) where the input takes the k-point or spinor solver of one device
+    with the generalized Rayleigh-Ritz, under ``PARSEC_KPOINT_GENERALIZED_RITZ=auto`` and
+    ``PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES=all``: a self-consistent spin-orbit or a non-collinear run, and a
+    Monkhorst-Pack mesh or a k-point list where ``kpoint_solver`` says that the run keeps it (the command line asks
+    once it has decided whether the mesh is solved as the Gamma point of a supercell, ``PARSEC_KPOINT_SUPERCELL``);
+    else none."""
+
+    sampled = (getattr(problem, "monkhorst_pack_dimensions", None) is not None
+               or getattr(problem, "kpoints", None) is not None)
+    spinors = bool(getattr(scf, "self_consistent_spin_orbit", False) or getattr(scf, "noncollinear", False))
+    if not ((sampled and kpoint_solver) or spinors):
+        return []
+    from ..Eigensolvers.chebff_columns import generalized_ritz_on
+
+    try:
+        if not generalized_ritz_on("device"):
+            return []
+    except ValueError:  # (refused at the preparation)
+        return []
+    return [Task(("generalized_ritz", "complex"), _generalized_ritz(True)),
+            Task(("generalized_ritz", "real"), _generalized_ritz(False))]
+
+
 def _device_cell(cell) -> bool:
     """A bulk orthorhombic cell, the periodic grid whose functionals the device evaluates (``device_grid_supported``)."""
 
@@ -152,14 +208,16 @@ def _device_cell(cell) -> bool:
     return bool(np.allclose(vectors, np.diag(np.diag(vectors))))
 
 
-def planned_tasks(problem) -> list[Task]:
+def planned_tasks(problem, *, kpoint_solver: bool = False) -> list[Task]:
     """The compilations ahead for ``problem`` (a ``SinglePointInput``), the largest and earliest needed first.
 
     Every device run tests its arrays for finite values (:mod:`.device_checks`), and every cluster builds the
     kernels of its preparation (:data:`_CLUSTER_SETUP`).  Then the semilocal kernels of the functional where the
     device evaluates it: a hybrid's weighted components (and the functional of its start), a GGA or LDA of a
-    cluster or cell, the stencils of a meta-GGA.  Only what the input says is read: a route the run then does not
-    take leaves its kernels unused.
+    cluster or cell, the stencils of a meta-GGA.  Last the generalized Rayleigh-Ritz of the k-point and spinor solver
+    of one device where the input takes that solver (:func:`_generalized_ritz_tasks`; ``kpoint_solver``: the run keeps
+    the k-point mesh of the input).  Only what the input says is
+    read: a route the run then does not take leaves its kernels unused.
     """
 
     checks = Task(("device_checks",), _device_checks)
@@ -193,6 +251,9 @@ def planned_tasks(problem) -> list[Task]:
             tasks.extend(_CLUSTER_SETUP)
         if start_functional is not None and device_xc_selected(start_functional, spin_polarized=spin):
             tasks.append(Task(("device_xc", start_functional, spin), _device_xc(start_functional, spin)))
+        if _isdf_requested():
+            tasks.append(Task(("isdf",), _isdf))
+        tasks.extend(_generalized_ritz_tasks(problem, scf, kpoint_solver))
         return tasks
     tasks.append(checks)
     if not periodic:
@@ -208,6 +269,7 @@ def planned_tasks(problem) -> list[Task]:
             chosen = False
         if chosen:
             tasks.append(Task(("device_xc", functional, spin), _device_xc(functional, spin)))
+    tasks.extend(_generalized_ritz_tasks(problem, scf, kpoint_solver))
     return tasks
 
 
@@ -301,19 +363,19 @@ def _worker(queue: SimpleQueue, requested: int | None) -> None:
             _FAILURES.append((("device",), f"{type(error).__name__}: {error}"))
 
 
-def start(problem, *, device_id: int | None = None, threads: int | None = None) -> bool:
+def start(problem, *, device_id: int | None = None, threads: int | None = None, kpoint_solver: bool = False) -> bool:
     """Compile the kernels ``problem`` will need on background threads; ``True`` where threads were started.
 
     Nothing under ``PARSEC_CUPY_COMPILE_AHEAD=off`` (an unknown value raises ``ValueError``), and nothing for a
     kernel already handed over by an earlier call of this process.  ``device_id`` is the device to compile on
-    (default: the first of ``PARSEC_CUPY_DEVICES``).  The call returns at once; the threads end when their tasks
-    are done (:func:`wait`).
+    (default: the first of ``PARSEC_CUPY_DEVICES``); ``kpoint_solver``: see :func:`planned_tasks`.  The call returns
+    at once; the threads end when their tasks are done (:func:`wait`).
     """
 
     global _ATEXIT
     if compile_ahead_setting() == "off":
         return False
-    tasks = planned_tasks(problem)
+    tasks = planned_tasks(problem, kpoint_solver=kpoint_solver)
     with _LOCK:
         fresh = [task for task in tasks if task.key not in _SUBMITTED]
         _SUBMITTED.update(task.key for task in fresh)

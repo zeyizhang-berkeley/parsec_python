@@ -199,6 +199,14 @@ class CuPyTimingStats:
     filter_graph_builds: int = 0
     filter_graph_buffer_bytes: int = 0
     initial_random_device_values: int = 0
+    # The pseudo-atomic start of first solves (PARSEC_ATOMIC_START): device and host seconds, columns, solves.
+    atomic_start_seconds: float = 0.0
+    atomic_start_host_seconds: float = 0.0
+    atomic_start_columns: int = 0
+    atomic_start_solves: int = 0
+    # why PARSEC_ATOMIC_START=auto kept the random start of an open shell (empty: it did not; not a counter, so
+    # outside as_dict and the sums of the sectors)
+    _atomic_start_refusal: str = ""
     eigensolver_bound_prepare_wall_seconds: float = 0.0
     _pending_stage_events: list[tuple[str, Any, Any]] = field(
         default_factory=list,
@@ -733,6 +741,8 @@ class CuPyHamiltonian:
 
         _, elapsed = synchronized_call(replace)
         self.timing_stats.initialization_seconds += elapsed
+        # the atoms moved: the pseudo-atomic start of their former places is no start (PARSEC_ATOMIC_START)
+        self.__dict__.pop("atomic_start", None)
 
     @property
     def projector_count(self) -> int:
