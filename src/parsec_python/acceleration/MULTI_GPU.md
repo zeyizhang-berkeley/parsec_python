@@ -135,11 +135,15 @@ not, where the series took the full-grid kernels for PARSEC's boundary; `0`
 for the orbit table on the host and the host interface of the code before)
 and the Hartree boundary elsewhere the native builders (the GPU kernels of
 the series where they have no orbit table, since the same day), the
-rotation is `allocate`, and the device random
-numbers, the filter graphs, the column-major filter, the native sector
-assembly, the generalized first Ritz step, the distributed filter, the
-recycled state and the stage timing are off: a
-run without them takes other routes than the measured ones.
+rotation is `allocate`, the generalized first Ritz step on (since
+2026-11-28), the device random numbers on (since 2026-11-29: the same values
+as the host draw), the filter graphs `auto` (since 2026-11-29: recorded for
+the sectors that one process filters on several GPUs at once), the BLAS
+threads of an SCF loop on the GPU at most four where the launch names none
+(`PARSEC_GPU_BLAS_THREADS`, since 2026-11-29), and the column-major filter,
+the native sector assembly, the distributed filter, the recycled state and
+the stage timing off: a run without them takes other routes than the
+measured ones.
 `PARSEC_NATIVE_PROJECTOR_LOOKUP=1` and `PARSEC_CUPY_RESIDENT_PREDICTOR=host`
 are the defaults, the Ritz condition follows the place of the small solve
 when unset, which is `symmetric` for the default device solve, and
@@ -1816,7 +1820,12 @@ solve, or sectors below the threshold of the generalized Ritz step); a CHEBFF
 first solve lets the GPUs share the bases of sectors that do not divide them
 (the device pool, `PARSEC_CUPY_SECTOR_PLACEMENT=size`), where the mean sector
 gives each GPU at least `PARSEC_CUPY_SECTOR_POOL_MIN_BYTES` (24 MiB) of basis
-there: smaller sectors are solved faster whole on disjoint GPUs. The MPI runner
+there: smaller sectors are solved faster whole on disjoint GPUs. Since
+2026-11-29 one process solves its sectors as tasks wherever the disjoint
+groups fit the GPUs (`PARSEC_CUPY_SECTOR_POOL_MIN_GAIN=auto`), each sector
+whole on its GPU with the pseudo-atomic start of one GPU, and takes the pool
+only where they do not fit; a sector whose basis the GPUs share takes the
+start as well (`PARSEC_ATOMIC_START_DEVICE_GROUPS`). The MPI runner
 (`benchmarks/mpi_full_scf.py`, one rank per node) divides the devices of a
 rank among the sectors it owns by the same rule, and since 2026-11-21 with
 the floor where the start vectors are drawn on the GPU or the distributed

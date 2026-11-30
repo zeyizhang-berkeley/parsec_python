@@ -1351,6 +1351,16 @@ def _hybrid_on_device(arguments: argparse.Namespace, translation) -> bool:
         selection = resolve_backend(arguments.backend, translation.problem)
     except (BackendUnavailableError, NotImplementedError, ValueError):
         return False
+    if selection.selected != "cupy":
+        # A cluster on a CPU backend: the accelerated driver with the exchange on the host, in the host sectors where
+        # the run takes them (PARSEC_CPU_HYBRID_SECTORS=auto, SCF/host_hybrid.py); off keeps the reference solver.
+        from .SCF.host_hybrid import cpu_hybrid_route
+
+        return cpu_hybrid_route(
+            problem,
+            symmetry=getattr(arguments, "symmetry", None),
+            ignore_symmetry=bool(getattr(translation, "ignore_symmetry", False)),
+        )
     return selection.selected == "cupy"
 
 
@@ -2067,6 +2077,12 @@ def _run(
         from .Hamiltonian.device_bloch import kpoint_host_memory_setting
 
         kpoint_host_memory_setting()
+        # (and PARSEC_PERIODIC_SETUP_SERIES, PARSEC_PERIODIC_SERIES_KERNELS of V_ion/periodic_local_device.py, which
+        # the preparation reads only where the device forms the local ionic potential of a cell)
+        from .V_ion.periodic_local_device import series_kernels_setting, setup_series_setting
+
+        setup_series_setting()
+        series_kernels_setting()
         # PARSEC_CUPY_COMPILE_AHEAD (backends/compile_ahead.py), read in every run so that a value it does not know
         # is refused; a GPU run starts compiling the kernels its input will need, beside everything below
         _start_compile_ahead(arguments, resources, translation)
@@ -2217,11 +2233,20 @@ def _run(
         # PARSEC_GENERALIZED_FORCE_WEDGE and PARSEC_PERIODIC_SUPERCELL_GROUP, read in every run so that a value they do
         # not know is refused (the parser reads the first only for Kpoint_Method: generalized, the driver the second
         # only for a bulk cell in its sectors)
-        from parsec_python.Input.generalized_kpoints import generalized_force_wedge_setting
+        from parsec_python.Input.generalized_kpoints import (
+            generalized_confined_wedge_setting,
+            generalized_force_wedge_setting,
+        )
         from .Symmetry.supercell_group import supercell_group_setting
 
         generalized_force_wedge_setting()
+        # (and PARSEC_GENERALIZED_CONFINED_WEDGE, which the parser reads for a generalized grid only)
+        generalized_confined_wedge_setting()
         supercell_group_setting()
+        # PARSEC_CHEBDAV_COMPLETION: read by every CHEBDAV first solve, refused here before the SCF
+        from parsec_python.Eigensolvers.chebdav_completion import completion_setting
+
+        completion_setting()
         if _found_supercell is not None:
             # the mesh solved as its supercell: said in parsec.out too
             restart_notes = [*restart_notes, f" {_trim_route.note}"]
@@ -2695,6 +2720,10 @@ def _run(
         from parsec_python.V_xc.nuclear_gradient import forces_refusal, nuclear_gradient_setting
 
         nuclear_gradient_setting()
+        # PARSEC_GGA_HOLE_WEIGHT: the gradient term at unresolved density holes (V_xc/hole_weight.py)
+        from parsec_python.V_xc.hole_weight import hole_weight_setting
+
+        hole_weight_setting()
         # PARSEC_NONCOLLINEAR_GGA_FRAME: the frame of a non-collinear gradient functional (V_xc/noncollinear.py)
         from parsec_python.V_xc.noncollinear import noncollinear_gga_frame_setting
 
@@ -3072,6 +3101,16 @@ def _run(
             if translation.relaxation is not None:
                 log.write("\n".join(relaxation_header_lines(translation)))
 
+            # The CUDA contexts of several GPUs on a thread beside the preparation (PARSEC_OVERLAP_CUDA_CONTEXTS,
+            # context_overlap.py); not under MPI, whose ranks take their GPUs in _share_rank_devices.  (A failed
+            # preparation leaves the thread, a daemon, to end by itself.)
+            from .context_overlap import ContextOverlap
+
+            context_overlap = (
+                ContextOverlap.start(device=resources.device, backend=arguments.backend)
+                if _context is None or _context.size == 1
+                else None
+            )
             system = prepare_single_point(
                 translation.problem,
                 backend=arguments.backend,
@@ -3096,6 +3135,8 @@ def _run(
                     else {}
                 ),
             )
+            if context_overlap is not None:
+                context_overlap.join()
             moving_tracker = None
             if moving_plan is not None:
                 from .SCF.moving_sectors import MovingSectors

@@ -1208,7 +1208,10 @@ def run_hybrid_scf(
     # The bias of dexx at the orbitals of each plain operator (PARSEC_FOCK_DEXX_FLOOR) and the stability test of a
     # converged spin-symmetric state (PARSEC_FOCK_SPIN_STABILITY): parsec_python.SCF.fock_stability.
     floor = dexx_floor_setting() == "auto"
-    stability = SpinStabilityTest(scf, enabled=spin_stability_setting() == "auto")
+    # (PARSEC_FOCK_SPIN_FLIP acts in a relaxation or molecular dynamics only under ``ionic``: system.input.ionic_loop)
+    stability = SpinStabilityTest(
+        scf, enabled=spin_stability_setting() == "auto", ionic=bool(getattr(system.input, "ionic_loop", False))
+    )
 
     def report(record: ExchangeLoopIteration) -> None:
         records.append(record)

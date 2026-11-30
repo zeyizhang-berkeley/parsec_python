@@ -62,6 +62,7 @@ from .SCF.bands import (
     run_band_structure,
 )
 from .SCF.kpoints import run_scf_kpoints, run_scf_kpoints_spin_polarized
+from .SCF.wedge_check import run_checked_wedge, wedge_check_applies
 from .SCF.kpoint_solver import (
     parallel_backend_report,
     parallel_backend_uses_device,
@@ -1935,15 +1936,51 @@ def _run_extended_drivers(
             file_keep = _parsec_dat_keep(
                 files, keep, whole=not getattr(translation.problem, "has_kpoint_sampling", True)
             )
-            result = run_scf_kpoints_spin_polarized(
-                system,
-                k_points,
-                k_weights,
-                callback=reporter.iteration_spin_polarized,
-                **keep,
-                **file_keep,
-                **state,
-            )
+            # PARSEC_KPOINT_LIST_DENSITY_GROUP=staged: a second SCF with the stage group's density average from the
+            # input potentials of the first (SCF.staged_density); a Kpoint_List, never the mesh of the check below
+            from .SCF.staged_density import stage_note, staged_density_system
+
+            stage = staged_density_system(system)
+            if stage is None and wedge_check_applies(system, restart=restart) and not spin_kpoint_forces:
+                # PARSEC_FORTRAN_MESH_WEDGE=check: the wedge of every operation, checked (SCF/wedge_check.py)
+                result, system = run_checked_wedge(
+                    run_scf_kpoints_spin_polarized,
+                    system,
+                    k_points,
+                    k_weights,
+                    spin=True,
+                    callback=reporter.iteration_spin_polarized,
+                    iteration_state_callback=state.get("iteration_state_callback"),
+                    write=reporter.write,
+                    **keep,
+                    **file_keep,
+                )
+            else:
+                result = run_scf_kpoints_spin_polarized(
+                    system,
+                    k_points,
+                    k_weights,
+                    callback=reporter.iteration_spin_polarized,
+                    **(
+                        {**keep, **file_keep, "keep_wavefunctions": True}
+                        if stage is not None
+                        else {**keep, **file_keep}
+                    ),
+                    **state,
+                )
+                if stage is not None and result.converged:
+                    log.write(stage_note(result.iterations, stage.input.space_group))
+                    result = run_scf_kpoints_spin_polarized(
+                        stage,
+                        k_points,
+                        k_weights,
+                        callback=reporter.iteration_spin_polarized,
+                        initial_potentials=tuple(result.scf_input_potentials),
+                        **keep,
+                        **file_keep,
+                        **state,
+                    )
+                    system = stage
             result = _orbitals_for_file_only(result, bool(file_keep))
         elif getattr(translation, "polarizability_field", None) is not None:
             # polar.f90 around the spin loop of a spin-orbit species (the
@@ -2014,16 +2051,48 @@ def _run_extended_drivers(
     k_points, k_weights = k_sampling
     # the orbitals of every k-point that parsec.dat selects (PARSEC_KPOINT_WAVEFUNCTIONS)
     file_keep = _parsec_dat_keep(files, keep)
-    result = run_scf_kpoints(
-        system,
-        k_points,
-        k_weights,
-        callback=reporter.iteration,
-        **({} if restart is None else {"initial_potential": restart.input_potential}),
-        **keep,
-        **file_keep,
-        **state,
-    )
+    # PARSEC_KPOINT_LIST_DENSITY_GROUP=staged: a second SCF with the stage group's density average (SCF.staged_density);
+    # a Kpoint_List, never the mesh of the check below
+    from .SCF.staged_density import stage_note, staged_density_system
+
+    stage = staged_density_system(system)
+    if stage is None and wedge_check_applies(system, restart=restart):
+        # PARSEC_FORTRAN_MESH_WEDGE=check: the wedge of every operation, checked (SCF/wedge_check.py)
+        result, system = run_checked_wedge(
+            run_scf_kpoints,
+            system,
+            k_points,
+            k_weights,
+            spin=False,
+            callback=reporter.iteration,
+            iteration_state_callback=state.get("iteration_state_callback"),
+            write=reporter.write,
+            **keep,
+            **file_keep,
+        )
+    else:
+        result = run_scf_kpoints(
+            system,
+            k_points,
+            k_weights,
+            callback=reporter.iteration,
+            **({} if restart is None else {"initial_potential": restart.input_potential}),
+            **({**keep, **file_keep, "keep_wavefunctions": True} if stage is not None else {**keep, **file_keep}),
+            **state,
+        )
+        if stage is not None and result.converged:
+            log.write(stage_note(result.iterations, stage.input.space_group))
+            result = run_scf_kpoints(
+                stage,
+                k_points,
+                k_weights,
+                callback=reporter.iteration,
+                initial_potential=result.scf_input_potential,
+                **keep,
+                **file_keep,
+                **state,
+            )
+            system = stage
     result = _orbitals_for_file_only(result, bool(file_keep))
     scf_elapsed = time.perf_counter() - scf_start
     forces = None
@@ -2507,6 +2576,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         ldau_smooth_projectors_fraction()
         # PARSEC_GGA_NUCLEAR_GRADIENT: the density gradient of the gradient functionals beside the nuclei
         nuclear_gradient_setting()
+        # PARSEC_GGA_HOLE_WEIGHT: the gradient term at unresolved density holes (V_xc/hole_weight.py)
+        from parsec_python.V_xc.hole_weight import hole_weight_setting
+
+        hole_weight_setting()
         # PARSEC_NONCOLLINEAR_GGA_FRAME: the frame of a non-collinear gradient functional (V_xc/noncollinear.py)
         from parsec_python.V_xc.noncollinear import noncollinear_gga_frame_setting
 

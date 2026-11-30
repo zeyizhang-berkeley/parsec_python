@@ -353,7 +353,14 @@ def complete_input_text(
     # filter degrees with Chebyshev filtering, Chebyshev_Filtering for arpack/diagla).
     method = eigensolver.method
     filtering = method in ("chebff", "chebdav") or bool(eigensolver.chebyshev_filtering)
-    lines += ["", "# Eigensolver", f"Eigensolver  {method}", f"Diag_Tolerance  {_number(eigensolver.tolerance)}"]
+    if getattr(eigensolver, "atomic_first_solve", False):
+        # an input without the line, whose first solve PARSEC_DEFAULT_FIRST_SOLVE decides (CHEBDAV, and CHEBFF from the
+        # pseudo-atomic start where that start fills it): the line stays out, so that the input reads back to the same
+        # problem
+        lines += ["", "# Eigensolver", f"# Eigensolver  {method}  (not written: PARSEC_DEFAULT_FIRST_SOLVE decides)"]
+    else:
+        lines += ["", "# Eigensolver", f"Eigensolver  {method}"]
+    lines.append(f"Diag_Tolerance  {_number(eigensolver.tolerance)}")
     if method in ("chebff", "chebdav"):
         lines.append(f"Chebdav_Degree  {int(eigensolver.first_filter_degree)}")
     if method == "chebff":

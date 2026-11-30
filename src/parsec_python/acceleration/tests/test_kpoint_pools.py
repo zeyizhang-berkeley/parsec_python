@@ -703,7 +703,10 @@ class PooledSCFTests(unittest.TestCase):
         # device: the host sum, the default, moves the local potential of this cell at round-off, and the loop then
         # stalls in another state, 5.9e-5 Ry higher with a moment of -3.0e-3, where the pools and one process end
         # 1.2e-4 apart in the moment after their 120 iterations; on the device series one process converges to the
-        # state above in 119 and the pools end 3.7e-6 from it, the comparison this case was made for. A100.)
+        # state above in 119 and the pools end 3.7e-6 from it, the comparison this case was made for. A100.) The device
+        # series in one compiled module, PARSEC_PERIODIC_SERIES_KERNELS=auto, moves that potential at round-off as well
+        # (2.7e-14 relative): the pools then end in the other state, -134.26085279 against -134.26090158 Ry of one
+        # process; the case keeps the CuPy kernels of the series it was made with, PARSEC_PERIODIC_SERIES_KERNELS=off.
         for name, ranks, pools, forces, tolerance, criterion in (
             ("soc", 2, 1, "forces", 1.0e-9, "tight"),
             ("soc", 3, 1, "none", 1.0e-9, "tight"),
@@ -711,7 +714,11 @@ class PooledSCFTests(unittest.TestCase):
             ("noncollinear", 3, 2, "forces", 1.0e-9, "tight"),
             ("noncollinear", 3, 2, "none", 1.0e-9, "pairs"),
         ):
-            series = {"PARSEC_PERIODIC_SETUP_SERIES": "device"} if criterion == "loose" else {}
+            series = (
+                {"PARSEC_PERIODIC_SETUP_SERIES": "device", "PARSEC_PERIODIC_SERIES_KERNELS": "off"}
+                if criterion == "loose"
+                else {}
+            )
             with self.subTest(name=name, ranks=ranks, pools=pools, criterion=criterion), unittest.mock.patch.dict(
                 os.environ, series
             ):

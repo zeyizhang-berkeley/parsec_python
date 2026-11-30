@@ -399,8 +399,10 @@ class GridLayerTests(unittest.TestCase):
 
     def test_gradient_form_follows_the_smoothness_at_tau_w(self) -> None:
         # The orbital form puts one-orbital regions at tau = tau_W: auto takes
-        # it for functionals smooth there and the density form for a kink
-        # (an evaluator floored at tau_W, TPSS-type correlation).
+        # it for functionals smooth there and, under
+        # PARSEC_META_GGA_WEIZSAECKER_EDGE=off, the density form for a kink
+        # (an evaluator floored at tau_W, TPSS-type correlation; the edge's own
+        # rule: tests/unit/test_meta_gga_weizsaecker_edge.py).
         from types import SimpleNamespace
         from unittest import mock
 
@@ -425,7 +427,9 @@ class GridLayerTests(unittest.TestCase):
 
         self.assertFalse(module.smooth_at_weizsaecker(Clamped()))
         settings = SimpleNamespace(xc_functional="scan")
-        with mock.patch.dict("os.environ", {"PARSEC_META_GGA_GRADIENT": "auto"}):
+        with mock.patch.dict(
+            "os.environ", {"PARSEC_META_GGA_GRADIENT": "auto", "PARSEC_META_GGA_WEIZSAECKER_EDGE": "off"}
+        ):
             self.assertEqual(module.meta_gga_gradient_form(settings)[0], "orbital")
             with mock.patch.object(module, "meta_gga_evaluator", lambda _: floored):
                 module._GRADIENT_FORMS.clear()

@@ -479,8 +479,11 @@ class DeviceRoutingTests(_Inputs, unittest.TestCase):
         problem = self.problem("pbe0")
         with self.assertRaisesRegex(NotImplementedError, "MPI"):
             accelerated_driver.prepare_single_point(problem, mpi_context=object())
-        with self.assertRaisesRegex(NotImplementedError, "CuPy backend"):
-            accelerated_driver.prepare_single_point(problem, backend="scipy")
+        # (a cluster on a CPU backend takes the exchange on the host under PARSEC_CPU_HYBRID_SECTORS=auto,
+        # SCF/host_hybrid.py; off refuses it as before)
+        with mock.patch.dict(os.environ, {"PARSEC_CPU_HYBRID_SECTORS": "off"}):
+            with self.assertRaisesRegex(NotImplementedError, "CuPy backend"):
+                accelerated_driver.prepare_single_point(problem, backend="scipy")
         with self.assertRaisesRegex(NotImplementedError, "Kronecker"):
             accelerated_driver.prepare_single_point(
                 replace(
@@ -492,8 +495,14 @@ class DeviceRoutingTests(_Inputs, unittest.TestCase):
             )
         translation = SimpleNamespace(problem=problem)
         plain = SimpleNamespace(problem=self.problem("pbe", extra="", name="plain.in"))
-        arguments = SimpleNamespace(backend="scipy", mpi=False)
-        self.assertFalse(accelerated_cli._hybrid_on_device(arguments, translation))
+        arguments = SimpleNamespace(backend="scipy", mpi=False, symmetry=None)
+        with mock.patch.dict(os.environ, {"PARSEC_CPU_HYBRID_SECTORS": "off"}):
+            self.assertFalse(accelerated_cli._hybrid_on_device(arguments, translation))
+        with mock.patch.dict(os.environ, {"PARSEC_CPU_HYBRID_SECTORS": "auto", "PARSEC_CPU_SECTORS": "auto"}):
+            self.assertTrue(accelerated_cli._hybrid_on_device(arguments, translation))
+            # (the full grid that --symmetry off asks for keeps the reference solver)
+            self.assertFalse(accelerated_cli._hybrid_on_device(
+                SimpleNamespace(backend="scipy", mpi=False, symmetry="off"), translation))
         self.assertFalse(accelerated_cli._hybrid_on_device(arguments, plain))
         if cupy_available():
             arguments = SimpleNamespace(backend="cupy", mpi=False)

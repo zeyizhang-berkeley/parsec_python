@@ -371,9 +371,10 @@ class SpinFlipTests(unittest.TestCase):
         from parsec_python.SCF.fock_stability import FOCK_SPIN_FLIP_ENV, spin_flip_setting
 
         with _environment(**{FOCK_SPIN_FLIP_ENV: None}):
-            self.assertEqual(spin_flip_setting(), "off")
-        with _environment(**{FOCK_SPIN_FLIP_ENV: " AUTO "}):
             self.assertEqual(spin_flip_setting(), "auto")
+        for value in ("off", "margin", "ionic"):
+            with _environment(**{FOCK_SPIN_FLIP_ENV: f" {value.upper()} "}):
+                self.assertEqual(spin_flip_setting(), value)
         with _environment(**{FOCK_SPIN_FLIP_ENV: "on"}), self.assertRaisesRegex(ValueError, FOCK_SPIN_FLIP_ENV):
             spin_stability_setting()
 
@@ -388,7 +389,19 @@ class SpinFlipTests(unittest.TestCase):
             self.assertTrue(test.flip_armed and not test.armed and test.waiting)
             self.assertFalse(SpinStabilityTest(Scf(), enabled=False).flip_armed)
         with _environment(**{FOCK_SPIN_FLIP_ENV: None}):
+            # (the default since 2026-11-29)
+            self.assertTrue(SpinStabilityTest(Scf(), enabled=True).waiting)
+        with _environment(**{FOCK_SPIN_FLIP_ENV: "off"}):
             self.assertFalse(SpinStabilityTest(Scf(), enabled=True).waiting)
+        # the threshold of each value, and where it acts: in an ionic loop (a relaxation, molecular dynamics) only
+        # under ionic; the others still estimate (their NOTE)
+        for value, threshold, acts in (("auto", 0.0, False), ("margin", 0.1, False), ("ionic", 0.1, True)):
+            with _environment(**{FOCK_SPIN_FLIP_ENV: value}):
+                single = SpinStabilityTest(Scf(), enabled=True)
+                ionic = SpinStabilityTest(Scf(), enabled=True, ionic=True)
+            self.assertEqual(single.flip_threshold, threshold)
+            self.assertTrue(single.flip_acts and single.flip_armed and ionic.flip_armed)
+            self.assertEqual(ionic.flip_acts, acts)
 
     def test_the_states_flipped_and_the_natural_orbitals(self) -> None:
         from parsec_python.SCF.fock_stability import FlipEstimate, flipped_natural, integer_symmetric_state
@@ -448,16 +461,34 @@ class SpinFlipTests(unittest.TestCase):
         self.assertAlmostEqual(estimate.coulomb, reference, delta=2.0e-4 * reference)
         self.assertAlmostEqual(estimate.value, estimate.gap - estimate.coulomb, places=14)
         self.assertGreater(float(rho_first.sum() * grid.volume_element), 0.999)
+        # the host plan of an engine's Coulomb pair solver is taken instead of a new one: the same numbers
+        from parsec_python.Hartree.kronecker import KroneckerPoisson
+        from parsec_python.SCF.fock_stability import _engine_pair_solver
+        from parsec_python.V_xc.exact_exchange import pair_hartree_settings
+
+        plan = KroneckerPoisson(grid, multipole_order=pair_hartree_settings(HartreeSettings()).multipole_order)
+        engine = SimpleNamespace(solvers=SimpleNamespace(parts=((1.0, plan),)))
+        self.assertIs(_engine_pair_solver(engine), plan)
+        self.assertEqual(spin_flip_estimate(system, sets, result, engine=engine), estimate)
+        # the parts of a weighted pair solver: the weighted sum of their potentials
+        weighted = _engine_pair_solver(SimpleNamespace(solvers=SimpleNamespace(parts=((0.25, plan), (0.5, plan)))))
+        probe = (first * first / grid.volume_element)[:, None]
+        np.testing.assert_allclose(weighted.solve_batch(probe), 0.75 * plan.solve_batch(probe), rtol=1e-14, atol=0)
+        self.assertIsNone(_engine_pair_solver(None))
+        self.assertIsNone(_engine_pair_solver(SimpleNamespace(solvers=None)))
 
     def test_the_flip_on_the_wedge_of_a_mesh(self) -> None:
-        """The Bloch factors of the silicon cube's 2x2x2 wedge: the estimate moves ``min(w_i, w_a)/2`` electrons per cell
-        between the levels of two k-points, the flipped sets hold them, and the Coulomb integral of the cell is that
-        of the densities (``G = 0`` left out: zero for a uniform density)."""
+        """The Bloch factors of the silicon cube's 2x2x2 wedge: the flip moves one electron per cell out of the highest
+        down levels into the lowest up levels (a level of weight w holds w electrons per cell; the last one reached in
+        part), the estimate is the band change plus a_x times the second order of the frozen orbitals (the Hartree
+        energy of the moved density and the exchange of each channel's moved shares, which the engine forms; checked
+        against the exchange of the flipped state less that of the closed shell), and the flipped sets hold the
+        electrons moved."""
 
         from types import SimpleNamespace
 
-        from parsec_python.SCF.fock_stability import _periodic_coulomb, channel_electrons, flipped_natural
-        from parsec_python.SCF.fock_stability import integer_symmetric_state, spin_flip_estimate
+        from parsec_python.SCF.fock_stability import MESH_FLIP_ELECTRONS, _periodic_coulomb, channel_electrons
+        from parsec_python.SCF.fock_stability import flipped_natural, integer_symmetric_state, spin_flip_estimate
         from parsec_python.SCF.hybrid import hybrid_definition
         from parsec_python.SCF.hybrid_periodic import BlochExchange
         from parsec_python.tests.unit.test_hybrid_image_pairs import _cube_wedge
@@ -476,21 +507,66 @@ class SpinFlipTests(unittest.TestCase):
         self.assertIsNotNone(integer_symmetric_state(sets))
         pooled = np.concatenate(levels)
         result = SimpleNamespace(k_points=k_points, eigenvalues_up=pooled, eigenvalues_down=pooled)
-        estimate = spin_flip_estimate(system, sets, result, fraction=0.25)
-        (t_i, n_i), (t_a, n_a) = estimate.occupied, estimate.empty
-        self.assertEqual((n_i, n_a), (1, 2))
-        self.assertAlmostEqual(estimate.moved, 0.5 * min(weights[t_i], weights[t_a]), places=14)
-        self.assertAlmostEqual(
-            estimate.value, estimate.moved * estimate.gap - estimate.moved**2 * 0.25 * estimate.coulomb, places=14
-        )
-        self.assertGreater(estimate.coulomb, 0.0)
         engine = BlochExchange(system, hybrid_definition(system.input.scf), k_points, weights)
         engine.stars = stars
+        with self.assertRaises(NotImplementedError):
+            spin_flip_estimate(system, sets, result, fraction=0.25)
+        estimate = spin_flip_estimate(system, sets, result, fraction=0.25, engine=engine)
+        self.assertAlmostEqual(estimate.moved, MESH_FLIP_ELECTRONS, places=14)
+        moved_down = sum(weights[t] * share for t, _n, share in estimate.occupied)
+        moved_up = sum(weights[t] * share for t, _n, share in estimate.empty)
+        self.assertAlmostEqual(moved_down, 1.0, places=12)
+        self.assertAlmostEqual(moved_up, 1.0, places=12)
+        # the second level of every k-point (one electron per cell in all) leaves, the third of every k-point fills
+        self.assertEqual(sorted((t, n) for t, n, _share in estimate.occupied), [(t, 1) for t in range(len(k_points))])
+        self.assertEqual(sorted((t, n) for t, n, _share in estimate.empty), [(t, 2) for t in range(len(k_points))])
+        band = sum(weights[t] * s * levels[t][n] for t, n, s in estimate.empty) - sum(
+            weights[t] * s * levels[t][n] for t, n, s in estimate.occupied
+        )
+        self.assertAlmostEqual(estimate.gap, band, places=12)
+        hartree, exchange_up, exchange_down = estimate.terms
+        self.assertGreaterEqual(hartree, 0.0)
+        self.assertLess(exchange_up, 0.0)
+        self.assertLess(exchange_down, 0.0)
+        self.assertAlmostEqual(estimate.coulomb, hartree + exchange_up + exchange_down, places=12)
+        self.assertAlmostEqual(estimate.value, estimate.gap + 0.25 * estimate.coulomb, places=12)
         flipped = engine.natural_sets(sets, flipped_natural(engine.occupied_blocks(sets), sets, estimate))
         before = channel_electrons(sets)
         after = channel_electrons(flipped)
         self.assertAlmostEqual(after[0] - before[0], estimate.moved, places=12)
         self.assertAlmostEqual(after[1] - before[1], -estimate.moved, places=12)
+        # The whole mesh reduced by time reversal (every point its own partner), where the exchange is a quadratic
+        # form of any orbitals (the images of a wedge are one only for orbitals of its symmetry): E_x of the flipped
+        # state less that of the closed shell, less the first order (the closed shell's operator on the moved levels),
+        # is the exchange of the moved shares of the estimate.
+        fractions = np.array([[a, b, c] for a in (0.0, 0.5) for b in (0.0, 0.5) for c in (0.0, 0.5)])
+        points = fractions @ np.asarray(box.reciprocal, dtype=np.float64)
+        mesh = BlochExchange.__new__(BlochExchange)
+        mesh.potentials, mesh.batch_size, mesh.box, mesh.stars = engine.potentials, engine.batch_size, box, None
+        blocks, occupations, levels = [], [], []
+        for t in range(8):
+            block = generator.standard_normal((box.size, 4)) + 1j * generator.standard_normal((box.size, 4))
+            blocks.append(np.linalg.qr(block)[0])
+            occupations.append(np.array([1.0, 1.0, 0.0, 0.0]))
+            levels.append(np.array([-0.5, -0.1 + 0.01 * t, 0.2 - 0.01 * t, 0.6]))
+        full = tuple(bloch_orbital_set(points, np.full(8, 0.125), blocks, occupations, 1.0, box) for _ in range(2))
+        pooled = np.concatenate(levels)
+        estimate = spin_flip_estimate(
+            system, full, SimpleNamespace(k_points=points, eigenvalues_up=pooled, eigenvalues_down=pooled),
+            fraction=0.25, engine=mesh,
+        )
+        _hartree, exchange_up, exchange_down = estimate.terms
+        flipped = mesh.natural_sets(full, flipped_natural(mesh.occupied_blocks(full), full, estimate))
+        closed = mesh.exchange(full)
+        opened = mesh.exchange(flipped)
+        operator = mesh.fock_operator(full, mesh.exchange(full, columns="all"), 1.0)
+        first = 0.0
+        for spin, (sign, moves) in enumerate(((1.0, estimate.empty), (-1.0, estimate.occupied))):
+            for t, n, share in moves:
+                value = operator.channels[spin].operators[t].expectation_values(blocks[t][:, [n]], scaled=False)[0]
+                first += sign * 0.125 * share * float(value)
+        second = sum(a.energy for a in opened) - sum(a.energy for a in closed) - first
+        self.assertAlmostEqual(second, exchange_up + exchange_down, delta=1e-10 * abs(second))
 
     def test_the_closed_shell_of_stretched_h2_flips_to_the_triplet(self) -> None:
         """Hartree-Fock of H2 from no moment: at 5 bohr the closed shell lies 0.14 Ry above the triplet, its estimate
@@ -504,10 +580,21 @@ class SpinFlipTests(unittest.TestCase):
         self.assertIn("was unstable", flipped.exact_exchange.spin_stability)
         self.assertIn("lower in E - TS", flipped.exact_exchange.spin_stability)
         bound = _run_h2(1.4, **{FOCK_SPIN_FLIP_ENV: "auto"})
-        before = _run_h2(1.4, **{FOCK_SPIN_FLIP_ENV: None})
+        before = _run_h2(1.4, **{FOCK_SPIN_FLIP_ENV: "off"})
         self.assertIn("stable against a spin flip", bound.exact_exchange.spin_stability)
         self.assertEqual(bound.energies.total, before.energies.total)
         self.assertLess(abs(SpinSaddleLoopTests.moment(bound)), 1.0e-12)
+        # a structure of an ionic loop: auto keeps the closed shell (the bits of off) and names its estimate; ionic
+        # flips as a single point does
+        kept = _run_h2(5.0, ionic=True, **{FOCK_SPIN_FLIP_ENV: "auto"})
+        closed = _run_h2(5.0, ionic=True, **{FOCK_SPIN_FLIP_ENV: "off"})
+        self.assertEqual(kept.energies.total, closed.energies.total)
+        self.assertLess(abs(SpinSaddleLoopTests.moment(kept)), 1.0e-12)
+        self.assertIn("a single point would try the flip", kept.exact_exchange.spin_stability)
+        self.assertEqual(closed.exact_exchange.spin_stability, "")
+        moved = _run_h2(5.0, ionic=True, **{FOCK_SPIN_FLIP_ENV: "ionic"})
+        self.assertGreater(SpinSaddleLoopTests.moment(moved), 1.99)
+        self.assertAlmostEqual(moved.energies.total, flipped.energies.total, delta=1.0e-6)
 
 
 class RunnerEngineTests(unittest.TestCase):
@@ -588,28 +675,6 @@ Correlation_Type: hf
         return float(np.sum(result.spin[0].occupations) - np.sum(result.spin[1].occupations))
 
 
-def _run_h2(bond: float, **switches):
-    """The host Fock loop of H2 with Hartree-Fock at ``bond`` bohr from no moment, 1000 K (the spin-flip test)."""
-
-    from parsec_python.Input import parse_parsec_input
-    from parsec_python.SCF import prepare_single_point, run_scf
-
-    text = SpinSaddleLoopTests.TEXT.format(temperature=1000, extra="")
-    text = text.replace("Boundary_Sphere_Radius: 5.0 bohr", f"Boundary_Sphere_Radius: {5.0 + 0.5 * bond} bohr")
-    text = text.replace("States_Num: 6", "States_Num: 4")
-    text = text.replace(
-        "  0.0 0.0 -1.8\n  0.0 0.0  0.0\n  0.0 0.0  1.8\n", f"  0.0 0.0 {0.5 * bond}\n  0.0 0.0 {-0.5 * bond}\n"
-    )
-    directory = Path(tempfile.mkdtemp(prefix="parsec_spin_flip_"))
-    try:
-        library = Path(__file__).resolve().parents[1] / "data"
-        shutil.copy(library / "H_POTRE.DAT", directory / "H_POTRE.DAT")
-        (directory / "parsec.in").write_text(text)
-        with _environment(**switches):
-            return run_scf(prepare_single_point(parse_parsec_input(directory / "parsec.in").problem))
-    finally:
-        shutil.rmtree(directory, ignore_errors=True)
-
     def test_the_saddle_is_left_for_the_doublet(self) -> None:
         tested, tested_outer = self.run_case(**{FOCK_SPIN_STABILITY_ENV: None, FOCK_DEXX_FLOOR_ENV: None})
         before, before_outer = self.run_case(**{FOCK_SPIN_STABILITY_ENV: "off", FOCK_DEXX_FLOOR_ENV: "off"})
@@ -680,6 +745,33 @@ def _run_h2(bond: float, **switches):
                     self.assertEqual(code, 2)
                     self.assertIn(name, errors.getvalue())
                     self.assertFalse((directory / "parsec.out").exists())
+
+
+def _run_h2(bond: float, ionic: bool = False, **switches):
+    """The host Fock loop of H2 with Hartree-Fock at ``bond`` bohr from no moment, 1000 K (the spin-flip test);
+    ``ionic``: the structure taken as one of an ionic loop (``SinglePointInput.ionic_loop``)."""
+
+    from dataclasses import replace
+
+    from parsec_python.Input import parse_parsec_input
+    from parsec_python.SCF import prepare_single_point, run_scf
+
+    text = SpinSaddleLoopTests.TEXT.format(temperature=1000, extra="")
+    text = text.replace("Boundary_Sphere_Radius: 5.0 bohr", f"Boundary_Sphere_Radius: {5.0 + 0.5 * bond} bohr")
+    text = text.replace("States_Num: 6", "States_Num: 4")
+    text = text.replace(
+        "  0.0 0.0 -1.8\n  0.0 0.0  0.0\n  0.0 0.0  1.8\n", f"  0.0 0.0 {0.5 * bond}\n  0.0 0.0 {-0.5 * bond}\n"
+    )
+    directory = Path(tempfile.mkdtemp(prefix="parsec_spin_flip_"))
+    try:
+        library = Path(__file__).resolve().parents[1] / "data"
+        shutil.copy(library / "H_POTRE.DAT", directory / "H_POTRE.DAT")
+        (directory / "parsec.in").write_text(text)
+        with _environment(**switches):
+            problem = parse_parsec_input(directory / "parsec.in").problem
+            return run_scf(prepare_single_point(replace(problem, ionic_loop=True) if ionic else problem))
+    finally:
+        shutil.rmtree(directory, ignore_errors=True)
 
 
 if __name__ == "__main__":

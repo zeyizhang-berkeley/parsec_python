@@ -191,12 +191,20 @@ class SwitchAndRefusalTests(unittest.TestCase):
             )
 
     def _default_routines(self):
-        # O2 across the face z = 0 of the cube on the default routines (the forces of the Fortran-derived routines,
-        # which the fixture's atom outside the cell takes, keep the full grid)
+        # O2 across the face z = 0 of the cube on the default routines, given inside the cell (the fixture's atom
+        # below the face takes them too since PARSEC_OUTSIDE_ATOM_ROUTINES=neutral, translated into the cell)
         directory, translation = _o2_cell(
             extra="Use_Fortran_Routines: .false.\n", coordinates="   0.0 0.0 1.2\n   0.0 0.0 8.7\n"
         )
         self.addCleanup(shutil.rmtree, directory, True)
+        return translation
+
+    def _fortran_routines(self):
+        # the fixture on the Fortran-derived routines (whose forces keep the full grid; before 2026-11-29 its atom
+        # outside the cell chose them)
+        directory, translation = _o2_cell(extra="Use_Fortran_Routines: .true.\n")
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.assertTrue(translation.routines.fortran)
         return translation
 
     def test_the_command_line_route(self) -> None:
@@ -253,9 +261,10 @@ class SwitchAndRefusalTests(unittest.TestCase):
                 translation, problem=replace(translation.problem, scf=replace(translation.problem.scf, spin_polarized=False))
             )
             self.assertFalse(route(unpolarized))
-            # the Fortran-derived routines of the fixture: forces on the k-point driver, the single point in sectors
-            self.assertTrue(route(self.translation))
-            self.assertFalse(route(replace(self.translation, compute_forces=True)))
+            # the Fortran-derived routines: forces on the k-point driver, the single point in sectors
+            fortran = self._fortran_routines()
+            self.assertTrue(route(fortran))
+            self.assertFalse(route(replace(fortran, compute_forces=True)))
         with mock.patch.dict(os.environ, {"PARSEC_GAMMA_SPIN_SECTORS": "off"}):
             self.assertFalse(route())
             self.assertFalse(route(replace(translation, compute_forces=True)))
@@ -353,9 +362,10 @@ class SwitchAndRefusalTests(unittest.TestCase):
                 with self.subTest(changed=changed):
                     self.assertTrue(mpi_full_scf._spin_moves_without_group(changed))
                     mpi_full_scf._refuse_spin_ionic_steps(changed, 4)
+            fortran = self._fortran_routines()
             for changed, reason in (
-                (replace(self.translation, compute_forces=True), "Fortran-derived routines"),
-                (replace(self.translation, molecular_dynamics=object()), "molecular dynamics uses no symmetry"),
+                (replace(fortran, compute_forces=True), "Fortran-derived routines"),
+                (replace(fortran, molecular_dynamics=object()), "molecular dynamics uses no symmetry"),
             ):
                 with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
                     self.assertFalse(mpi_full_scf._spin_moves_without_group(changed))

@@ -53,7 +53,7 @@ def _libxc_kernels(cp, device_id: int) -> dict[str, object]:
         with cp.cuda.Device(device_id):
             module = cp.RawModule(code=source, options=options)
             kernels = {name: module.get_function(name) for name in _KERNEL_NAMES}
-        kernels.update(device_xc._kernels(cp, device_id, ("xc_gradient", "xc_adjoint")))
+        kernels.update(device_xc._kernels(cp, device_id, ("xc_gradient", "xc_adjoint") + device_xc.HOLE_KERNEL_NAMES))
         _MODULES[int(device_id)] = kernels
     return kernels
 
@@ -142,7 +142,10 @@ class _LibxcEvaluatorBase(_DeviceEvaluatorBase):
         weights = 0 if self._multiplicities is None else int(self._multiplicities.nbytes)
         core = 8 * self.size if self._core_source() is not None else 0
         fields = (36 + (1 if core else 0)) if self.spin_polarized else 18
-        return geometry + weights + core + 8 * self.size * fields
+        return geometry + weights + core + 8 * self.size * fields + self._hole_bytes()
+
+    def _weighs_holes(self) -> bool:
+        return self.semilocal.family == "gga"
 
 
 class DeviceLibxcXCEvaluator(_LibxcEvaluatorBase):
@@ -168,6 +171,10 @@ class DeviceLibxcXCEvaluator(_LibxcEvaluatorBase):
             nuclear = self._nuclear()
             if nuclear is not None:
                 gradient += nuclear
+            # PARSEC_GGA_HOLE_WEIGHT (device_xc._DeviceEvaluatorBase._hole): sigma becomes w sigma
+            hole = self._hole(density, gradient) if self.semilocal.family == "gga" else None
+            if hole is not None:
+                self._hole_scale(hole, gradient)
             sigma = cp.empty(count, dtype=np.float64)
             _launch(kernels["libxc_sigma"], count, gradient, sigma)
             energy, vrho, vsigma, _, _ = self.semilocal.evaluate_layout(density, sigma, polarized=False)
@@ -187,6 +194,9 @@ class DeviceLibxcXCEvaluator(_LibxcEvaluatorBase):
                 flux,
                 epsilon,
             )
+            if hole is not None:
+                coefficient = self._hole_flux(hole, (gradient,), (flux,))
+                vrho = vrho + self._hole_potential(hole, coefficient)
             del gradient, energy, vsigma
             potential = self.geometry.adjoint(cp, kernels, flux, vrho, 2.0)
             total_energy = self._integral(energy_density)
@@ -234,6 +244,10 @@ class DeviceSpinLibxcXCEvaluator(_LibxcEvaluatorBase):
                 w_up, w_down = spin_shares(up, down, cp)
                 gradient_up += w_up * nuclear
                 gradient_down += w_down * nuclear
+            # PARSEC_GGA_HOLE_WEIGHT: the hole weight of the total density on every sigma
+            hole = self._hole(up + down, gradient_up, gradient_down) if self.semilocal.family == "gga" else None
+            if hole is not None:
+                self._hole_scale(hole, gradient_up, gradient_down)
             rho = cp.empty((count, 2), dtype=np.float64)
             sigma = cp.empty((count, 3), dtype=np.float64)
             _launch(kernels["libxc_spin_inputs"], count, up, down, gradient_up, gradient_down, rho, sigma)
@@ -260,6 +274,11 @@ class DeviceSpinLibxcXCEvaluator(_LibxcEvaluatorBase):
                 flux_up,
                 flux_down,
             )
+            if hole is not None:
+                coefficient = self._hole_flux(hole, (gradient_up, gradient_down), (flux_up, flux_down))
+                extra = self._hole_potential(hole, coefficient)
+                f_up += extra
+                f_down += extra
             del gradient_up, gradient_down, energy, vrho, vsigma
             if nuclear is not None:
                 extra_up, extra_down = share_potentials(up, down, nuclear, flux_up, flux_down, cp)

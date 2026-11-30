@@ -155,6 +155,17 @@ class AcceleratedPreparedSinglePointSystem:
             raise NotImplementedError(
                 "this accelerated system holds no exact-exchange operator in its Hamiltonians"
             )
+        if getattr(self.exchange_device, "full_grid_term", None) is not None:
+            # (a hybrid on the full grid of a CPU backend: its term beside the bound host Hamiltonian, SCF/host_hybrid.py)
+            from .host_hybrid import host_exchange_hamiltonian
+
+            return host_exchange_hamiltonian(
+                self._bound_hamiltonian(effective_potential, hubbard, kinetic_potential, gradient_flux),
+                self.exchange_device,
+            )
+        return self._bound_hamiltonian(effective_potential, hubbard, kinetic_potential, gradient_flux)
+
+    def _bound_hamiltonian(self, effective_potential, hubbard, kinetic_potential, gradient_flux) -> BoundHamiltonian:
         device = self.hubbard_device
         if device is not None:
             return device.hamiltonian(self.backend, effective_potential, hubbard)

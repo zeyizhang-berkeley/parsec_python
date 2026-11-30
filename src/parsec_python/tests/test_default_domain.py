@@ -955,10 +955,12 @@ class InputsWithARadiusTests(unittest.TestCase):
         inputs = parsed_inputs.shipped_inputs()
         self.assertEqual(sorted(inputs), sorted(GOLDEN["inputs"]))
         for name, (path, pseudopotentials) in inputs.items():
-            # the records were made when a species without Cubic_Spline took PARSEC 1.5's linear tables and the spline
-            # of a local potential reached rs(ns-1) (its set-up key)
+            # the records were made when a species without Cubic_Spline took PARSEC 1.5's linear tables, the spline
+            # of a local potential reached rs(ns-1) (its set-up key) and an input without Eigensolver took CHEBDAV
             with self.subTest(input=name), patch.dict(
-                os.environ, {"PARSEC_CUBIC_SPLINE_DEFAULT": "off", "PARSEC_SPLINE_COULOMB_TAIL": "off"}
+                os.environ,
+                {"PARSEC_CUBIC_SPLINE_DEFAULT": "off", "PARSEC_SPLINE_COULOMB_TAIL": "off",
+                 "PARSEC_DEFAULT_FIRST_SOLVE": "off"},
             ):
                 translation = parse_parsec_input(
                     path, pseudopotential_directory=pseudopotentials

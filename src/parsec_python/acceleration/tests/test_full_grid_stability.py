@@ -114,6 +114,16 @@ class DecisionTests(unittest.TestCase):
         world = SimpleNamespace(COMM_WORLD=SimpleNamespace(Get_size=lambda: 2))
         with mock.patch.dict("sys.modules", {"mpi4py.MPI": world}):
             self.assertIn("MPI", fgs.refusal(_system([0.3]), None))
+            # every rank of --mpi solving the whole run alike tests it as one process (PARSEC_SPIN_STABILITY_MPI=auto),
+            # not the ranks of the full-SCF runner, whose sector eigensolver names its MPI context; off declines
+            with mock.patch.dict(os.environ, {"PARSEC_MPI": "1"}):
+                os.environ.pop("PARSEC_SPIN_STABILITY_MPI", None)
+                self.assertIsNone(fgs.refusal(_system([0.3]), None))
+                runner = _system([0.3])
+                runner.backend = SimpleNamespace(symmetry_eigensolver=SimpleNamespace(mpi_context=object()))
+                self.assertIn("MPI", fgs.refusal(runner, None))
+                with mock.patch.dict(os.environ, {"PARSEC_SPIN_STABILITY_MPI": "off"}):
+                    self.assertIn("MPI", fgs.refusal(_system([0.3]), None))
 
 
 class _Holder:

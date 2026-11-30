@@ -110,11 +110,16 @@ class CompileAheadTests(unittest.TestCase):
             # a k-point mesh before the command line has decided its route
             ("examples/3d_meta_gga/Si_k222/pbe", "examples/3d_meta_gga", [checks]),
         )
-        with mock.patch.dict(os.environ, {"PARSEC_CUPY_XC": "auto"}):
+        # (the inputs without Eigensolver: CHEBDAV under PARSEC_DEFAULT_FIRST_SOLVE=off; under auto the module of the
+        # pseudo-atomic start as well, whose CHEBFF replaces CHEBDAV where the start fills a first solve)
+        with mock.patch.dict(os.environ, {"PARSEC_CUPY_XC": "auto", "PARSEC_DEFAULT_FIRST_SOLVE": "off"}):
             for folder, pp, expected in cases:
                 keys = [task.key[:3] for task in compile_ahead.planned_tasks(_problem(folder, pp))]
                 self.assertEqual(keys, expected, folder)
-        with mock.patch.dict(os.environ, {"PARSEC_CUPY_XC": "off"}):
+        with mock.patch.dict(os.environ, {"PARSEC_CUPY_XC": "auto", "PARSEC_DEFAULT_FIRST_SOLVE": "auto"}):
+            keys = [task.key[:3] for task in compile_ahead.planned_tasks(_problem(f"{hybrid}/CH4/pbe0", hybrid))]
+            self.assertEqual(keys[-1], ("first_solve", "atomic_start", "lanczos"))
+        with mock.patch.dict(os.environ, {"PARSEC_CUPY_XC": "off", "PARSEC_DEFAULT_FIRST_SOLVE": "off"}):
             keys = [task.key for task in compile_ahead.planned_tasks(_problem(f"{hybrid}/CH4/pbe0", hybrid))]
             self.assertEqual(keys, [checks, *setup, *first])
         # a mesh the run keeps as a k-point loop: the generalized Rayleigh-Ritz of the k-point solver, complex and
@@ -187,8 +192,17 @@ class CompileAheadTests(unittest.TestCase):
                 keys = [task.key for task in compile_ahead.planned_tasks(problem)]
                 self.assertEqual(keys[:1] == [("periodic_local", "short_range")], expected, routines)
                 self.assertEqual(sum(key[0] == "periodic_local" for key in keys), int(expected))
+                # (where the device sums it: the module of the series under PARSEC_PERIODIC_SERIES_KERNELS=auto, the
+                # stages of the CuPy kernels under off)
+                module = [("periodic_local", part) for part in ("series_module", "short_range")]
                 parts = [("periodic_local", part) for part in ("weight", "structure", "spectrum", "short_range")]
                 with mock.patch.dict(os.environ, {"PARSEC_PERIODIC_SETUP_SERIES": "device"}):
+                    keys = [task.key for task in compile_ahead.planned_tasks(problem)]
+                    self.assertEqual(keys[:2] == module, expected, routines)
+                    self.assertEqual(sum(key[0] == "periodic_local" for key in keys), 2 * int(expected))
+                with mock.patch.dict(
+                    os.environ, {"PARSEC_PERIODIC_SETUP_SERIES": "device", "PARSEC_PERIODIC_SERIES_KERNELS": "off"}
+                ):
                     keys = [task.key for task in compile_ahead.planned_tasks(problem)]
                     self.assertEqual(keys[:4] == parts, expected, routines)
                 with mock.patch.dict(os.environ, {"PARSEC_PERIODIC_SETUP_DEVICE": "off"}):
@@ -293,6 +307,32 @@ local._kernel(cp)
 print("COMPILES", warmed, len(calls) - warmed)
 """
 
+# PARSEC_PERIODIC_SERIES_KERNELS=auto: the module of the series compiled ahead, then the series of other cells
+_MODULE_SERIES = r"""
+import os, sys
+from types import SimpleNamespace
+os.environ["CUPY_CACHE_DIR"] = sys.argv[1]
+import numpy as np
+import cupy as cp
+import cupy.cuda.compiler as compiler
+from parsec_python.acceleration.V_ion import periodic_local_device as local
+calls = []
+original = compiler._compile_with_cache_cuda
+def counted(*arguments, **keywords):
+    calls.append(1)
+    return original(*arguments, **keywords)
+compiler._compile_with_cache_cuda = counted
+for part in (local.MODULE_PART, "short_range"):
+    local.warm_kernels(cp, part)
+warmed = len(calls)
+for shift in ((0.5, 0.5, 0.5), (0.0, 0.0, 0.0)):
+    for points, side, atoms in (((12, 14, 16), (9.0, 10.0, 11.0), 5), ((72, 72, 72), (26.9, 26.9, 26.9), 64)):
+        positions = np.random.default_rng(3).uniform(0.0, 9.0, size=(atoms, 3))
+        local._series_by_module(cp, SimpleNamespace(points_per_axis=points, shift=shift), positions,
+                                np.full(atoms, 4.0), 0.8, 1.0e-10, np.diag(side))
+print("COMPILES", warmed, len(calls) - warmed)
+"""
+
 
 @unittest.skipUnless(cupy_available(), "CuPy is not available")
 class CompileAheadDeviceTests(unittest.TestCase):
@@ -331,6 +371,19 @@ class CompileAheadDeviceTests(unittest.TestCase):
                 warmed, later = (int(value) for value in line.split()[1:])
                 self.assertGreater(warmed, 10)
                 self.assertEqual(later, 0, shift)
+
+    def test_the_module_of_the_series_compiles_nothing_after_the_warm_up(self) -> None:
+        # PARSEC_PERIODIC_SERIES_KERNELS=auto: two compilations ahead (the module of the series and the short-ranged
+        # kernel), none in the series of other cells, shifted or not (cuBLAS and cuFFT compile nothing)
+        with tempfile.TemporaryDirectory(prefix="parsec_ahead_module_") as cache:
+            environment = dict(os.environ, PYTHONPATH=str(_ROOT / "src"))
+            result = subprocess.run([sys.executable, "-c", _MODULE_SERIES, cache], env=environment,
+                                    capture_output=True, text=True, timeout=600)
+            self.assertEqual(result.returncode, 0, result.stderr[-3000:])
+            line = next(line for line in result.stdout.splitlines() if line.startswith("COMPILES"))
+            warmed, later = (int(value) for value in line.split()[1:])
+            self.assertLessEqual(warmed, 2)
+            self.assertEqual(later, 0)
 
     def test_a_run_with_compilations_ahead_prints_the_same_energies(self) -> None:
         folder = _ROOT / "examples" / "0d_hybrid_functionals"

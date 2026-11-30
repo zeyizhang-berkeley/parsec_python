@@ -2607,7 +2607,9 @@ class SectorDeviceGroup:
         """
 
         cp, _ = require_cupy()
-        on_device = os.environ.get("PARSEC_CUPY_DEVICE_RANDOM", "0").lower() in {"1", "true", "on"}
+        from .lapack_random import device_random_requested
+
+        on_device = device_random_requested()
         layout = _as_layout(layout)
         tall, _piece = self._capacities(layout, self.row_edges(rows), sent=())
         blocks = []
@@ -4501,7 +4503,12 @@ def _run_distributed_chebff(
         from .atomic_start import atomic_basis, group_atomic_start, shared_atomic_start
 
         if not atomic_start_shared():
-            pass  # (auto: a basis on one device only)
+            if isinstance(group, SectorDeviceGroup):
+                # (auto: the start of the group where the gate decided that this sector takes one,
+                # PARSEC_ATOMIC_START_DEVICE_GROUPS; None under its off, as before)
+                from .group_start import gated_group_start
+
+                atomic = gated_group_start(group, operator, wanted_states)
         elif isinstance(group, SectorDeviceGroup):
             # (its Ritz step spread over the devices of the group)
             atomic = group_atomic_start(group, operator, wanted_states)
@@ -4511,6 +4518,14 @@ def _run_distributed_chebff(
         from .chebff import atomic_growth_random
 
         atomic_growth_random(operator)
+    # (a start of fewer columns than the basis: they lead the random columns, and the solve runs as from random, as
+    # chebff.run_chebff does on one device; PARSEC_ATOMIC_START_DEVICE_GROUPS)
+    partial = atomic if atomic is not None and getattr(atomic, "partial", False) else None
+    if partial is not None:
+        atomic = None
+        partial_stats = getattr(operator, "timing_stats", None)
+        if partial_stats is not None and hasattr(partial_stats, "atomic_start_partial"):
+            partial_stats.atomic_start_partial += 1
     if atomic is not None:
         start_columns = None
         basis = atomic_basis(group, layout, dimension, atomic, settings.random_seed)
@@ -4518,10 +4533,19 @@ def _run_distributed_chebff(
         atomic.release()
     else:
         basis = group.random_basis(basis_generator, dimension, layout)
+    partial_seeded = partial is not None
+    if partial is not None:
+        from .group_start import write_partial_start
+
+        write_partial_start(basis, partial, settings.random_seed)
+        partial.release()
+    del partial
     if start_columns is not None:
         group.fill_leading(basis, start_columns)
     stats = getattr(operator, "timing_stats", None)
-    if stats is not None and os.environ.get("PARSEC_CUPY_DEVICE_RANDOM", "0").lower() in {"1", "true", "on"}:
+    from .lapack_random import device_random_requested
+
+    if stats is not None and device_random_requested():
         stats.initial_random_device_values += dimension * wanted_states
 
     if spectral_bound is None:
@@ -4656,7 +4680,7 @@ def _run_distributed_chebff(
         cycles=tuple(records),
         last_rayleigh_ritz=_ritz_result(cp, eigenvalues, basis, whitened),
         handover_cycles=tuple(handover_cycles),
-        atomic_filled=filled,
+        atomic_filled=filled or partial_seeded,
     )
 
 

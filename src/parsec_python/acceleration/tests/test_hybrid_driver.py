@@ -606,10 +606,11 @@ class HybridPreparationTests(unittest.TestCase):
             str(directory.resolve()),
         )
         self.assertEqual(len(entries), 1)
-        # That run kept its orbitals on the full grid and used the cache all
-        # the same; "not used" is the answer of symmetry off alone.
+        # That run solved its orbitals in the sectors of the CPU backend
+        # (PARSEC_CPU_SECTORS, since 2026-11-28; the full grid before) and
+        # used the cache; "not used" is the answer of symmetry off alone.
         self.assertTrue(
-            dict(hashed.backend_info.details)["orbital_symmetry"].startswith("full grid")
+            dict(hashed.backend_info.details)["orbital_symmetry"].startswith("CPU (host)")
         )
         unreduced_details = dict(unreduced.backend_info.details)
         self.assertEqual(unreduced_details["symmetry_cache_directory"], "not used")

@@ -709,7 +709,9 @@ class MPIShardGroup:
         cp, _ = require_cupy()
         layout = _as_layout(layout)
         rows = int(rows)
-        on_device = os.environ.get("PARSEC_CUPY_DEVICE_RANDOM", "0").lower() in {"1", "true", "on"}
+        from .lapack_random import device_random_requested
+
+        on_device = device_random_requested()
         start = generator.seed
         with cp.cuda.Device(self.device):
             block = self.allocate_columns(rows, layout)

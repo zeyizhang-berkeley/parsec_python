@@ -4,7 +4,7 @@
   PARSEC-PYTHON - Modular real-space DFT program
   PARSEC-like report; Python real-space implementation
 
- starting run on 29-Nov-2026 03:18:01 -0800
+ starting run on 30-Nov-2026 03:15:18 -0800
  input file: examples/3d_meta_gga/Si_k444/tpss/parsec.in
  Routines: Fortran-derived, the default for shifted Monkhorst-Pack grids of bulk cells (Use_Fortran_Routines: .false. selects Andrew Grieder's); Andrew Grieder's routines would not compute: Pseudopotential_Format: fhipp
 
@@ -46,6 +46,7 @@
  ----------------------
  Maximum number of iterations is          200
  Performing Chebyshev-Davidson diagonalization
+ (and CHEBFF from the pseudo-atomic start where it fills a first solve on the GPU: PARSEC_DEFAULT_FIRST_SOLVE=auto, an input without Eigensolver)
  Polynomial degree for Chebyshev-Davidson is     20
  The matvec operations use block size      4
  Polynomial degree for Chebyshev filtering is     15
@@ -73,7 +74,7 @@
    MGGA_C_TPSS: J. P. Perdew, J. Tao, V. N. Staroverov, and G. E. Scuseria,  J. Chem. Phys. 120, 6898 (2004)
  libxc 7.1.2 ($PARSEC_LIBXC_LIBRARY): S. Lehtola, C. Steigemann, M. J. T. Oliveira, and M. A. L. Marques,  SoftwareX 7, 1–5 (2018) doi:10.1016/j.softx.2017.11.002
  tau from the orbitals; the first iteration with PBE (vtau = 0)
- density gradient: density form (auto: the functional has a kink at tau = tau_W)
+ density gradient: orbital form (auto: the functional has a kink at tau = tau_W; tau >= tau_W holds in this form and its edge is evaluated on the smooth side (PARSEC_META_GGA_WEIZSAECKER_EDGE))
  a functional of z = tau_W/tau: tau -> tau + tau_r exp(-tau/tau_r), tau_r = 0.003 tau_unif (PARSEC_META_GGA_TAU_REGULARIZATION)
 
  Other input data:
@@ -220,23 +221,23 @@ Abelian subgroup contains only the Identity operation
 
  Setup timings [sec]
  --------------------------------------------------
- Pseudopotential loading       :     0.011158
- Grid-domain construction      :     0.004159
- Finite-difference construction:     0.207788
- Local ionic potential setup   :     0.105952
- Nonlocal ionic projector setup:     0.038002
- Initial valence-density setup :     0.094042
- Core-density setup            :     0.000084
- Ion-ion energy setup           :     0.002932
- Preparation wall time          :     0.504125
+ Pseudopotential loading       :     0.013412
+ Grid-domain construction      :     0.004154
+ Finite-difference construction:     0.204357
+ Local ionic potential setup   :     0.103913
+ Nonlocal ionic projector setup:     0.037776
+ Initial valence-density setup :     0.098653
+ Core-density setup            :     0.000085
+ Ion-ion energy setup           :     0.002934
+ Preparation wall time          :     0.501322
  --------------------------------------------------
 
  qpoints.dat: examples/3d_meta_gga/Si_k444/tpss/qpoints.dat (14 irreducible k-points)
  kpoint_symmetry_detection = skipped: the k-point sectors take a bulk orthorhombic box of row-major points, not this grid
  SCF iter #   1
 
- Diagonalization time [sec] :       6.50,      tdiag_sum =        6.50
- Iteration time [sec]       :       6.78
+ Diagonalization time [sec] :       6.45,      tdiag_sum =        6.45
+ Iteration time [sec]       :       6.75
 
  Eigensolver residual max [Ry] :   1.6428e-06
 
@@ -266,23 +267,23 @@ Abelian subgroup contains only the Identity operation
 
    Eigenvalue Energy             =           5.86026311 [Ry]
    Hartree Energy                =           1.20882199 [Ry]
-   Integral_{Vxc*rho}            =          -1.19444753 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.84446538 [Ry]
+   Integral_{Vxc*rho}            =          -1.01535815 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -4.84446563 [Ry]
    Electron-Ion energy           =          -5.09175027 [Ry]
    Ion-Ion Energy                =         -16.80092957 [Ry]
    Integral_{2 vtau*tau}         =           0.00000000 [Ry]
 
-   Total Energy =           -15.72433375 [Ry]
-   Energy/atom  =          -106.97107005 [eV]
+   Total Energy =           -15.72433400 [Ry]
+   Energy/atom  =          -106.97107177 [eV]
 
-  0-  1    SRE of pot. & charge weighted pot =   0.9088474726   0.0446145964
+  0-  1    SRE of pot. & charge weighted pot =   0.7800048831   0.0518534578
 
  SCF iter #   2
 
- Diagonalization time [sec] :       3.56,      tdiag_sum =       10.06
- Iteration time [sec]       :       3.65
+ Diagonalization time [sec] :       3.51,      tdiag_sum =        9.96
+ Iteration time [sec]       :       3.63
 
- Eigensolver residual max [Ry] :   1.0765e-02
+ Eigensolver residual max [Ry] :   1.0723e-02
 
  Fermi level at     1.1471 [Ry]
 
@@ -290,89 +291,89 @@ Abelian subgroup contains only the Identity operation
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1         0.2330707774         3.1711143837    1.0000        1
-    2         1.1121721283        15.1319915432    1.0000        1
-    3         1.1121721300        15.1319915662    1.0000        1
-    4         1.1121721980        15.1319924909    1.0000        1
-    5         1.3172849454        17.9227155098    0.0000        1
-    6         1.3172849968        17.9227162097    0.0000        1
-    7         1.3172849969        17.9227162107    0.0000        1
-    8         1.3599511301        18.5032230856    0.0000        1
+    1         0.2330706949         3.1711132612    1.0000        1
+    2         1.1121721956        15.1319924591    1.0000        1
+    3         1.1121721977        15.1319924875    1.0000        1
+    4         1.1121722219        15.1319928174    1.0000        1
+    5         1.3172844052        17.9227081598    0.0000        1
+    6         1.3172844521        17.9227087984    0.0000        1
+    7         1.3172844522        17.9227087996    0.0000        1
+    8         1.3599489223        18.5031930467    0.0000        1
 
   Symmetrizing charge isp =            1
  maximum deviation after symmetrization:     0.0007 %
  electron charge before symmetrization:     8.0000
  electron charge after symmetrization:     8.0000
 
- Max and min values of charge density [e/bohr^3]:   9.0260E-02   2.8897E-03
+ Max and min values of charge density [e/bohr^3]:   9.0253E-02   2.8890E-03
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =           5.92546630 [Ry]
-   Hartree Energy                =           1.18302496 [Ry]
-   Integral_{Vxc*rho}            =          -1.16612681 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.83500133 [Ry]
-   Electron-Ion energy           =          -4.99504028 [Ry]
+   Eigenvalue Energy             =           5.92546382 [Ry]
+   Hartree Energy                =           1.18273817 [Ry]
+   Integral_{Vxc*rho}            =          -0.99073527 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -4.83490265 [Ry]
+   Electron-Ion energy           =          -4.99367898 [Ry]
    Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.04274874 [Ry]
-   (E(new)-E(old))/atom  =            -0.01491219 [eV]
+   Integral_{2 vtau*tau}         =          -0.01055494 [Ry]
+   (E(new)-E(old))/atom  =            -0.01505296 [eV]
 
-   Total Energy =           -15.72652578 [Ry]
-   Energy/atom  =          -106.98598224 [eV]
+   Total Energy =           -15.72654673 [Ry]
+   Energy/atom  =          -106.98612473 [eV]
 
-  0-  2    SRE of pot. & charge weighted pot =   0.6331554282   0.0308999138
+  0-  2    SRE of pot. & charge weighted pot =   0.5154259765   0.0338502726
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.64,      tdiag_sum =       10.70
- Iteration time [sec]       :       0.74
+ Diagonalization time [sec] :       0.69,      tdiag_sum =       10.65
+ Iteration time [sec]       :       0.81
 
- Eigensolver residual max [Ry] :   2.4420e-02
+ Eigensolver residual max [Ry] :   2.3461e-02
 
- Fermi level at     1.1664 [Ry]
+ Fermi level at     1.1654 [Ry]
 
  (eigenvalues of the first k-point only; the converged states of every k-point are listed at the end)
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1         0.2408793606         3.2773564041    1.0000        1
-    2         1.1359008890        15.4548403155    1.0000        1
-    3         1.1359008918        15.4548403532    1.0000        1
-    4         1.1359127035        15.4550010609    1.0000        1
-    5         1.3432944000        18.2765949474    0.0000        1
-    6         1.3432957076        18.2766127385    0.0000        1
-    7         1.3432957076        18.2766127388    0.0000        1
-    8         1.4076465540        19.1521574844    0.0000        1
+    1         0.2404998020         3.2721922058    1.0000        1
+    2         1.1347370836        15.4390058119    1.0000        1
+    3         1.1347370914        15.4390059184    1.0000        1
+    4         1.1347478145        15.4391518143    1.0000        1
+    5         1.3420308037        18.2594027091    0.0000        1
+    6         1.3420318962        18.2594175731    0.0000        1
+    7         1.3420318962        18.2594175738    0.0000        1
+    8         1.4052852696        19.1200303216    0.0000        1
 
   Symmetrizing charge isp =            1
  maximum deviation after symmetrization:     0.0007 %
  electron charge before symmetrization:     8.0000
  electron charge after symmetrization:     8.0000
 
- Max and min values of charge density [e/bohr^3]:   8.9344E-02   3.2795E-03
+ Max and min values of charge density [e/bohr^3]:   8.9348E-02   3.2551E-03
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =           6.05787556 [Ry]
-   Hartree Energy                =           1.13241683 [Ry]
-   Integral_{Vxc*rho}            =          -1.11087242 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81671370 [Ry]
-   Electron-Ion energy           =          -4.80326609 [Ry]
+   Eigenvalue Energy             =           6.05138727 [Ry]
+   Hartree Energy                =           1.13270742 [Ry]
+   Integral_{Vxc*rho}            =          -0.94382292 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -4.81686865 [Ry]
+   Electron-Ion energy           =          -4.80225114 [Ry]
    Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13400473 [Ry]
-   (E(new)-E(old))/atom  =            -0.01251779 [eV]
+   Integral_{2 vtau*tau}         =          -0.03047628 [Ry]
+   (E(new)-E(old))/atom  =            -0.01258590 [eV]
 
-   Total Energy =           -15.72836585 [Ry]
-   Energy/atom  =          -106.99850003 [eV]
+   Total Energy =           -15.72839681 [Ry]
+   Energy/atom  =          -106.99871063 [eV]
 
-  0-  3    SRE of pot. & charge weighted pot =   0.1595070171   0.0071512269
+  0-  3    SRE of pot. & charge weighted pot =   0.0370768576   0.0022032564
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.64,      tdiag_sum =       11.35
- Iteration time [sec]       :       0.74
+ Diagonalization time [sec] :       0.66,      tdiag_sum =       11.31
+ Iteration time [sec]       :       0.78
 
- Eigensolver residual max [Ry] :   1.5335e-02
+ Eigensolver residual max [Ry] :   1.5217e-02
 
  Fermi level at     1.1658 [Ry]
 
@@ -380,89 +381,44 @@ Abelian subgroup contains only the Identity operation
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1         0.2398899757         3.2638950315    1.0000        1
-    2         1.1340312688        15.4294026373    1.0000        1
-    3         1.1340312689        15.4294026383    1.0000        1
-    4         1.1340592839        15.4297838043    1.0000        1
-    5         1.3442599406        18.2897318994    0.0000        1
-    6         1.3442613815        18.2897515049    0.0000        1
-    7         1.3442613815        18.2897515050    0.0000        1
-    8         1.4069652600        19.1428879346    0.0000        1
+    1         0.2397385328         3.2618345301    1.0000        1
+    2         1.1338198409        15.4265259918    1.0000        1
+    3         1.1338198415        15.4265259992    1.0000        1
+    4         1.1338457507        15.4268785146    1.0000        1
+    5         1.3446080620        18.2944683704    0.0000        1
+    6         1.3446085407        18.2944748825    0.0000        1
+    7         1.3446085407        18.2944748826    0.0000        1
+    8         1.4071576116        19.1455050325    0.0000        1
 
   Symmetrizing charge isp =            1
  maximum deviation after symmetrization:     0.0007 %
  electron charge before symmetrization:     8.0000
  electron charge after symmetrization:     8.0000
 
- Max and min values of charge density [e/bohr^3]:   8.9683E-02   3.2654E-03
+ Max and min values of charge density [e/bohr^3]:   8.9767E-02   3.2750E-03
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =           6.04996477 [Ry]
-   Hartree Energy                =           1.13478560 [Ry]
-   Integral_{Vxc*rho}            =          -1.11296270 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81817887 [Ry]
-   Electron-Ion energy           =          -4.80400566 [Ry]
+   Eigenvalue Energy             =           6.04923100 [Ry]
+   Hartree Energy                =           1.13524575 [Ry]
+   Integral_{Vxc*rho}            =          -0.94446797 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -4.81853900 [Ry]
+   Electron-Ion energy           =          -4.80417564 [Ry]
    Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13709266 [Ry]
-   (E(new)-E(old))/atom  =            -0.00082828 [eV]
+   Integral_{2 vtau*tau}         =          -0.03002155 [Ry]
+   (E(new)-E(old))/atom  =            -0.00070481 [eV]
 
-   Total Energy =           -15.72848760 [Ry]
-   Energy/atom  =          -106.99932832 [eV]
+   Total Energy =           -15.72850041 [Ry]
+   Energy/atom  =          -106.99941544 [eV]
 
-  0-  4    SRE of pot. & charge weighted pot =   0.0396567026   0.0020572617
+  0-  4    SRE of pot. & charge weighted pot =   0.0111176345   0.0005286036
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.64,      tdiag_sum =       11.99
- Iteration time [sec]       :       0.74
+ Diagonalization time [sec] :       0.66,      tdiag_sum =       11.98
+ Iteration time [sec]       :       0.78
 
- Eigensolver residual max [Ry] :   1.3095e-02
-
- Fermi level at     1.1659 [Ry]
-
- (eigenvalues of the first k-point only; the converged states of every k-point are listed at the end)
-
-   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
-
-    1         0.2398310945         3.2630939051    1.0000        1
-    2         1.1339734539        15.4286160185    1.0000        1
-    3         1.1339734539        15.4286160186    1.0000        1
-    4         1.1339972166        15.4289393302    1.0000        1
-    5         1.3451497453        18.3018384049    0.0000        1
-    6         1.3451497453        18.3018384049    0.0000        1
-    7         1.3451497643        18.3018386636    0.0000        1
-    8         1.4077620802        19.1537293104    0.0000        1
-
-  Symmetrizing charge isp =            1
- maximum deviation after symmetrization:     0.0007 %
- electron charge before symmetrization:     8.0000
- electron charge after symmetrization:     8.0000
-
- Max and min values of charge density [e/bohr^3]:   8.9780E-02   3.2936E-03
-
- Hartree potential time [sec]:       0.01
-
-   Eigenvalue Energy             =           6.05070638 [Ry]
-   Hartree Energy                =           1.13459776 [Ry]
-   Integral_{Vxc*rho}            =          -1.11281389 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81841333 [Ry]
-   Electron-Ion energy           =          -4.80118608 [Ry]
-   Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13938880 [Ry]
-   (E(new)-E(old))/atom  =            -0.00014352 [eV]
-
-   Total Energy =           -15.72850870 [Ry]
-   Energy/atom  =          -106.99947183 [eV]
-
-  0-  5    SRE of pot. & charge weighted pot =   0.0213314592   0.0011301692
-
- SCF iter #   6
-
- Diagonalization time [sec] :       0.65,      tdiag_sum =       12.63
- Iteration time [sec]       :       0.74
-
- Eigensolver residual max [Ry] :   1.0914e-02
+ Eigensolver residual max [Ry] :   1.2254e-02
 
  Fermi level at     1.1660 [Ry]
 
@@ -470,44 +426,89 @@ Abelian subgroup contains only the Identity operation
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1         0.2398899190         3.2638942604    1.0000        1
-    2         1.1339302368        15.4280280156    1.0000        1
-    3         1.1339302368        15.4280280156    1.0000        1
-    4         1.1339409699        15.4281740486    1.0000        1
-    5         1.3456231584        18.3082795687    0.0000        1
-    6         1.3456231584        18.3082795687    0.0000        1
-    7         1.3456253716        18.3083096810    0.0000        1
-    8         1.4081578584        19.1591141894    0.0000        1
+    1         0.2398446559         3.2632784194    1.0000        1
+    2         1.1340217823        15.4292735657    1.0000        1
+    3         1.1340217823        15.4292735662    1.0000        1
+    4         1.1340425525        15.4295561610    1.0000        1
+    5         1.3451641006        18.3020337205    0.0000        1
+    6         1.3451641006        18.3020337205    0.0000        1
+    7         1.3451646546        18.3020412581    0.0000        1
+    8         1.4078276168        19.1546209890    0.0000        1
 
   Symmetrizing charge isp =            1
  maximum deviation after symmetrization:     0.0007 %
  electron charge before symmetrization:     8.0000
  electron charge after symmetrization:     8.0000
 
- Max and min values of charge density [e/bohr^3]:   8.9858E-02   3.2990E-03
+ Max and min values of charge density [e/bohr^3]:   8.9772E-02   3.2930E-03
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =           6.05137240 [Ry]
-   Hartree Energy                =           1.13460441 [Ry]
-   Integral_{Vxc*rho}            =          -1.11254585 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81851113 [Ry]
-   Electron-Ion energy           =          -4.80009745 [Ry]
+   Eigenvalue Energy             =           6.05091404 [Ry]
+   Hartree Energy                =           1.13409116 [Ry]
+   Integral_{Vxc*rho}            =          -0.94330988 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -4.81821816 [Ry]
+   Electron-Ion energy           =          -4.79915534 [Ry]
    Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13988268 [Ry]
-   (E(new)-E(old))/atom  =            -0.00003442 [eV]
+   Integral_{2 vtau*tau}         =          -0.03025967 [Ry]
+   (E(new)-E(old))/atom  =            -0.00007507 [eV]
 
-   Total Energy =           -15.72851376 [Ry]
-   Energy/atom  =          -106.99950625 [eV]
+   Total Energy =           -15.72851145 [Ry]
+   Energy/atom  =          -106.99949051 [eV]
 
-  0-  6    SRE of pot. & charge weighted pot =   0.0134718316   0.0006567775
+  0-  5    SRE of pot. & charge weighted pot =   0.0051733549   0.0002310036
+
+ SCF iter #   6
+
+ Diagonalization time [sec] :       0.66,      tdiag_sum =       12.63
+ Iteration time [sec]       :       0.78
+
+ Eigensolver residual max [Ry] :   1.0359e-02
+
+ Fermi level at     1.1659 [Ry]
+
+ (eigenvalues of the first k-point only; the converged states of every k-point are listed at the end)
+
+   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
+
+    1         0.2399179374         3.2642754728    1.0000        1
+    2         1.1337997702        15.4262529129    1.0000        1
+    3         1.1337999946        15.4262559665    1.0000        1
+    4         1.1337999946        15.4262559666    1.0000        1
+    5         1.3455818073        18.3077169532    0.0000        1
+    6         1.3455818073        18.3077169532    0.0000        1
+    7         1.3455856603        18.3077693763    0.0000        1
+    8         1.4079765426        19.1566472432    0.0000        1
+
+  Symmetrizing charge isp =            1
+ maximum deviation after symmetrization:     0.0007 %
+ electron charge before symmetrization:     8.0000
+ electron charge after symmetrization:     8.0000
+
+ Max and min values of charge density [e/bohr^3]:   8.9886E-02   3.3018E-03
+
+ Hartree potential time [sec]:       0.01
+
+   Eigenvalue Energy             =           6.05101427 [Ry]
+   Hartree Energy                =           1.13466726 [Ry]
+   Integral_{Vxc*rho}            =          -0.94332364 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -4.81856686 [Ry]
+   Electron-Ion energy           =          -4.80017359 [Ry]
+   Ion-Ion Energy                =         -16.80092957 [Ry]
+   Integral_{2 vtau*tau}         =          -0.03020443 [Ry]
+   (E(new)-E(old))/atom  =            -0.00002024 [eV]
+
+   Total Energy =           -15.72851442 [Ry]
+   Energy/atom  =          -106.99951075 [eV]
+
+  0-  6    SRE of pot. & charge weighted pot =   0.0037203591   0.0002418360
 
  SCF iter #   7
 
- Diagonalization time [sec] :       0.64,      tdiag_sum =       13.28
- Iteration time [sec]       :       0.74
+ Diagonalization time [sec] :       0.65,      tdiag_sum =       13.29
+ Iteration time [sec]       :       0.77
 
- Eigensolver residual max [Ry] :   9.0779e-03
+ Eigensolver residual max [Ry] :   8.5743e-03
 
  Fermi level at     1.1659 [Ry]
 
@@ -515,44 +516,44 @@ Abelian subgroup contains only the Identity operation
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1         0.2400377251         3.2659052803    1.0000        1
-    2         1.1339630249        15.4284741236    1.0000        1
-    3         1.1339634205        15.4284795073    1.0000        1
-    4         1.1339634206        15.4284795073    1.0000        1
-    5         1.3456023889        18.3079969833    0.0000        1
-    6         1.3456023889        18.3079969833    0.0000        1
-    7         1.3456052706        18.3080361904    0.0000        1
-    8         1.4081035668        19.1583755097    0.0000        1
+    1         0.2400165175         3.2656167342    1.0000        1
+    2         1.1339211580        15.4279044910    1.0000        1
+    3         1.1339222937        15.4279199436    1.0000        1
+    4         1.1339222937        15.4279199436    1.0000        1
+    5         1.3456314814        18.3083928093    0.0000        1
+    6         1.3456314814        18.3083928093    0.0000        1
+    7         1.3456344858        18.3084336872    0.0000        1
+    8         1.4080982454        19.1583031077    0.0000        1
 
   Symmetrizing charge isp =            1
  maximum deviation after symmetrization:     0.0007 %
  electron charge before symmetrization:     8.0000
  electron charge after symmetrization:     8.0000
 
- Max and min values of charge density [e/bohr^3]:   8.9858E-02   3.3049E-03
+ Max and min values of charge density [e/bohr^3]:   8.9865E-02   3.3051E-03
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =           6.05195484 [Ry]
-   Hartree Energy                =           1.13402473 [Ry]
-   Integral_{Vxc*rho}            =          -1.11186115 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81829121 [Ry]
-   Electron-Ion energy           =          -4.79822382 [Ry]
+   Eigenvalue Energy             =           6.05179227 [Ry]
+   Hartree Energy                =           1.13411153 [Ry]
+   Integral_{Vxc*rho}            =          -0.94282501 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -4.81834009 [Ry]
+   Electron-Ion energy           =          -4.79840353 [Ry]
    Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13876558 [Ry]
-   (E(new)-E(old))/atom  =            -0.00000719 [eV]
+   Integral_{2 vtau*tau}         =          -0.03029644 [Ry]
+   (E(new)-E(old))/atom  =            -0.00000340 [eV]
 
-   Total Energy =           -15.72851482 [Ry]
-   Energy/atom  =          -106.99951344 [eV]
+   Total Energy =           -15.72851492 [Ry]
+   Energy/atom  =          -106.99951415 [eV]
 
-  0-  7    SRE of pot. & charge weighted pot =   0.0037473002   0.0001653604
+  0-  7    SRE of pot. & charge weighted pot =   0.0006282192   0.0000301334
 
  SCF iter #   8
 
- Diagonalization time [sec] :       0.64,      tdiag_sum =       13.91
- Iteration time [sec]       :       0.73
+ Diagonalization time [sec] :       0.65,      tdiag_sum =       13.94
+ Iteration time [sec]       :       0.77
 
- Eigensolver residual max [Ry] :   7.7576e-03
+ Eigensolver residual max [Ry] :   5.8130e-03
 
  Fermi level at     1.1659 [Ry]
 
@@ -560,44 +561,44 @@ Abelian subgroup contains only the Identity operation
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1         0.2400183553         3.2656417380    1.0000        1
-    2         1.1339119794        15.4277796099    1.0000        1
-    3         1.1339119794        15.4277796099    1.0000        1
-    4         1.1339130168        15.4277937243    1.0000        1
-    5         1.3456254635        18.3083109310    0.0000        1
-    6         1.3456254635        18.3083109310    0.0000        1
-    7         1.3456275774        18.3083396922    0.0000        1
-    8         1.4080739117        19.1579720278    0.0000        1
+    1         0.2400162560         3.2656131754    1.0000        1
+    2         1.1339169294        15.4278469586    1.0000        1
+    3         1.1339169294        15.4278469586    1.0000        1
+    4         1.1339184657        15.4278678604    1.0000        1
+    5         1.3456317381        18.3083963025    0.0000        1
+    6         1.3456317381        18.3083963025    0.0000        1
+    7         1.3456335701        18.3084212278    0.0000        1
+    8         1.4080849533        19.1581222573    0.0000        1
 
   Symmetrizing charge isp =            1
  maximum deviation after symmetrization:     0.0007 %
  electron charge before symmetrization:     8.0000
  electron charge after symmetrization:     8.0000
 
- Max and min values of charge density [e/bohr^3]:   8.9869E-02   3.3054E-03
+ Max and min values of charge density [e/bohr^3]:   8.9870E-02   3.3055E-03
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =           6.05176215 [Ry]
-   Hartree Energy                =           1.13412029 [Ry]
-   Integral_{Vxc*rho}            =          -1.11190928 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81834578 [Ry]
-   Electron-Ion energy           =          -4.79841041 [Ry]
+   Eigenvalue Energy             =           6.05177797 [Ry]
+   Hartree Energy                =           1.13409835 [Ry]
+   Integral_{Vxc*rho}            =          -0.94277305 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -4.81834146 [Ry]
+   Electron-Ion energy           =          -4.79830800 [Ry]
    Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13878137 [Ry]
-   (E(new)-E(old))/atom  =            -0.00000170 [eV]
+   Integral_{2 vtau*tau}         =          -0.03027866 [Ry]
+   (E(new)-E(old))/atom  =            -0.00000046 [eV]
 
-   Total Energy =           -15.72851506 [Ry]
-   Energy/atom  =          -106.99951513 [eV]
+   Total Energy =           -15.72851499 [Ry]
+   Energy/atom  =          -106.99951461 [eV]
 
-  0-  8    SRE of pot. & charge weighted pot =   0.0018875305   0.0000815735
+  0-  8    SRE of pot. & charge weighted pot =   0.0004298424   0.0000171002
 
  SCF iter #   9
 
- Diagonalization time [sec] :       0.67,      tdiag_sum =       14.58
+ Diagonalization time [sec] :       0.64,      tdiag_sum =       14.58
  Iteration time [sec]       :       0.76
 
- Eigensolver residual max [Ry] :   5.7446e-03
+ Eigensolver residual max [Ry] :   3.0079e-03
 
  Fermi level at     1.1659 [Ry]
 
@@ -605,44 +606,44 @@ Abelian subgroup contains only the Identity operation
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1         0.2400177234         3.2656331416    1.0000        1
-    2         1.1339009471        15.4276295061    1.0000        1
-    3         1.1339009471        15.4276295061    1.0000        1
-    4         1.1339026036        15.4276520436    1.0000        1
-    5         1.3456410235        18.3085226369    0.0000        1
-    6         1.3456410235        18.3085226369    0.0000        1
-    7         1.3456424850        18.3085425225    0.0000        1
-    8         1.4080715002        19.1579392170    0.0000        1
+    1         0.2400268134         3.2657568183    1.0000        1
+    2         1.1339171781        15.4278503412    1.0000        1
+    3         1.1339171781        15.4278503412    1.0000        1
+    4         1.1339198451        15.4278866290    1.0000        1
+    5         1.3456805363        18.3090602411    0.0000        1
+    6         1.3456805363        18.3090602411    0.0000        1
+    7         1.3456812120        18.3090694343    0.0000        1
+    8         1.4081160464        19.1585453042    0.0000        1
 
   Symmetrizing charge isp =            1
  maximum deviation after symmetrization:     0.0007 %
  electron charge before symmetrization:     8.0000
  electron charge after symmetrization:     8.0000
 
- Max and min values of charge density [e/bohr^3]:   8.9874E-02   3.3059E-03
+ Max and min values of charge density [e/bohr^3]:   8.9876E-02   3.3064E-03
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =           6.05174688 [Ry]
-   Hartree Energy                =           1.13414119 [Ry]
-   Integral_{Vxc*rho}            =          -1.11192581 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81836145 [Ry]
-   Electron-Ion energy           =          -4.79844803 [Ry]
+   Eigenvalue Energy             =           6.05187881 [Ry]
+   Hartree Energy                =           1.13411744 [Ry]
+   Integral_{Vxc*rho}            =          -0.94275406 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -4.81835574 [Ry]
+   Electron-Ion energy           =          -4.79835763 [Ry]
    Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13878227 [Ry]
-   (E(new)-E(old))/atom  =            -0.00000038 [eV]
+   Integral_{2 vtau*tau}         =          -0.03025893 [Ry]
+   (E(new)-E(old))/atom  =            -0.00000011 [eV]
 
-   Total Energy =           -15.72851512 [Ry]
-   Energy/atom  =          -106.99951552 [eV]
+   Total Energy =           -15.72851500 [Ry]
+   Energy/atom  =          -106.99951471 [eV]
 
-  0-  9    SRE of pot. & charge weighted pot =   0.0014033433   0.0000610267
+  0-  9    SRE of pot. & charge weighted pot =   0.0001951947   0.0000098904
 
  SCF iter #  10
 
- Diagonalization time [sec] :       0.61,      tdiag_sum =       15.20
- Iteration time [sec]       :       0.71
+ Diagonalization time [sec] :       0.62,      tdiag_sum =       15.20
+ Iteration time [sec]       :       0.74
 
- Eigensolver residual max [Ry] :   3.3579e-03
+ Eigensolver residual max [Ry] :   1.2864e-03
 
  Fermi level at     1.1659 [Ry]
 
@@ -650,44 +651,44 @@ Abelian subgroup contains only the Identity operation
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1         0.2400206226         3.2656725869    1.0000        1
-    2         1.1339080401        15.4277260115    1.0000        1
-    3         1.1339080401        15.4277260115    1.0000        1
-    4         1.1339100334        15.4277531322    1.0000        1
-    5         1.3456557685        18.3087232545    0.0000        1
-    6         1.3456557685        18.3087232545    0.0000        1
-    7         1.3456565975        18.3087345340    0.0000        1
-    8         1.4080859588        19.1581359389    0.0000        1
+    1         0.2400243121         3.2657227862    1.0000        1
+    2         1.1339207677        15.4278991818    1.0000        1
+    3         1.1339207677        15.4278991818    1.0000        1
+    4         1.1339235331        15.4279368072    1.0000        1
+    5         1.3456648097        18.3088462673    0.0000        1
+    6         1.3456648097        18.3088462673    0.0000        1
+    7         1.3456654977        18.3088556285    0.0000        1
+    8         1.4081039778        19.1583811015    0.0000        1
 
   Symmetrizing charge isp =            1
  maximum deviation after symmetrization:     0.0007 %
  electron charge before symmetrization:     8.0000
  electron charge after symmetrization:     8.0000
 
- Max and min values of charge density [e/bohr^3]:   8.9874E-02   3.3060E-03
+ Max and min values of charge density [e/bohr^3]:   8.9873E-02   3.3063E-03
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =           6.05179735 [Ry]
-   Hartree Energy                =           1.13413178 [Ry]
-   Integral_{Vxc*rho}            =          -1.11189889 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81835858 [Ry]
-   Electron-Ion energy           =          -4.79842499 [Ry]
+   Eigenvalue Energy             =           6.05186095 [Ry]
+   Hartree Energy                =           1.13409717 [Ry]
+   Integral_{Vxc*rho}            =          -0.94274048 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -4.81834514 [Ry]
+   Electron-Ion energy           =          -4.79830597 [Ry]
    Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13882258 [Ry]
-   (E(new)-E(old))/atom  =            -0.00000011 [eV]
+   Integral_{2 vtau*tau}         =          -0.03025712 [Ry]
+   (E(new)-E(old))/atom  =            -0.00000003 [eV]
 
-   Total Energy =           -15.72851514 [Ry]
-   Energy/atom  =          -106.99951562 [eV]
+   Total Energy =           -15.72851501 [Ry]
+   Energy/atom  =          -106.99951474 [eV]
 
-  0- 10    SRE of pot. & charge weighted pot =   0.0005253501   0.0000248416
+  0- 10    SRE of pot. & charge weighted pot =   0.0000405738   0.0000022465
 
  SCF iter #  11
 
- Diagonalization time [sec] :       0.61,      tdiag_sum =       15.80
- Iteration time [sec]       :       0.70
+ Diagonalization time [sec] :       0.62,      tdiag_sum =       15.82
+ Iteration time [sec]       :       0.73
 
- Eigensolver residual max [Ry] :   1.6087e-03
+ Eigensolver residual max [Ry] :   6.5903e-04
 
  Fermi level at     1.1659 [Ry]
 
@@ -695,89 +696,44 @@ Abelian subgroup contains only the Identity operation
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1         0.2400234239         3.2657107014    1.0000        1
-    2         1.1339216845        15.4279116550    1.0000        1
-    3         1.1339216845        15.4279116550    1.0000        1
-    4         1.1339236116        15.4279378753    1.0000        1
-    5         1.3456585780        18.3087614803    0.0000        1
-    6         1.3456585780        18.3087614803    0.0000        1
-    7         1.3456592799        18.3087710302    0.0000        1
-    8         1.4080990767        19.1583144178    0.0000        1
+    1         0.2400241304         3.2657203140    1.0000        1
+    2         1.1339210134        15.4279025246    1.0000        1
+    3         1.1339210134        15.4279025246    1.0000        1
+    4         1.1339232072        15.4279323718    1.0000        1
+    5         1.3456634734        18.3088280869    0.0000        1
+    6         1.3456634734        18.3088280869    0.0000        1
+    7         1.3456643068        18.3088394258    0.0000        1
+    8         1.4081023550        19.1583590214    0.0000        1
 
   Symmetrizing charge isp =            1
  maximum deviation after symmetrization:     0.0007 %
  electron charge before symmetrization:     8.0000
  electron charge after symmetrization:     8.0000
 
- Max and min values of charge density [e/bohr^3]:   8.9872E-02   3.3062E-03
+ Max and min values of charge density [e/bohr^3]:   8.9873E-02   3.3063E-03
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =           6.05185186 [Ry]
-   Hartree Energy                =           1.13409717 [Ry]
-   Integral_{Vxc*rho}            =          -1.11186252 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81834466 [Ry]
-   Electron-Ion energy           =          -4.79831878 [Ry]
+   Eigenvalue Energy             =           6.05185881 [Ry]
+   Hartree Energy                =           1.13409366 [Ry]
+   Integral_{Vxc*rho}            =          -0.94273649 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -4.81834413 [Ry]
+   Electron-Ion energy           =          -4.79829456 [Ry]
    Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13885858 [Ry]
-   (E(new)-E(old))/atom  =            -0.00000003 [eV]
+   Integral_{2 vtau*tau}         =          -0.03025658 [Ry]
+   (E(new)-E(old))/atom  =            -0.00000001 [eV]
 
-   Total Energy =           -15.72851514 [Ry]
-   Energy/atom  =          -106.99951566 [eV]
+   Total Energy =           -15.72851501 [Ry]
+   Energy/atom  =          -106.99951475 [eV]
 
-  0- 11    SRE of pot. & charge weighted pot =   0.0002802970   0.0000125472
+  0- 11    SRE of pot. & charge weighted pot =   0.0000325832   0.0000015873
 
  SCF iter #  12
 
- Diagonalization time [sec] :       0.60,      tdiag_sum =       16.40
- Iteration time [sec]       :       0.69
+ Diagonalization time [sec] :       0.61,      tdiag_sum =       16.43
+ Iteration time [sec]       :       0.73
 
- Eigensolver residual max [Ry] :   8.6963e-04
-
- Fermi level at     1.1659 [Ry]
-
- (eigenvalues of the first k-point only; the converged states of every k-point are listed at the end)
-
-   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
-
-    1         0.2400236327         3.2657135423    1.0000        1
-    2         1.1339198921        15.4278872679    1.0000        1
-    3         1.1339198921        15.4278872679    1.0000        1
-    4         1.1339216376        15.4279110168    1.0000        1
-    5         1.3456602186        18.3087838024    0.0000        1
-    6         1.3456602186        18.3087838024    0.0000        1
-    7         1.3456609281        18.3087934556    0.0000        1
-    8         1.4080984299        19.1583056175    0.0000        1
-
-  Symmetrizing charge isp =            1
- maximum deviation after symmetrization:     0.0007 %
- electron charge before symmetrization:     8.0000
- electron charge after symmetrization:     8.0000
-
- Max and min values of charge density [e/bohr^3]:   8.9873E-02   3.3061E-03
-
- Hartree potential time [sec]:       0.01
-
-   Eigenvalue Energy             =           6.05184909 [Ry]
-   Hartree Energy                =           1.13409735 [Ry]
-   Integral_{Vxc*rho}            =          -1.11185971 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81834519 [Ry]
-   Electron-Ion energy           =          -4.79831448 [Ry]
-   Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13885387 [Ry]
-   (E(new)-E(old))/atom  =            -0.00000001 [eV]
-
-   Total Energy =           -15.72851514 [Ry]
-   Energy/atom  =          -106.99951566 [eV]
-
-  0- 12    SRE of pot. & charge weighted pot =   0.0001911237   0.0000079844
-
- SCF iter #  13
-
- Diagonalization time [sec] :       0.58,      tdiag_sum =       16.98
- Iteration time [sec]       :       0.68
-
- Eigensolver residual max [Ry] :   4.6554e-04
+ Eigensolver residual max [Ry] :   3.0133e-04
 
  Fermi level at     1.1659 [Ry]
 
@@ -785,14 +741,14 @@ Abelian subgroup contains only the Identity operation
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1         0.2400245778         3.2657264004    1.0000        1
-    2         1.1339200739        15.4278897420    1.0000        1
-    3         1.1339200739        15.4278897420    1.0000        1
-    4         1.1339213111        15.4279065750    1.0000        1
-    5         1.3456639844        18.3088350394    0.0000        1
-    6         1.3456639844        18.3088350394    0.0000        1
-    7         1.3456647124        18.3088449437    0.0000        1
-    8         1.4081011609        19.1583427754    0.0000        1
+    1         0.2400245306         3.2657257581    1.0000        1
+    2         1.1339212275        15.4279054375    1.0000        1
+    3         1.1339212275        15.4279054375    1.0000        1
+    4         1.1339229095        15.4279283223    1.0000        1
+    5         1.3456649552        18.3088482479    0.0000        1
+    6         1.3456649552        18.3088482479    0.0000        1
+    7         1.3456658686        18.3088606748    0.0000        1
+    8         1.4081030324        19.1583682377    0.0000        1
 
   Symmetrizing charge isp =            1
  maximum deviation after symmetrization:     0.0007 %
@@ -803,407 +759,227 @@ Abelian subgroup contains only the Identity operation
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =           6.05185724 [Ry]
-   Hartree Energy                =           1.13409742 [Ry]
-   Integral_{Vxc*rho}            =          -1.11185869 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81834590 [Ry]
-   Electron-Ion energy           =          -4.79831067 [Ry]
+   Eigenvalue Energy             =           6.05186224 [Ry]
+   Hartree Energy                =           1.13409327 [Ry]
+   Integral_{Vxc*rho}            =          -0.94273485 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -4.81834395 [Ry]
+   Electron-Ion energy           =          -4.79829312 [Ry]
    Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13885583 [Ry]
+   Integral_{2 vtau*tau}         =          -0.03025536 [Ry]
    (E(new)-E(old))/atom  =            -0.00000000 [eV]
 
-   Total Energy =           -15.72851514 [Ry]
-   Energy/atom  =          -106.99951567 [eV]
+   Total Energy =           -15.72851501 [Ry]
+   Energy/atom  =          -106.99951475 [eV]
 
-  0- 13    SRE of pot. & charge weighted pot =   0.0001184262   0.0000056093
-
- SCF iter #  14
-
- Diagonalization time [sec] :       0.58,      tdiag_sum =       17.56
- Iteration time [sec]       :       0.68
-
- Eigensolver residual max [Ry] :   3.8730e-04
-
- Fermi level at     1.1659 [Ry]
-
- (eigenvalues of the first k-point only; the converged states of every k-point are listed at the end)
-
-   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
-
-    1         0.2400245199         3.2657256135    1.0000        1
-    2         1.1339208318        15.4279000532    1.0000        1
-    3         1.1339208318        15.4279000532    1.0000        1
-    4         1.1339220328        15.4279163940    1.0000        1
-    5         1.3456631874        18.3088241954    0.0000        1
-    6         1.3456631874        18.3088241954    0.0000        1
-    7         1.3456639430        18.3088344762    0.0000        1
-    8         1.4081013960        19.1583459735    0.0000        1
-
-  Symmetrizing charge isp =            1
- maximum deviation after symmetrization:     0.0007 %
- electron charge before symmetrization:     8.0000
- electron charge after symmetrization:     8.0000
-
- Max and min values of charge density [e/bohr^3]:   8.9873E-02   3.3063E-03
-
- Hartree potential time [sec]:       0.01
-
-   Eigenvalue Energy             =           6.05185828 [Ry]
-   Hartree Energy                =           1.13409389 [Ry]
-   Integral_{Vxc*rho}            =          -1.11185428 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81834445 [Ry]
-   Electron-Ion energy           =          -4.79829929 [Ry]
-   Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13885712 [Ry]
-   (E(new)-E(old))/atom  =            -0.00000000 [eV]
-
-   Total Energy =           -15.72851514 [Ry]
-   Energy/atom  =          -106.99951567 [eV]
-
-  0- 14    SRE of pot. & charge weighted pot =   0.0000525107   0.0000023712
-
- SCF iter #  15
-
- Diagonalization time [sec] :       0.58,      tdiag_sum =       18.14
- Iteration time [sec]       :       0.67
-
- Eigensolver residual max [Ry] :   3.2866e-04
-
- Fermi level at     1.1659 [Ry]
-
- (eigenvalues of the first k-point only; the converged states of every k-point are listed at the end)
-
-   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
-
-    1         0.2400244540         3.2657247168    1.0000        1
-    2         1.1339208910        15.4279008581    1.0000        1
-    3         1.1339208910        15.4279008581    1.0000        1
-    4         1.1339220812        15.4279170523    1.0000        1
-    5         1.3456632598        18.3088251807    0.0000        1
-    6         1.3456632598        18.3088251807    0.0000        1
-    7         1.3456640093        18.3088353782    0.0000        1
-    8         1.4081015449        19.1583479990    0.0000        1
-
-  Symmetrizing charge isp =            1
- maximum deviation after symmetrization:     0.0007 %
- electron charge before symmetrization:     8.0000
- electron charge after symmetrization:     8.0000
-
- Max and min values of charge density [e/bohr^3]:   8.9873E-02   3.3063E-03
-
- Hartree potential time [sec]:       0.01
-
-   Eigenvalue Energy             =           6.05185830 [Ry]
-   Hartree Energy                =           1.13409270 [Ry]
-   Integral_{Vxc*rho}            =          -1.11185277 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81834414 [Ry]
-   Electron-Ion energy           =          -4.79829387 [Ry]
-   Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13885797 [Ry]
-   (E(new)-E(old))/atom  =            -0.00000000 [eV]
-
-   Total Energy =           -15.72851514 [Ry]
-   Energy/atom  =          -106.99951567 [eV]
-
-  0- 15    SRE of pot. & charge weighted pot =   0.0000410742   0.0000017417
-
- SCF iter #  16
-
- Diagonalization time [sec] :       0.58,      tdiag_sum =       18.72
- Iteration time [sec]       :       0.67
-
- Eigensolver residual max [Ry] :   2.8053e-04
-
- Fermi level at     1.1659 [Ry]
-
- (eigenvalues of the first k-point only; the converged states of every k-point are listed at the end)
-
-   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
-
-    1         0.2400245188         3.2657255978    1.0000        1
-    2         1.1339209116        15.4279011393    1.0000        1
-    3         1.1339209116        15.4279011393    1.0000        1
-    4         1.1339220373        15.4279164546    1.0000        1
-    5         1.3456641051        18.3088366814    0.0000        1
-    6         1.3456641051        18.3088366814    0.0000        1
-    7         1.3456648339        18.3088465970    0.0000        1
-    8         1.4081022027        19.1583569494    0.0000        1
-
-  Symmetrizing charge isp =            1
- maximum deviation after symmetrization:     0.0007 %
- electron charge before symmetrization:     8.0000
- electron charge after symmetrization:     8.0000
-
- Max and min values of charge density [e/bohr^3]:   8.9873E-02   3.3063E-03
-
- Hartree potential time [sec]:       0.01
-
-   Eigenvalue Energy             =           6.05185958 [Ry]
-   Hartree Energy                =           1.13409253 [Ry]
-   Integral_{Vxc*rho}            =          -1.11185216 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81834424 [Ry]
-   Electron-Ion energy           =          -4.79829185 [Ry]
-   Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13885950 [Ry]
-   (E(new)-E(old))/atom  =            -0.00000000 [eV]
-
-   Total Energy =           -15.72851514 [Ry]
-   Energy/atom  =          -106.99951567 [eV]
-
-  0- 16    SRE of pot. & charge weighted pot =   0.0000277195   0.0000011433
-
- SCF iter #  17
-
- Diagonalization time [sec] :       0.59,      tdiag_sum =       19.30
- Iteration time [sec]       :       0.68
-
- Eigensolver residual max [Ry] :   2.3945e-04
-
- Fermi level at     1.1659 [Ry]
-
- (eigenvalues of the first k-point only; the converged states of every k-point are listed at the end)
-
-   State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
-
-    1         0.2400244131         3.2657241597    1.0000        1
-    2         1.1339208793        15.4279006996    1.0000        1
-    3         1.1339208793        15.4279006996    1.0000        1
-    4         1.1339220397        15.4279164875    1.0000        1
-    5         1.3456641580        18.3088374008    0.0000        1
-    6         1.3456641580        18.3088374008    0.0000        1
-    7         1.3456648665        18.3088470408    0.0000        1
-    8         1.4081022426        19.1583574922    0.0000        1
-
-  Symmetrizing charge isp =            1
- maximum deviation after symmetrization:     0.0007 %
- electron charge before symmetrization:     8.0000
- electron charge after symmetrization:     8.0000
-
- Max and min values of charge density [e/bohr^3]:   8.9873E-02   3.3064E-03
-
- Hartree potential time [sec]:       0.01
-
-   Eigenvalue Energy             =           6.05185919 [Ry]
-   Hartree Energy                =           1.13409223 [Ry]
-   Integral_{Vxc*rho}            =          -1.11185165 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -4.81834421 [Ry]
-   Electron-Ion energy           =          -4.79829011 [Ry]
-   Ion-Ion Energy                =         -16.80092957 [Ry]
-   Integral_{2 vtau*tau}         =           0.13886032 [Ry]
-   (E(new)-E(old))/atom  =            -0.00000000 [eV]
-
-   Total Energy =           -15.72851514 [Ry]
-   Energy/atom  =          -106.99951567 [eV]
-
-  0- 17    SRE of pot. & charge weighted pot =   0.0000080659   0.0000003232
+  0- 12    SRE of pot. & charge weighted pot =   0.0000197516   0.0000009177
 
 Self-consistency convergence achieved.
 
-Time for self-consistent field [sec] :      21.25,    tdiag_sum =       19.30
-Time spent on Hartree potential [sec] :        0.13
+Time for self-consistent field [sec] :      18.15,    tdiag_sum =       16.43
+Time spent on Hartree potential [sec] :        0.10
 
  Initial Hamiltonian component timings [sec]
  --------------------------------------------------
- Finite-difference (-nabla^2) :     0.207788
- V_ion diagonal/local         :     0.105952
- V_ion nonlocal projectors    :     0.038002
- Initial V_xc (LIBXC:MGGA_X_TPSS+MGGA_C_TPSS)             :     0.009446
- Component subtotal             :     0.361188
+ Finite-difference (-nabla^2) :     0.204357
+ V_ion diagonal/local         :     0.103913
+ V_ion nonlocal projectors    :     0.037776
+ Initial V_xc (LIBXC:MGGA_X_TPSS+MGGA_C_TPSS)             :     0.010298
+ Component subtotal             :     0.356344
  --------------------------------------------------
 
  SCF timing analysis [sec]
  --------------------------------------------------
- Initial Hartree potential      :     0.008185
- Initial exchange-correlation   :     0.009446
+ Initial Hartree potential      :     0.007675
+ Initial exchange-correlation   :     0.010298
  Hamiltonian binding subtotal  :     0.000000
- Diagonalization subtotal       :    19.303398
- Occupation/density subtotal   :     0.417920
- Hartree potential subtotal     :     0.133998
- Exchange-correlation subtotal  :     1.205616
- Mixing/energy subtotal         :     0.049586
- SCF wall time                   :    21.231186
+ Diagonalization subtotal       :    16.426878
+ Occupation/density subtotal   :     0.523580
+ Hartree potential subtotal     :     0.099203
+ Exchange-correlation subtotal  :     0.885894
+ Mixing/energy subtotal         :     0.081237
+ SCF wall time                   :    18.136496
  --------------------------------------------------
 
  K-point solver detail
  --------------------------------------------------
  kpoint_symmetry_detection = skipped: the k-point sectors take a bulk orthorhombic box of row-major points, not this grid
  Workers                        :            1
- Solver and worker start-up     :     0.002007
+ Solver and worker start-up     :     0.002041
  Summed over the workers [worker-sec]
-   Bloch Hamiltonian (projectors) :     0.548959
-   Operator upload              :     7.469968
-   Eigensolver                  :    11.278763
-   Density of the k-points      :     0.349967
+   Bloch Hamiltonian (projectors) :     0.550461
+   Operator upload              :     6.048117
+   Eigensolver                  :     9.823650
+   Density of the k-points      :     0.347779
  Device eigensolver [worker-sec]
-   Lanczos bounds               :     3.971055
-   Chebyshev filter             :     4.896426
-   Orthonormalization           :     0.148460
-   Rayleigh-Ritz                :     1.274797
-   Residuals                    :     0.314221
+   Lanczos bounds               :     3.432115
+   Chebyshev filter             :     4.266337
+   Orthonormalization           :     0.146645
+   Rayleigh-Ritz                :     1.027217
+   Residuals                    :     0.302972
  Eigensolver counters
    First solves                 :           14
-   Subspace steps               :          224
+   Subspace steps               :          154
    Extra CHEBFF cycles          :          195
-   Operator applications        :        11010
-   Application columns          :       111558
-   Generalized Ritz passes      :          433
+   Operator applications        :         9260
+   Application columns          :        99518
+   Generalized Ritz passes      :          363
  --------------------------------------------------
 
 Converged eigenvalues by k-point
 
  k-point   1 of  14   k = (  0.000000   0.000000   0.000000) [1/bohr]   frac = ( 0.00000  0.00000  0.00000)   weight =  0.015625
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.2400244131         3.2657241597    1.0000
-    2         1.1339208793        15.4279006996    1.0000
-    3         1.1339208793        15.4279006996    1.0000
-    4         1.1339220397        15.4279164875    1.0000
-    5         1.3456641580        18.3088374008    0.0000
-    6         1.3456641580        18.3088374008    0.0000
-    7         1.3456648665        18.3088470408    0.0000
-    8         1.4081022426        19.1583574922    0.0000
+    1         0.2400245306         3.2657257581    1.0000
+    2         1.1339212275        15.4279054375    1.0000
+    3         1.1339212275        15.4279054375    1.0000
+    4         1.1339229095        15.4279283223    1.0000
+    5         1.3456649552        18.3088482479    0.0000
+    6         1.3456649552        18.3088482479    0.0000
+    7         1.3456658686        18.3088606748    0.0000
+    8         1.4081030324        19.1583682377    0.0000
 
  k-point   2 of  14   k = (  0.153099   0.153099  -0.153099) [1/bohr]   frac = ( 0.00000  0.00000  0.25000)   weight =  0.093750
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.3003864129         4.0869974570    1.0000
-    2         0.8451347920        11.4987349533    1.0000
-    3         1.0794412636        14.6866619436    1.0000
-    4         1.0794423130        14.6866762227    1.0000
-    5         1.3016367037        17.7098086626    0.0000
-    6         1.4150397997        19.2527485073    0.0000
-    7         1.4150402233        19.2527542704    0.0000
-    8         1.6625010398        22.6196566470    0.0000
+    1         0.3003865707         4.0869996043    1.0000
+    2         0.8451351212        11.4987394315    1.0000
+    3         1.0794416376        14.6866670327    1.0000
+    4         1.0794430960        14.6866868749    1.0000
+    5         1.3016373101        17.7098169143    0.0000
+    6         1.4150406479        19.2527600466    0.0000
+    7         1.4150412263        19.2527679168    0.0000
+    8         1.6625016504        22.6196649547    0.0000
 
  k-point   3 of  14   k = (  0.306198   0.306198  -0.306198) [1/bohr]   frac = ( 0.00000  0.00000  0.50000)   weight =  0.046875
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.4160911021         5.6612523172    1.0000
-    2         0.6161555493         8.3832891725    1.0000
-    3         1.0468649860        14.2434356269    1.0000
-    4         1.0468660748        14.2434504407    1.0000
-    5         1.2641331754        17.1995431581    0.0000
-    6         1.4023649243        19.0802966869    0.0000
-    7         1.4023650912        19.0802989583    0.0000
-    8         1.7111056481        23.2809612272    0.0000
+    1         0.4160913738         5.6612560138    1.0000
+    2         0.6161557154         8.3832914325    1.0000
+    3         1.0468653550        14.2434406476    1.0000
+    4         1.0468668363        14.2434608017    1.0000
+    5         1.2641337311        17.1995507185    0.0000
+    6         1.4023658095        19.0803087305    0.0000
+    7         1.4023660772        19.0803123726    0.0000
+    8         1.7111055416        23.2809597781    0.0000
 
  k-point   4 of  14   k = (  0.306198   0.000000   0.000000) [1/bohr]   frac = ( 0.00000  0.25000  0.25000)   weight =  0.093750
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.3216878644         4.3768207455    1.0000
-    2         0.8761725992        11.9210291502    1.0000
-    3         0.9965656549        13.5590729877    1.0000
-    4         0.9965663706        13.5590827248    1.0000
-    5         1.2313369442        16.7533241949    0.0000
-    6         1.3820193808        18.8034792918    0.0000
-    7         1.5811835665        21.5132673696    0.0000
-    8         1.5811840669        21.5132741774    0.0000
+    1         0.3216880249         4.3768229294    1.0000
+    2         0.8761730147        11.9210348030    1.0000
+    3         0.9965660601        13.5590785003    1.0000
+    4         0.9965670216        13.5590915822    1.0000
+    5         1.2313374731        16.7533313920    0.0000
+    6         1.3820200256        18.8034880639    0.0000
+    7         1.5811843142        21.5132775423    0.0000
+    8         1.5811850918        21.5132881223    0.0000
 
  k-point   5 of  14   k = (  0.459297   0.153099  -0.153099) [1/bohr]   frac = ( 0.00000  0.25000  0.50000)   weight =  0.187500
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.4452180738         6.0575480683    1.0000
-    2         0.6607232871         8.9896688999    1.0000
-    3         0.8742209129        11.8944748972    1.0000
-    4         0.9728825986        13.2368460594    1.0000
-    5         1.2600302526        17.1437196114    0.0000
-    6         1.4760721689        20.0831427160    0.0000
-    7         1.5798653168        21.4953315280    0.0000
-    8         1.5952783580        21.7050382834    0.0000
+    1         0.4452183377         6.0575516588    1.0000
+    2         0.6607235253         8.9896721406    1.0000
+    3         0.8742212836        11.8944799407    1.0000
+    4         0.9728832352        13.2368547209    1.0000
+    5         1.2600308133        17.1437272398    0.0000
+    6         1.4760727357        20.0831504268    0.0000
+    7         1.5798660720        21.4953418030    0.0000
+    8         1.5952794170        21.7050526924    0.0000
 
  k-point   6 of  14   k = (  0.000000  -0.306198   0.306198) [1/bohr]   frac = (-0.00000  0.25000 -0.25000)   weight =  0.093750
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.3943076682         5.3648712718    1.0000
-    2         0.7286698509         9.9141362580    1.0000
-    3         0.8578405002        11.6716062781    1.0000
-    4         1.0377109907        14.1188881979    1.0000
-    5         1.3327578442        18.1332366773    0.0000
-    6         1.5140097096        20.5993133069    0.0000
-    7         1.5219969649        20.7079863056    0.0000
-    8         1.6101836928        21.9078372875    0.0000
+    1         0.3943079077         5.3648745300    1.0000
+    2         0.7286700279         9.9141386661    1.0000
+    3         0.8578409572        11.6716124955    1.0000
+    4         1.0377116537        14.1188972177    1.0000
+    5         1.3327585651        18.1332464855    0.0000
+    6         1.5140107388        20.5993273105    0.0000
+    7         1.5219973539        20.7079915982    0.0000
+    8         1.6101844392        21.9078474434    0.0000
 
  k-point   7 of  14   k = (  0.612396   0.000000   0.000000) [1/bohr]   frac = ( 0.00000  0.50000  0.50000)   weight =  0.046875
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.5528032795         7.5213308608    1.0000
-    2         0.5528032991         7.5213311271    1.0000
-    3         0.9246128442        12.5800974353    1.0000
-    4         0.9246135608        12.5801071860    1.0000
-    5         1.1979487403        16.2990509707    0.0000
-    6         1.1979491359        16.2990563531    0.0000
-    7         1.9159215411        26.0676453036    0.0000
-    8         1.9159228830        26.0676635608    0.0000
+    1         0.5528033872         7.5213323251    1.0000
+    2         0.5528037413         7.5213371428    1.0000
+    3         0.9246132357        12.5801027622    1.0000
+    4         0.9246141744        12.5801155347    1.0000
+    5         1.1979492036        16.2990572742    0.0000
+    6         1.1979495889        16.2990625160    0.0000
+    7         1.9159225033        26.0676583952    0.0000
+    8         1.9159241243        26.0676804510    0.0000
 
  k-point   8 of  14   k = (  0.153099   0.153099   0.153099) [1/bohr]   frac = ( 0.25000  0.25000  0.25000)   weight =  0.031250
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.3003864148         4.0869974822    1.0000
-    2         0.8451350888        11.4987389913    1.0000
-    3         1.0794412878        14.6866622736    1.0000
-    4         1.0794412878        14.6866622736    1.0000
-    5         1.3016378017        17.7098236028    0.0000
-    6         1.4150395253        19.2527447732    0.0000
-    7         1.4150395253        19.2527447732    0.0000
-    8         1.6625011359        22.6196579554    0.0000
+    1         0.3003865388         4.0869991697    1.0000
+    2         0.8451357416        11.4987478733    1.0000
+    3         1.0794416870        14.6866677045    1.0000
+    4         1.0794416870        14.6866677045    1.0000
+    5         1.3016384317        17.7098321742    0.0000
+    6         1.4150402919        19.2527552031    0.0000
+    7         1.4150402919        19.2527552031    0.0000
+    8         1.6625020461        22.6196703384    0.0000
 
  k-point   9 of  14   k = (  0.306198   0.306198   0.000000) [1/bohr]   frac = ( 0.25000  0.25000  0.50000)   weight =  0.093750
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.3943076719         5.3648713227    1.0000
-    2         0.7286698786         9.9141366339    1.0000
-    3         0.8578407705        11.6716099550    1.0000
-    4         1.0377102100        14.1188775758    1.0000
-    5         1.3327583768        18.1332439228    0.0000
-    6         1.5140091881        20.5993062116    0.0000
-    7         1.5219966174        20.7079815769    0.0000
-    8         1.6101844119        21.9078470712    0.0000
+    1         0.3943078331         5.3648735156    1.0000
+    2         0.7286704111         9.9141438799    1.0000
+    3         0.8578411365        11.6716149356    1.0000
+    4         1.0377106095        14.1188830106    1.0000
+    5         1.3327590235        18.1332527225    0.0000
+    6         1.5140100661        20.5993181568    0.0000
+    7         1.5219972871        20.7079906883    0.0000
+    8         1.6101851766        21.9078574756    0.0000
 
  k-point  10 of  14   k = ( -0.153099  -0.153099   0.459297) [1/bohr]   frac = ( 0.25000  0.25000 -0.25000)   weight =  0.093750
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.4452180730         6.0575480578    1.0000
-    2         0.6607232616         8.9896685522    1.0000
-    3         0.8742213850        11.8944813194    1.0000
-    4         0.9728818627        13.2368360480    1.0000
-    5         1.2600307846        17.1437268496    0.0000
-    6         1.4760722772        20.0831441894    0.0000
-    7         1.5798650914        21.4953284611    0.0000
-    8         1.5952781864        21.7050359479    0.0000
+    1         0.4452183438         6.0575517421    1.0000
+    2         0.6607234303         8.9896708479    1.0000
+    3         0.8742220331        11.8944901381    1.0000
+    4         0.9728822573        13.2368414165    1.0000
+    5         1.2600312902        17.1437337279    0.0000
+    6         1.4760728910        20.0831525408    0.0000
+    7         1.5798661484        21.4953428414    0.0000
+    8         1.5952790868        21.7050481996    0.0000
 
  k-point  11 of  14   k = (  0.459297   0.153099   0.153099) [1/bohr]   frac = ( 0.25000  0.50000  0.50000)   weight =  0.093750
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.4452180636         6.0575479292    1.0000
-    2         0.6607234068         8.9896705281    1.0000
-    3         0.8742211433        11.8944780314    1.0000
-    4         0.9728818657        13.2368360887    1.0000
-    5         1.2600305507        17.1437236672    0.0000
-    6         1.4760722586        20.0831439355    0.0000
-    7         1.5798655938        21.4953352958    0.0000
-    8         1.5952777814        21.7050304380    0.0000
+    1         0.4452181772         6.0575494750    1.0000
+    2         0.6607240335         8.9896790546    1.0000
+    3         0.8742214511        11.8944822200    1.0000
+    4         0.9728822690        13.2368415761    1.0000
+    5         1.2600310993        17.1437311304    0.0000
+    6         1.4760728804        20.0831523955    0.0000
+    7         1.5798664559        21.4953470252    0.0000
+    8         1.5952786175        21.7050418134    0.0000
 
  k-point  12 of  14   k = (  0.000000  -0.306198   0.612396) [1/bohr]   frac = ( 0.25000  0.50000 -0.25000)   weight =  0.046875
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.5652200969         7.6902715946    1.0000
-    2         0.5652201045         7.6902716984    1.0000
-    3         0.8501265665        11.5666520391    1.0000
-    4         0.8501271146        11.5666594960    1.0000
-    5         1.4591206215        19.8525033524    0.0000
-    6         1.4591207021        19.8525044491    0.0000
-    7         1.5286618834        20.7986678534    0.0000
-    8         1.5286626284        20.7986779890    0.0000
+    1         0.5652201857         7.6902728025    1.0000
+    2         0.5652205826         7.6902782024    1.0000
+    3         0.8501269120        11.5666567392    1.0000
+    4         0.8501276046        11.5666661628    1.0000
+    5         1.4591210875        19.8525096929    0.0000
+    6         1.4591212389        19.8525117522    0.0000
+    7         1.5286629099        20.7986818191    0.0000
+    8         1.5286634627        20.7986893408    0.0000
 
  k-point  13 of  14   k = (  0.612396   0.306198   0.000000) [1/bohr]   frac = ( 0.25000  0.50000  0.75000)   weight =  0.046875
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.5652200931         7.6902715426    1.0000
-    2         0.5652201042         7.6902716931    1.0000
-    3         0.8501265658        11.5666520288    1.0000
-    4         0.8501271102        11.5666594359    1.0000
-    5         1.4591206303        19.8525034714    0.0000
-    6         1.4591207396        19.8525049592    0.0000
-    7         1.5286619294        20.7986684784    0.0000
-    8         1.5286626409        20.7986781595    0.0000
+    1         0.5652201938         7.6902729124    1.0000
+    2         0.5652205837         7.6902782171    1.0000
+    3         0.8501269134        11.5666567587    1.0000
+    4         0.8501275961        11.5666660465    1.0000
+    5         1.4591210982        19.8525098384    0.0000
+    6         1.4591213108        19.8525127302    0.0000
+    7         1.5286629616        20.7986825223    0.0000
+    8         1.5286634969        20.7986898059    0.0000
 
  k-point  14 of  14   k = (  0.306198   0.306198   0.306198) [1/bohr]   frac = ( 0.50000  0.50000  0.50000)   weight =  0.015625
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.
-    1         0.4160910744         5.6612519407    1.0000
-    2         0.6161557642         8.3832920967    1.0000
-    3         1.0468650192        14.2434360789    1.0000
-    4         1.0468650192        14.2434360789    1.0000
-    5         1.2641341422        17.1995563115    0.0000
-    6         1.4023645433        19.0802915039    0.0000
-    7         1.4023645433        19.0802915039    0.0000
-    8         1.7111063696        23.2809710438    0.0000
+    1         0.4160911021         5.6612523176    1.0000
+    2         0.6161564301         8.3833011563    1.0000
+    3         1.0468654252        14.2434416020    1.0000
+    4         1.0468654252        14.2434416020    1.0000
+    5         1.2641347508        17.1995645927    0.0000
+    6         1.4023653264        19.0803021582    0.0000
+    7         1.4023653264        19.0803021582    0.0000
+    8         1.7111065657        23.2809737119    0.0000
 
 
 Forces, dipoles, and MPI statistics
@@ -1212,5 +988,5 @@ are not calculated by this Python single-point implementation.
  =================================================================
  parsec.dat: examples/3d_meta_gga/Si_k444/tpss/parsec.dat (potential and density of 1 spin channel(s) on 46656 points, 56 wavefunction(s))
  eigen.dat: examples/3d_meta_gga/Si_k444/tpss/eigen.dat
- Total Python wall time [sec] :       21.81
+ Total Python wall time [sec] :       18.70
 Text log: examples/3d_meta_gga/Si_k444/tpss/parsec.out

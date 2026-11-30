@@ -429,8 +429,14 @@ def meta_gga_or_libxc_refusal(
     return None
 
 
-def correction_refusal(problem, *, features: bool, feature_floors: bool = True) -> str | None:
+def correction_refusal(
+    problem, *, features: bool, feature_floors: bool = True, ranks: bool = False, ldau_floor: bool = True
+) -> str | None:
     """The refusal of LDA+U or of the TS correction by the route of the Gamma sectors, or ``None``.
+
+    ``ranks`` (the ranks of the MPI full-SCF runner, without ``features``): LDA+U takes their sectors under
+    ``PARSEC_MPI_LDAU=auto`` (``SCF/hubbard_mpi.py``) unless :data:`LDAU_SWITCH` is ``off``, at every size (the runner
+    has no full grid of one device to keep it on), with the spin rule below; TS stays refused there.
 
     LDA+U stays refused with a hybrid, and for a spin-polarized cell under ``PARSEC_LDAU_SPIN_SECTORS=off`` (the
     default): under the opt-in ``auto`` or ``on`` a spin cell takes the spin sectors where its switch
@@ -439,7 +445,8 @@ def correction_refusal(problem, *, features: bool, feature_floors: bool = True) 
     which was faster (Si216 spin PBE + TS, 72^3 x 502, four A100, first runs, in both orders: SCF 27.3 -> 39.8 s and
     27.1 -> 40.2 s, process wall 46.9 -> 50.5 s and 46.1 -> 51.3 s, the same energy).  ``feature_floors`` false:
     ``auto`` of LDA+U and TS applies no floor of its own (a cell in the frame of its grid indices,
-    ``driver._frame_feature_refusal``: the floor of the cell decides).
+    ``driver._frame_feature_refusal``: the floor of the cell decides).  ``ldau_floor`` false: ``auto`` of LDA+U alone
+    applies none (a cell in the host sectors of a CPU backend, ``driver.periodic_sector_refusal(host=True)``).
     """
 
     scf = problem.scf
@@ -447,8 +454,14 @@ def correction_refusal(problem, *, features: bool, feature_floors: bool = True) 
     spin = bool(getattr(scf, "spin_polarized", False))
     if _has_hubbard(problem):
         spin_refused = spin and ldau_spin_sector_setting() == "off"
+        on_ranks = False
+        if ranks and not features:
+            from .hubbard_mpi import mpi_ldau_setting
+
+            on_ranks = mpi_ldau_setting() == "auto"
         found = _refused(
-            problem, LDAU_SWITCH, LDAU_REASON, features=features, refused=hybrid or spin_refused, floor=feature_floors
+            problem, LDAU_SWITCH, LDAU_REASON, features=features or on_ranks, refused=hybrid or spin_refused,
+            floor=feature_floors and ldau_floor and not on_ranks,
         )
         if found is not None:
             return found

@@ -11,16 +11,19 @@ smooth LDA+U projectors, grid points exactly on a cluster's sphere decided alike
 of the grid, the collinear and axis frames of a non-collinear gradient functional, the one residual norm of the
 joined channels that four collinear spin loops test (PARSEC tests the larger channel's), and (opt-in) a later-SCF filter
 degree that returns where a loop stalls and the exact gradient of the superposed atomic densities in the density
-gradient beside a nucleus; and the pseudo-atomic first subspace of a CHEBFF first solve (faster, the same converged
-state).  ``on`` gives every one of them the value of
+gradient beside a nucleus; the pseudo-atomic first subspace of a CHEBFF first solve (faster, the same converged
+state) and that CHEBFF from the pseudo-atomic start in place of CHEBDAV for an input without ``Eigensolver``
+(faster, the same state within the criterion); and the probe of a CHEBDAV first solve for the members of degenerate
+levels its random vectors did not reach.  ``on`` gives every one of them the value of
 PARSEC 1.5 at once (:data:`FORTRAN_NUMERICS_VALUES`, and for a cluster or slab whose input gives its
 domain the defaults ``Hartree_Boundary_Tolerance: off`` and ``Hartree_Atomic_Tail: off`` of
 :func:`fortran_boundary_defaults`).  A switch set in the environment, or a keyword in the input, wins over the
-umbrella.  ``off`` (the default) leaves every default as it is.  One entry is not PARSEC 1.5's value:
-``PARSEC_APPROACH_CRITERION=off`` (also the default), the residual of 100 times the criterion below which the
-later-SCF degree is lowered, because the Fortran reference outputs of the examples come from PARSEC 1.4_DEV, which
-lowers it there (its headers print the "convergence indicator" at 100 times the criterion); PARSEC 1.5's own 2 times
-is the opt-in value ``fortran``.
+umbrella.  ``off`` (the default) leaves every default as it is.  Two entries are not PARSEC 1.5's values, because
+the Fortran reference outputs of the examples come from PARSEC 1.4_DEV: ``PARSEC_APPROACH_CRITERION=off`` (also the
+default), the residual of 100 times the criterion below which the later-SCF degree is lowered, as 1.4_DEV lowers it
+(its headers print the "convergence indicator" at 100 times the criterion; PARSEC 1.5's own 2 times is the opt-in
+value ``fortran``), and ``PARSEC_DEFAULT_FIRST_SOLVE=off``, the CHEBDAV first solve of 1.4_DEV for an input without
+an ``Eigensolver`` line (PARSEC 1.5's own default is CHEBFF).
 
 The switches of a setting read their value through :func:`switch_value`, so the umbrella reaches every route that
 reads them (both command lines, the MPI runners, every rank alike).  An unknown value is refused when the input is
@@ -81,6 +84,8 @@ FORTRAN_NUMERICS_VALUES = {
     # the local potential and the projectors as the tables give them, unfiltered (Pseudopotential/local_filter.py,
     # local_filter_setting, which reads it through switch_value)
     "PARSEC_LOCAL_FILTER": "off",
+    # the core densities of the files, unfiltered (Pseudopotential/local_filter.py, core_filter_setting)
+    "PARSEC_CORE_DENSITY_FILTER": "off",
     # the LDA+U projectors of upot.F90, interpolated linearly and cut at r_c (Hamiltonian/hubbard.py,
     # ldau_smooth_projectors_fraction, which reads it through switch_value)
     "PARSEC_LDAU_SMOOTH_PROJECTORS": "off",
@@ -90,12 +95,18 @@ FORTRAN_NUMERICS_VALUES = {
     # the finite-difference density gradient of exc.f90 at every point, also beside a nucleus (V_xc/nuclear_gradient.py,
     # nuclear_gradient_setting, which reads it through switch_value; off is its default as well)
     "PARSEC_GGA_NUCLEAR_GRADIENT": "off",
+    # V_xc/hole_weight.py: the gradient of the stencil at every point
+    "PARSEC_GGA_HOLE_WEIGHT": "off",
     # the local frame (n +- |m|)/2 of bxc.F90 for a non-collinear gradient functional (V_xc/noncollinear.py,
     # noncollinear_gga_frame_setting, which reads it through switch_value)
     "PARSEC_NONCOLLINEAR_GGA_FRAME": "off",
     # the random first vectors of init_vector.f90z for the first CHEBFF solve instead of the pseudo-atomic start
     # (Eigensolvers/atomic_start.py, atomic_start_setting, which reads it through switch_value)
     "PARSEC_ATOMIC_START": "off",
+    # CHEBDAV for an input without an Eigensolver line, the default of PARSEC 1.4_DEV, whose outputs are the Fortran
+    # references of the examples (not 1.5's own: CHEBFF, usrinputfile.F90:2167; Input/first_solve_default.py,
+    # default_first_solve_setting, which reads it through switch_value)
+    "PARSEC_DEFAULT_FIRST_SOLVE": "off",
     # the larger of the per-channel residual norms (getsre.f90, parsec.F90:1958-1964) in the spin loops that test one
     # norm of the joined channels (SCF/spin_residual.py, spin_sre_test_setting, which reads it through switch_value)
     "PARSEC_SPIN_SRE_TEST": "max",
@@ -105,6 +116,15 @@ FORTRAN_NUMERICS_VALUES = {
     # tau as the orbitals give it to the functionals of z = tau_W/tau, without the smooth floor
     # (V_xc/tau_regularization.py, tau_regularization, which reads it through switch_value)
     "PARSEC_META_GGA_TAU_REGULARIZATION": "off",
+    # the density form of the gradient for a functional floored at tau_W, the floor with its chain rule everywhere
+    # (V_xc/meta_gga.py, meta_gga_weizsaecker_edge, which reads it through switch_value)
+    "PARSEC_META_GGA_WEIZSAECKER_EDGE": "off",
+    # the Gershgorin margin of a meta-GGA's orbital term in the Chebyshev filter's upper bound, and the CPU backends'
+    # Lanczos bound alone (Eigensolvers/spectral_bounds.py, filter_bound_policy, which reads it through switch_value)
+    "PARSEC_META_GGA_FILTER_BOUND": "gershgorin",
+    # the CHEBDAV first solve as chebdav.f90z returns it, without the probe for members of degenerate levels
+    # (Eigensolvers/chebdav_completion.py, completion_setting, which reads it through switch_value)
+    "PARSEC_CHEBDAV_COMPLETION": "off",
 }
 
 

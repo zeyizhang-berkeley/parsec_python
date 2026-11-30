@@ -174,7 +174,12 @@ and Gamma-cell hybrid examples only at round-off and change the eigensolver
 line of k-point logs; the pseudo-atomic start of the CHEBFF first solve
 (where a basis of the run reaches 1e7 grid points times states on one device;
 a sector with fewer atomic functions than states takes them as part of its
-basis) takes fewer SCF steps and moves totals within the SCF criterion.
+basis) takes fewer SCF steps and moves totals within the SCF criterion. The
+defaults of 29-30 November 2026 add lines to `parsec.out` (the GGA hole
+weight, the mixer class of bulk cells, the default first solve) and move only
+the totals of the meta-GGA examples, which were made again; inputs without an
+Eigensolver line whose first solve the pseudo-atomic start fills now take
+CHEBFF and move within the SCF criterion.
 
 Reference timings are hardware-specific; energies and convergence histories
 are the portable validation quantities. Ordinary new outputs, NumPy result

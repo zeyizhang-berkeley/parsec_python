@@ -91,6 +91,8 @@ def symmetry_signature(translation) -> tuple:
         _array_key(problem.kpoint_weights),
         bool(problem.kpoint_time_reversal),
         bool(problem.hybrid_kpoint_wedge),
+        getattr(problem, "kpoint_superlattice", None),
+        bool(getattr(problem, "kpoint_wedge_list", False)),
         _wedge_key(problem.hybrid_kpoint_wedge_deferred),
         _gw_key(getattr(translation, "gw", None)),
     )
@@ -198,7 +200,13 @@ def restarted_symmetry(translation, name: str):
         kpoint_shortest_representatives=found.kpoint_shortest_representatives,
         force_space_group=found.force_space_group,
         hybrid_kpoint_wedge=found.hybrid_kpoint_wedge,
+        # the generalized grid of a hybrid's wedge and the wedge of a generalized grid's forces go with its k-points
+        kpoint_superlattice=found.kpoint_superlattice,
+        kpoint_wedge_list=found.kpoint_wedge_list,
         hybrid_kpoint_wedge_deferred=found.hybrid_kpoint_wedge_deferred,
+        kpoint_cheap_wedge=found.kpoint_cheap_wedge,
+        # the subgroup of the second SCF of a Kpoint_List (PARSEC_KPOINT_LIST_DENSITY_GROUP=staged) goes with the group
+        density_stage_group=found.density_stage_group,
     )
     # the reader's notes of the input's symmetry give way to those of the restarted atoms (a seed drawn from the
     # clock stays the one of the first reading, which the run uses)

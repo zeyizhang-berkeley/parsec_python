@@ -36,6 +36,20 @@ class BandSymmetryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "PARSEC_BAND_HOST_CHECK"):
                 band_kpoint_sectors_setting()
 
+    def test_the_share_a_chunk_may_take(self) -> None:
+        # three quarters of the available host memory with the uploads of PARSEC_KPOINT_HOST_MEMORY=auto (the
+        # defaults), a half under PARSEC_BAND_HOST_CHECK=half or PARSEC_KPOINT_HOST_MEMORY=off
+        from parsec_python.acceleration.SCF import band_sectors
+
+        for check, memory, expected in (
+            ("", "", 0.75), ("auto", "auto", 0.75), ("half", "auto", 0.5), ("auto", "off", 0.5), ("HALF", "off", 0.5),
+        ):
+            with self.subTest(check=check, memory=memory), mock.patch.dict(
+                os.environ, {"PARSEC_BAND_HOST_CHECK": check, "PARSEC_KPOINT_HOST_MEMORY": memory}
+            ):
+                self.assertEqual(band_sectors.host_fraction(), expected)
+        self.assertEqual(band_sectors.HOST_FRACTION, 0.5)
+
     def test_the_host_share_of_a_process(self) -> None:
         # PARSEC_BAND_HOST_CHECK: the available host memory, shared by the MPI ranks of a node; none under off
         from types import SimpleNamespace
@@ -200,7 +214,7 @@ class SectorBandPathTests(unittest.TestCase):
 
     def test_chunks_whose_subspaces_do_not_fit_the_host_are_solved_in_parts(self) -> None:
         # PARSEC_BAND_HOST_CHECK=auto: the host is made small for the subspaces (200 units, of which a chunk may take
-        # 50 %, each k-point needs 100): every chunk of the devices is solved one k-point at a time, with the bands of
+        # 75 %, each k-point needs 100): every chunk of the devices is solved one k-point at a time, with the bands of
         # the whole grid; a host smaller than one k-point stops with what it needs
         from parsec_python.acceleration.SCF import band_sectors
 

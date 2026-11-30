@@ -7,6 +7,7 @@
     python -m parsec_python.acceleration.tests.pool_check buffers RANKS [EXCHANGE_BYTES]
     python -m parsec_python.acceleration.tests.pool_check start SIZES
     python -m parsec_python.acceleration.tests.pool_check spin_orbit_projectors RANKS
+    python -m parsec_python.acceleration.tests.pool_check stability RANKS POOLS [auto|off]
 
 Run it with ``OPENBLAS_NUM_THREADS=1`` (test_kpoint_pools.py does): the package imports NumPy before
 this module, so the settings below come too late for the BLAS of a ``-m`` run (:mod:`.thread_mpi`).  The
@@ -686,6 +687,61 @@ def check_ldau(spin: bool, ranks: int, pools: int) -> dict:
     return {"serial": serial, "pooled": pooled}
 
 
+def check_stability(ranks: int, pools: int, switch: str) -> dict:
+    """The opt-in full-grid stability test (``PARSEC_SPIN_FULL_GRID_STABILITY=auto``) of the collinear spin k-point loop
+    of the stretched H chain of ``test_kpoint_spin_stability`` at the Gamma point (its non-magnetic state is unstable
+    against the antiferromagnetic one), on ``ranks`` ranks in ``pools`` pools under ``PARSEC_SPIN_STABILITY_MPI`` =
+    ``switch``, against one process; and the loop without the test on the pools."""
+    from parsec_python.acceleration.Parallel import mpi
+    from parsec_python.acceleration.SCF import kpoint_spin_stability as kss
+    from parsec_python.acceleration.tests.test_kpoint_spin_stability import _chain
+    from parsec_python.SCF.kpoints import run_scf_kpoints_spin_polarized
+    from parsec_python.SCF.pbc import prepare_periodic_single_point
+
+    os.environ["PARSEC_KPOINT_POOLS"] = str(pools)
+    os.environ[kss.MPI_SWITCH] = switch
+    system = prepare_periodic_single_point(_chain())
+
+    def run(test: bool) -> dict:
+        notes = []
+
+        def callback(record):
+            if type(record).__name__ == "SpinSectorFallbackRecord":
+                notes.append([str(record.route), str(record.reason)])
+
+        if test:
+            os.environ["PARSEC_SPIN_FULL_GRID_STABILITY"] = "auto"
+        else:
+            os.environ.pop("PARSEC_SPIN_FULL_GRID_STABILITY", None)
+        found = run_scf_kpoints_spin_polarized(system, np.zeros((1, 3)), np.ones(1), callback=callback)
+        detail = getattr(getattr(found, "timings", None), "detail", None) or {}
+        return {
+            "converged": bool(found.converged),
+            "iterations": int(found.iterations),
+            "energy": float(found.energies.total),
+            "free": float(kss.result_free_energy(found, 500.0)),
+            "notes": notes,
+            "largest": detail.get("kpoint_spin_stability_largest"),
+            "probes": detail.get("kpoint_spin_stability_probes"),
+            "continuation": detail.get("kpoint_spin_continuation_iterations"),
+            "moment": float(np.sum(found.density_up - found.density_down) * system.grid.volume_element),
+            "absolute_moment": float(np.sum(np.abs(found.density_up - found.density_down)) * system.grid.volume_element),
+        }
+
+    serial = {"test": run(True), "plain": run(False)}
+
+    def context():
+        return getattr(_LOCAL, "context", None)
+
+    def rank(found_context):
+        _LOCAL.context = found_context
+        return {"test": run(True), "plain": run(False)}
+
+    with mock.patch.object(mpi, "context", context):
+        pooled = run_ranks(ranks, rank)
+    return {"serial": serial, "pooled": pooled}
+
+
 def check_spin_orbit_projectors(ranks: int) -> dict:
     """The spin-orbit projector pairs of the two Au atoms of :func:`_spinor_cell` at a k-point, built with the atoms
     dealt over a pool of ``ranks`` ranks (:meth:`MPIPoolKPointSolver.spin_orbit_projector_builder`), against one
@@ -808,6 +864,8 @@ def main() -> None:
         payload = check_guard(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
     elif mode == "ldau":
         payload = check_ldau(sys.argv[2] == "spin", int(sys.argv[3]), int(sys.argv[4]))
+    elif mode == "stability":
+        payload = check_stability(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4] if len(sys.argv) > 4 else "auto")
     elif mode == "fortranforces":
         if "unequal" in sys.argv[5:]:
             os.environ["POOL_CHECK_UNEQUAL"] = "1"

@@ -642,6 +642,38 @@ class WholeStateTests(unittest.TestCase):
             # (the field of the last step and that of the result differ by the residual of the loop)
             np.testing.assert_allclose(quotients[:12], state.eigenvalues[:12], atol=1.0e-6)
 
+    def test_the_device_copy_of_an_unfolded_state(self) -> None:
+        # PARSEC_KPOINT_HOST_MEMORY=auto: an unfolded state goes to the device from its own pages, with no block of
+        # CuPy's pinned pool; off: cupy.asarray, as before; the same values either way
+        from parsec_python.acceleration.backends.cupy import cupy_available
+        from parsec_python.acceleration.SCF.kpoint_spinor_sectors import _device_copy
+
+        if not cupy_available():
+            self.skipTest("CuPy is not available")
+        import cupy as cp
+
+        host = np.random.default_rng(3).standard_normal((4096, 48)) + 1j * np.random.default_rng(4).standard_normal(
+            (4096, 48)
+        )
+        pinned = cp.get_default_pinned_memory_pool()
+        requests = []
+
+        def counted(nbytes):
+            requests.append(int(nbytes))
+            return pinned.malloc(nbytes)
+
+        cp.cuda.set_pinned_memory_allocator(counted)
+        self.addCleanup(cp.cuda.set_pinned_memory_allocator, pinned.malloc)
+        for value, staged in (("auto", False), ("off", True)):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {"PARSEC_KPOINT_HOST_MEMORY": value}):
+                requests.clear()
+                device = _device_copy(np.asfortranarray(host))
+                cp.cuda.get_current_stream().synchronize()
+                found = list(requests)
+                self.assertTrue(device.flags.c_contiguous)
+                np.testing.assert_array_equal(device.get(), host)
+                self.assertEqual(any(size >= host.nbytes for size in found), staged, found)
+
 
 if __name__ == "__main__":
     unittest.main()

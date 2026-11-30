@@ -129,12 +129,19 @@ def vtau_floor_note(result) -> list[str]:
 
 
 def check_meta_gga_switches() -> None:
-    """Refuse an unknown value of ``PARSEC_META_GGA_VTAU_FLOOR`` or ``PARSEC_META_GGA_TAU_REGULARIZATION`` (preparation)."""
+    """Refuse an unknown value of ``PARSEC_META_GGA_VTAU_FLOOR``, ``PARSEC_META_GGA_TAU_REGULARIZATION``,
+    ``PARSEC_META_GGA_WEIZSAECKER_EDGE``, ``PARSEC_META_GGA_MIXING`` or ``PARSEC_META_GGA_FILTER_BOUND``
+    (preparation)."""
 
+    from ..Eigensolvers.spectral_bounds import filter_bound_policy
+    from ..V_xc.meta_gga import meta_gga_weizsaecker_edge
     from ..V_xc.tau_regularization import tau_regularization
 
     meta_gga_vtau_floor()
     tau_regularization()
+    meta_gga_weizsaecker_edge()
+    meta_gga_mixing()
+    filter_bound_policy()
 
 
 @dataclass(frozen=True)

@@ -337,7 +337,11 @@ def preconditioned_mixer(mixer, system, *, adapter=None, channels: int = 1):
     settings = system.input.mixing
     name = getattr(settings, "preconditioner", "none")
     if name == "none":
-        return mixer
+        # Mixing_Preconditioner: auto of a 3-D cell under PARSEC_BULK_METAL_PRECONDITIONER=auto (Mixer/metal_class.py);
+        # without the rule the mixer object itself
+        from .metal_class import bulk_metal_mixer
+
+        return bulk_metal_mixer(mixer, system, adapter=adapter, channels=channels)
     if name == "kerker" and bulk_periodic_grid(system.grid):
         preconditioner = KerkerPreconditioner.for_grid(
             system.grid, settings.kerker_wavevector, settings.kerker_dielectric_constant

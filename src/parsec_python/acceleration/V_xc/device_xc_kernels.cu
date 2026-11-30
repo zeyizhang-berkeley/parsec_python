@@ -208,6 +208,163 @@ extern "C" __global__ void xc_adjoint(
 #endif
 
 // ---------------------------------------------------------------------------
+// PARSEC_GGA_HOLE_WEIGHT (V_xc/hole_weight.py): w = 1 - (1 - W(q)) V(s) of the gradient variables, q = (n + n_s) /
+// (m + n_s), m the mean of the six axis neighbours (zero outside a cluster's points), W the C4 step from q_zero to
+// q_one, s = |D n| / (2 k_F n) of the total density, V the C4 step from 1 at s_low to 0 at s_high; the sums in the
+// order of hole_weight.neighbour_sum (axis after axis, the point before and the point after).
+// ---------------------------------------------------------------------------
+
+static __device__ __forceinline__ double axis_neighbour_sum(const double* values, const int* value_of_box,
+                                                           const BoxPoint& point, const int* lengths,
+                                                           const index_t* strides, int periodic) {
+    double total = 0.0;
+    for (int axis = 0; axis < 3; ++axis) {
+        double before = scalar_sample(values, value_of_box, box_neighbor(point, axis, -1, lengths, strides, periodic));
+        double after = scalar_sample(values, value_of_box, box_neighbor(point, axis, 1, lengths, strides, periodic));
+        total += before + after;
+    }
+    return total;
+}
+
+// weight w, dw/dq, dw/ds, the neighbour mean and s of every value (gradient_b null for one channel: the total
+// density's gradient is gradient_a + gradient_b); flag[0] = 1 where some w lies below 1.
+#ifdef KERNEL_hole_weights
+extern "C" __global__ void hole_weights(
+    index_t count, const double* density, const double* gradient_a, const double* gradient_b, const int* value_of_box,
+    const int* positions, int n0, int n1, int n2, int periodic, double q_zero, double q_one, double scale,
+    double s_low, double s_high, double* weight, double* dw_dq, double* dw_ds, double* mean, double* reduced,
+    int* flag) {
+    index_t w = (index_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= count) return;
+    const int lengths[3] = {n0, n1, n2};
+    const index_t strides[3] = {(index_t)n1 * n2, (index_t)n2, (index_t)1};
+    BoxPoint point = box_point((index_t)positions[w], n1, n2);
+    double m = axis_neighbour_sum(density, value_of_box, point, lengths, strides, periodic) / 6.0;
+    double n = density[w];
+    double q = (n + scale) / (m + scale);
+    double width = q_one - q_zero;
+    double t = fmin(fmax((q - q_zero) / width, 0.0), 1.0);
+    double u = 1.0 - t;
+    double big_w = pow(t, 5.0) * (126.0 - 420.0 * t + 540.0 * t * t - 315.0 * pow(t, 3.0) + 70.0 * pow(t, 4.0));
+    double big_w_slope = 630.0 * pow(t, 4.0) * pow(u, 4.0) / width;
+    double sigma = 0.0;
+    for (int axis = 0; axis < 3; ++axis) {
+        double g = gradient_a[axis * count + w];
+        if (gradient_b != 0) g += gradient_b[axis * count + w];
+        sigma += g * g;
+    }
+    double s = n > 1.0e-20 ? sqrt(fmax(sigma, 0.0)) / (2.0 * KF * cbrt(n) * n) : 1.0e30;
+    double s_width = s_high - s_low;
+    double r = fmin(fmax((s - s_low) / s_width, 0.0), 1.0);
+    double v = 1.0 - r;
+    double big_v = 1.0 - pow(r, 5.0) * (126.0 - 420.0 * r + 540.0 * r * r - 315.0 * pow(r, 3.0) + 70.0 * pow(r, 4.0));
+    double big_v_slope = -630.0 * pow(r, 4.0) * pow(v, 4.0) / s_width;
+    double value = 1.0 - (1.0 - big_w) * big_v;
+    if (value < 1.0) flag[0] = 1;
+    if (weight == 0) return;  // the test alone: whether some point is weighted
+    weight[w] = value;
+    dw_dq[w] = big_w_slope * big_v;
+    dw_ds[w] = -(1.0 - big_w) * big_v_slope;
+    mean[w] = m;
+    reduced[w] = s;
+}
+#endif
+
+// gradient (3 x count) times sqrt(w): sigma becomes w sigma.
+#ifdef KERNEL_hole_scale
+extern "C" __global__ void hole_scale(index_t count, const double* weight, double* gradient) {
+    index_t w = (index_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= count) return;
+    double root = sqrt(weight[w]);
+    for (int axis = 0; axis < 3; ++axis) gradient[axis * count + w] *= root;
+}
+#endif
+
+// c = sum_s flux_s . g_s / (2 w) (zero where w is) of the fluxes of the scaled gradients; the fluxes of the weighted
+// energy: sqrt(w) flux_s + c dw/ds (s / sigma) g, g the gradient of the total density, sigma its square; and the
+// local term c dw/ds ds/dn = -(4/3) c dw/ds s / n.  flux_b and gradient_b null for one channel.  coefficient may be
+// the buffer of reduced and local that of dw_ds (each thread reads its own entries first).
+#ifdef KERNEL_hole_flux
+extern "C" __global__ void hole_flux(index_t count, const double* weight, const double* dw_ds, const double* reduced,
+                                     const double* density, double* flux_a, const double* gradient_a, double* flux_b,
+                                     const double* gradient_b, double* coefficient, double* local) {
+    index_t w = (index_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= count) return;
+    double slope = dw_ds[w];
+    double s = reduced[w];
+    double n = density[w];
+    double sum = 0.0;
+    for (int axis = 0; axis < 3; ++axis) sum += flux_a[axis * count + w] * gradient_a[axis * count + w];
+    if (flux_b != 0) {
+        double other = 0.0;
+        for (int axis = 0; axis < 3; ++axis) other += flux_b[axis * count + w] * gradient_b[axis * count + w];
+        sum += other;
+    }
+    double value = weight[w];
+    double c = value > 0.0 ? sum * 0.5 / value : 0.0;
+    coefficient[w] = c;
+    double root = sqrt(value);
+    for (int axis = 0; axis < 3; ++axis) {
+        flux_a[axis * count + w] *= root;
+        if (flux_b != 0) flux_b[axis * count + w] *= root;
+    }
+    double term = 0.0;
+    if (slope != 0.0 && value > 0.0 && n > 1.0e-20) {
+        double g[3];
+        double sigma = 0.0;
+        for (int axis = 0; axis < 3; ++axis) {
+            double total = gradient_a[axis * count + w];
+            if (gradient_b != 0) total += gradient_b[axis * count + w];
+            g[axis] = total / root;
+            sigma += g[axis] * g[axis];
+        }
+        if (sigma > 0.0) {
+            double kappa = c * slope * (s / (2.0 * sigma)) * 2.0;
+            for (int axis = 0; axis < 3; ++axis) {
+                flux_a[axis * count + w] += kappa * g[axis];
+                if (flux_b != 0) flux_b[axis * count + w] += kappa * g[axis];
+            }
+            term = c * slope * (-(4.0 / 3.0) * s / n);
+        }
+    }
+    local[w] = term;
+}
+#endif
+
+// local = c dw/dq / (m + n_s) + the local term of hole_flux and spread = c dw/dq (n + n_s) / (6 (m + n_s)^2)
+// (hole_weight.extra_terms); spread may be the buffer of mean (each thread reads its own entry first).
+#ifdef KERNEL_hole_spread
+extern "C" __global__ void hole_spread(index_t count, const double* coefficient, const double* dw_dq,
+                                       const double* density, const double* mean, double scale,
+                                       const double* local_in, double* local, double* spread) {
+    index_t w = (index_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= count) return;
+    double c = coefficient[w] * dw_dq[w];
+    double denominator = mean[w] + scale;
+    double term = local_in[w];
+    double n = density[w];
+    local[w] = c / denominator + term;
+    spread[w] = c * (n + scale) / (6.0 * denominator * denominator);
+}
+#endif
+
+// extra = local - (the sum of spread over the six axis neighbours): sum_i c_i dW_i/dn_j (extra may be the buffer of
+// local).
+#ifdef KERNEL_hole_gather
+extern "C" __global__ void hole_gather(index_t count, const double* local, const double* spread,
+                                       const int* value_of_box, const int* positions, int n0, int n1, int n2,
+                                       int periodic, double* extra) {
+    index_t w = (index_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (w >= count) return;
+    const int lengths[3] = {n0, n1, n2};
+    const index_t strides[3] = {(index_t)n1 * n2, (index_t)n2, (index_t)1};
+    BoxPoint point = box_point((index_t)positions[w], n1, n2);
+    double own = local[w];
+    extra[w] = own - axis_neighbour_sum(spread, value_of_box, point, lengths, strides, periodic);
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // Perdew-Wang pieces (pbe.py _pw92_g, pbe_spin.py pw92_spin_correlation,
 // pw92_lda.py pw92_lsd_correlation)
 // ---------------------------------------------------------------------------

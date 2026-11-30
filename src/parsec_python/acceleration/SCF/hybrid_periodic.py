@@ -338,16 +338,19 @@ class DeviceBlochExchange(BlochExchange):
     # -- the exchange --------------------------------------------------------
 
     def exchange(self, sets, *, columns: str = "occupied", known=None):
-        return [
+        applications = [
             apply_device_bloch_exchange(
                 self._channel(orbital_set, index),
                 self.solvers,
                 self.devices,
                 columns=columns,
                 known=None if known is None else known[index],
+                little_group_budget=self.little_group_budget(),
             )
             for index, orbital_set in enumerate(sets)
         ]
+        self.note_little_groups(applications, known)
+        return applications
 
     def fock_operator(self, sets, applications, fraction: float) -> PeriodicFockOperator:
         channels = []

@@ -14,7 +14,10 @@ lives in :class:`BlochExchange`, the engine the loop asks for its pieces:
   under the grid operations of the space group and time reversal
   (``PARSEC_HYBRID_KPOINT_WEDGE``, :func:`hybrid_mesh_stars`: the other points
   of the mesh are the images of the wedge's factors, their grid points
-  permuted);
+  permuted); the mesh may be a generalized regular grid (``Kpoint_Method:
+  generalized``), found from its points (:func:`full_mesh_counts`,
+  :func:`uniform_grid_superlattice`) or from its wedge's stars, whose kernel is
+  that of its Born-von Karman superlattice;
 * ``V_x u`` sums over the full mesh, ``-k`` taking ``conj(u_k)``, with the pair
   potentials of the cell's exchange kernel by FFT
   (:func:`parsec_python.V_xc.bloch_exchange.apply_bloch_exchange`), and the
@@ -60,6 +63,7 @@ from ..V_xc.bloch_exchange import (
     mesh_stars,
     periodic_pair_solver,
 )
+from ..V_xc.bloch_little_groups import with_little_groups
 from ..V_xc.exact_exchange import exchange_occupation_threshold
 from .fock_diis import OccupiedBlock, window_occupation_floor
 
@@ -140,17 +144,134 @@ def mesh_counts(problem) -> tuple[int, int, int]:
     return uniform_mesh_counts(points @ np.linalg.inv(reciprocal_lattice(problem.periodic_cell.lattice_vectors)))
 
 
-def full_mesh_counts(k_points, partners, reciprocal) -> tuple[int, int, int]:
-    """The counts ``(N_1, N_2, N_3)`` of the uniform mesh whose time-reversal representatives are ``k_points``.
+def _extended_gcd(a: int, b: int) -> tuple[int, int, int]:
+    """``(g, x, y)`` with ``x a + y b = g = gcd(a, b)`` (``g >= 0``)."""
+
+    old_r, r, old_x, x, old_y, y = a, b, 1, 0, 0, 1
+    while r:
+        quotient = old_r // r
+        old_r, r = r, old_r - quotient * r
+        old_x, x = x, old_x - quotient * x
+        old_y, y = y, old_y - quotient * y
+    if old_r < 0:
+        old_r, old_x, old_y = -old_r, -old_x, -old_y
+    return old_r, old_x, old_y
+
+
+def _integer_lattice(vectors, size: int) -> list[list[int]]:
+    """Columns (lower triangular, exact integers): a basis of the lattice spanned by ``size Z^3`` and ``vectors``."""
+
+    basis = [[size if i == j else 0 for j in range(3)] for i in range(3)]
+    seen: set = set()
+    for vector in vectors:
+        v = [int(value) % size for value in vector]
+        key = tuple(v)
+        if key in seen or not any(v):
+            continue
+        seen.add(key)
+        for row in range(3):
+            if v[row] == 0:
+                continue
+            column = [basis[i][row] for i in range(3)]
+            a, b = column[row], v[row]
+            g, x, y = _extended_gcd(a, b)
+            # (column, v) -> (x column + y v, (a/g) v - (b/g) column): unimodular, v[row] becomes 0
+            new = [x * c + y * w for c, w in zip(column, v)]
+            v = [(a // g) * w - (b // g) * c for c, w in zip(column, v)]
+            for i in range(3):
+                basis[i][row] = new[i]
+        # keep the entries small: each column reduced by the later ones modulo their diagonals
+        for j in range(3):
+            for i in range(j + 1, 3):
+                diagonal = basis[i][i]
+                if diagonal:
+                    quotient = basis[i][j] // diagonal
+                    if quotient:
+                        for r in range(3):
+                            basis[r][j] -= quotient * basis[r][i]
+    return basis
+
+
+def uniform_grid_superlattice(fractions) -> np.ndarray | None:
+    """The superlattice of the generalized regular grid that the points ``fractions`` (reduced coordinates, rows) are,
+    or ``None``.
+
+    A generalized regular k-point grid (:mod:`parsec_python.Grid.generalized_kgrid`) is a coset ``k0 + K`` of a lattice
+    ``K = H^-T Z^3`` that holds the reciprocal lattice, its ``n = det H`` points the Bloch vectors of the Born-von
+    Karman superlattice ``H Z^3``; a Monkhorst-Pack mesh is ``H = diag(N)``.  The differences of the points generate
+    ``K`` (with ``Z^3``); the set is that grid where it has ``[K : Z^3]`` points, each once modulo ``Z^3``.  Returns
+    the Hermite normal form of ``H`` (columns in lattice coordinates)."""
+
+    from ..Grid.generalized_kgrid import hermite_normal_form
+
+    points = np.atleast_2d(np.asarray(fractions, dtype=np.float64))
+    count = points.shape[0]
+    scaled = (points - points[0]) * count
+    whole = np.rint(scaled)
+    if np.max(np.abs(scaled - whole)) > MESH_TOLERANCE * count:
+        return None
+    basis = np.asarray(_integer_lattice(whole.astype(np.int64), count), dtype=np.int64)
+    # K = basis Z^3 / n holds Z^3, so n basis^-1 is integer: H = (n basis^-1)^T
+    determinant = int(round(float(np.linalg.det(basis.astype(np.float64)))))
+    if determinant == 0:
+        return None
+    from ..Hartree.exchange_kernel import _integer_adjugate
+
+    numerator = count * _integer_adjugate(basis)
+    if np.any(numerator % determinant):
+        return None
+    superlattice = hermite_normal_form((numerator // determinant).T)
+    if abs(int(round(float(np.linalg.det(superlattice.astype(np.float64)))))) != count:
+        return None
+    # each point once modulo the reciprocal lattice: n (f - f0) distinct modulo n
+    if np.unique(np.mod(whole.astype(np.int64), count), axis=0).shape[0] != count:
+        return None
+    return superlattice
+
+
+def mesh_dimensions(mesh) -> tuple[int, int, int] | None:
+    """The counts of a mesh of :func:`full_mesh_counts`, ``None`` for the superlattice of a generalized grid."""
+
+    array = np.asarray(mesh)
+    if array.shape == (3, 3):
+        return None
+    return tuple(int(value) for value in mesh)
+
+
+def mesh_text(mesh) -> str:
+    """``N1xN2xN3``, or the generalized grid of a superlattice (its points and columns)."""
+
+    dimensions = mesh_dimensions(mesh)
+    if dimensions is not None:
+        return "x".join(str(n) for n in dimensions)
+    array = np.asarray(mesh, dtype=np.int64)
+    columns = "; ".join(" ".join(str(int(v)) for v in column) for column in array.T)
+    points = int(round(abs(float(np.linalg.det(array.astype(np.float64))))))
+    return f"(generalized grid of {points} points, superlattice {columns})"
+
+
+def full_mesh_counts(k_points, partners, reciprocal):
+    """The counts ``(N_1, N_2, N_3)`` of the uniform mesh whose time-reversal representatives are ``k_points``, or the
+    superlattice of the generalized regular grid they are (:func:`uniform_grid_superlattice`, a 3x3 integer array).
 
     The full mesh is ``k_points`` and the partners ``-k`` (``partners``),
     checked by :func:`uniform_mesh_counts` along the reciprocal vectors of
-    ``reciprocal`` (rows).
+    ``reciprocal`` (rows); a set that is no Cartesian product of per-axis meshes is a generalized grid where its
+    differences generate a lattice of as many classes (``Kpoint_Method: generalized``), refused otherwise.
     """
 
     points = np.atleast_2d(np.asarray(k_points, dtype=np.float64))
     full = np.vstack([points, -points[np.asarray(partners, dtype=bool)]])
-    return uniform_mesh_counts(full @ np.linalg.inv(np.asarray(reciprocal, dtype=np.float64)))
+    fractions = full @ np.linalg.inv(np.asarray(reciprocal, dtype=np.float64))
+    try:
+        return uniform_mesh_counts(fractions)
+    except NotImplementedError as error:
+        superlattice = uniform_grid_superlattice(fractions)
+        if superlattice is None:
+            raise NotImplementedError(
+                f"{error}; nor are they the points of a generalized regular grid (Kpoint_Method: generalized)"
+            ) from error
+        return superlattice
 
 
 def periodic_pair_potentials(system, definition, k_mesh=None) -> PeriodicPairPotentials:
@@ -327,6 +448,14 @@ def hybrid_mesh_stars(system, k_points, k_weights, box: GridBox) -> MeshStars | 
     if not getattr(problem, "hybrid_kpoint_wedge", False):
         return None
     symmetry = getattr(system, "density_symmetry", None)
+    generalized = getattr(problem, "kpoint_superlattice", None)
+    if generalized is not None and symmetry is not None and getattr(symmetry, "images", None) is not None:
+        # the wedge of a generalized regular grid (Kpoint_Method: generalized): the grid's points by their labels
+        superlattice, bits = generalized
+        return mesh_stars(
+            k_points, k_weights, None, bits, box.reciprocal, symmetry, usable=_stencil_exact(system, symmetry),
+            superlattice=np.asarray(superlattice, dtype=np.int64).reshape(3, 3),
+        )
     dimensions = getattr(problem, "monkhorst_pack_dimensions", None)
     shift = getattr(problem, "monkhorst_pack_shift", None)
     if symmetry is None or getattr(symmetry, "images", None) is None or dimensions is None or shift is None:
@@ -337,9 +466,12 @@ def hybrid_mesh_stars(system, k_points, k_weights, box: GridBox) -> MeshStars | 
     # the images take only the operations that keep the finite-difference operators of the grid, as the wedge does
     # (Grid.kpoints.hybrid_wedge_operations; the density average of the Fortran-derived routines keeps the whole
     # space group, which on an oblique grid holds others)
-    return mesh_stars(
-        k_points, k_weights, dimensions, shift, box.reciprocal, symmetry, usable=_stencil_exact(system, symmetry)
-    )
+    usable = _stencil_exact(system, symmetry)
+    stars = mesh_stars(k_points, k_weights, dimensions, shift, box.reciprocal, symmetry, usable=usable)
+    # the little groups of the targets (PARSEC_HYBRID_LITTLE_GROUPS, V_xc.bloch_little_groups), made by the first build
+    # that may take them; a wedge of other stars than these (a generalized regular grid, returned before this point)
+    # takes no little groups: every source of its mesh, as off
+    return with_little_groups(stars, k_points, box.reciprocal, symmetry, usable=usable, shape=box.shape)
 
 
 def _stencil_exact(system, symmetry) -> list[bool]:
@@ -441,10 +573,9 @@ def hybrid_wedge_plan(system, deferred, pair_points, reciprocal, *, complete: bo
         else periodic_grid_symmetry(system.grid, deferred.density_group)
     )
     wedge_system = replace(system, input=wedge_input, density_symmetry=symmetry)
-    found = mesh_stars(
-        k_points, k_weights, deferred.dimensions, deferred.shift, reciprocal, symmetry,
-        usable=_stencil_exact(wedge_system, symmetry),
-    )
+    usable = _stencil_exact(wedge_system, symmetry)
+    found = mesh_stars(k_points, k_weights, deferred.dimensions, deferred.shift, reciprocal, symmetry, usable=usable)
+    found = with_little_groups(found, k_points, reciprocal, symmetry, usable=usable, shape=GridBox(system.grid).shape)
     return WedgePlan(indices, k_points, k_weights, int(deferred.group.order), wedge_system, found)
 
 
@@ -658,11 +789,16 @@ class BlochExchange:
             self.stars,
         )
         # The counts of the full mesh the exchange sums over (the kernel's k_mesh), from the k-points themselves.
-        self.mesh = (
-            full_mesh_counts(self.k_points, probe.partners, self.box.reciprocal)
-            if self.stars is None
-            else tuple(int(value) for value in system.input.monkhorst_pack_dimensions)
-        )
+        generalized = getattr(system.input, "kpoint_superlattice", None)
+        if self.stars is None:
+            self.mesh = full_mesh_counts(self.k_points, probe.partners, self.box.reciprocal)
+        elif generalized is not None:
+            # the wedge of a generalized grid: the kernel of the superlattice of every point its images reach (in the
+            # coordinates of the box; a Cartesian product of per-axis meshes is the mesh of its counts)
+            labels = np.asarray([source[3] for source in self.stars.sources], dtype=np.float64)
+            self.mesh = full_mesh_counts(labels, np.zeros(labels.shape[0], dtype=bool), self.box.reciprocal)
+        else:
+            self.mesh = tuple(int(value) for value in system.input.monkhorst_pack_dimensions)
         self.potentials = (
             periodic_pair_potentials(system, definition, k_mesh=self.mesh) if potentials is None else potentials
         )
@@ -673,6 +809,13 @@ class BlochExchange:
         self.any_size_sectors = any_size_key is not None
         self.description = self._describe()
         self.batch_size = int(system.input.scf.exact_exchange.batch_size)
+        # the budget of the little groups (PARSEC_HYBRID_LITTLE_GROUPS): the Fock loop's tolerance of the unscaled
+        # exchange energy, and |E_x| of the last build of the occupied states
+        fraction = float(getattr(definition, "fraction", 0.0) or 0.0)
+        self._little_tolerance = (
+            float(system.input.scf.exact_exchange.tolerance) / fraction if fraction > 0.0 else None
+        )
+        self._little_exchange = None
         self.spin_polarized = bool(system.input.scf.spin_polarized)
         # The Bloch-phase projectors of the k-points of this structure, kept for every SCF loop.
         self.projector_cache: dict = {}
@@ -698,10 +841,77 @@ class BlochExchange:
             if getattr(self, "any_size_sectors", False)
             else ""
         )
+        if self.stars is not None and getattr(self.stars, "little_groups", None) is not None:
+            # (the plan is made by the first build that may take it: the builds' notes give what it saves)
+            sectors += (
+                "; the q sums over the extended irreducible zones of the little groups of the k-points where a build's "
+                "orbitals and tolerance allow (PARSEC_HYBRID_LITTLE_GROUPS)"
+            )
         return (
             f"{self.potentials.description}; {self.k_points.shape[0]} k-points of the {reduction} "
-            f"{'x'.join(str(n) for n in self.mesh)}{sectors}"
+            f"{mesh_text(self.mesh)}{sectors}"
         )
+
+    # -- PARSEC_HYBRID_LITTLE_GROUPS -------------------------------------------
+
+    def little_group_budget(self):
+        """``(tolerance, |E_x|)`` of the next build's little groups, ``None`` without a plan or a tolerance."""
+
+        if self.stars is None or getattr(self.stars, "little_groups", None) is None:
+            return None
+        tolerance = getattr(self, "_little_tolerance", None)
+        return None if tolerance is None else (tolerance, getattr(self, "_little_exchange", None))
+
+    def note_little_groups(self, applications, known=None) -> None:
+        """Count what the little groups of the builds ``applications`` did (their ``little_groups`` records) and keep
+        ``|E_x|`` of a build of the occupied states for the budget of the next."""
+
+        if known is None:
+            energies = [float(getattr(application, "energy", float("nan"))) for application in applications]
+            if energies and all(np.isfinite(value) for value in energies):
+                self._little_exchange = abs(sum(energies))
+        notes = self.__dict__.setdefault("_little_group_notes", {})
+        for application in applications:
+            record = getattr(application, "little_groups", None)
+            if record is None:
+                continue
+            used, count, leakage, invariance = record[:4]
+            key = f"little groups at {used} of {count} k-point(s)" if used else "little groups declined"
+            if len(record) > 4 and record[4]:
+                # (a build whose groups would not fit the devices: every source)
+                key = f"little groups declined ({record[4]})"
+            held = notes.get(key, (0, 0.0, 0.0))
+            notes[key] = (held[0] + 1, max(held[1], float(leakage)), max(held[2], float(invariance)))
+
+    def take_exchange_paths(self):
+        """The counts of :meth:`note_little_groups` since the last call (the record of each outer iteration names
+        them), ``None`` for a wedge without little groups or the time-reversal pairs (the description names the
+        builds, as before)."""
+
+        if self.stars is None or getattr(self.stars, "little_groups", None) is None:
+            return None
+        from collections import Counter
+
+        found = Counter()
+        for key, (builds, leakage, invariance) in self.__dict__.pop("_little_group_notes", {}).items():
+            found[(key, leakage, invariance)] += builds
+        return found
+
+    def describe_exchange(self, paths) -> str:
+        """The description with what the little groups of the builds ``paths`` did."""
+
+        if not paths:
+            return self.description
+        merged: dict = {}
+        for (key, leakage, invariance), builds in paths.items():
+            held = merged.get(key, (0, 0.0, 0.0))
+            merged[key] = (held[0] + builds, max(held[1], leakage), max(held[2], invariance))
+        parts = [
+            f"{key} in {builds} build(s), leakage of the orbitals up to {leakage:.1e}, of the density matrices "
+            f"{invariance:.1e}"
+            for key, (builds, leakage, invariance) in sorted(merged.items())
+        ]
+        return f"{self.description}; " + "; ".join(parts)
 
     # -- PARSEC_HYBRID_KPOINT_WEDGE=auto ---------------------------------------
 
@@ -759,9 +969,9 @@ class BlochExchange:
                 note("pairs", 0, int(deferred.group.order))
             return system, start
         try:
-            if tuple(int(value) for value in deferred.dimensions) != tuple(int(value) for value in self.mesh):
+            if tuple(int(value) for value in deferred.dimensions) != mesh_dimensions(self.mesh):
                 raise NotImplementedError(
-                    f"the pairs make up the {'x'.join(str(n) for n in self.mesh)} mesh, not the wedge's"
+                    f"the pairs make up the {mesh_text(self.mesh)} mesh, not the wedge's"
                 )
             plan = hybrid_wedge_plan(system, deferred, self.k_points, self.box.reciprocal)
         except NotImplementedError as error:
@@ -785,9 +995,9 @@ class BlochExchange:
         carried = [getattr(orbital_set, "stars", None) for orbital_set in sets]
         if deferred is None or self.stars is not None or not sets or any(stars is None for stars in carried):
             return system
-        if tuple(int(value) for value in deferred.dimensions) != tuple(int(value) for value in self.mesh):
+        if tuple(int(value) for value in deferred.dimensions) != mesh_dimensions(self.mesh):
             raise ValueError(
-                f"the pairs make up the {'x'.join(str(n) for n in self.mesh)} mesh, not the wedge's of the structure "
+                f"the pairs make up the {mesh_text(self.mesh)} mesh, not the wedge's of the structure "
                 "before"
             )
         plan = hybrid_wedge_plan(system, deferred, self.k_points, self.box.reciprocal)
@@ -841,8 +1051,14 @@ class BlochExchange:
             instability = fock_loop_diagnostics(tuple(records), [])["instability"]
         taken = getattr(self, "_wedge_taken", None)
         stars = getattr(self, "stars", None)
-        mesh = tuple(int(value) for value in (getattr(self, "mesh", None) or ()))
-        mesh_points = int(np.prod(mesh)) if mesh else 0
+        mesh = getattr(self, "mesh", None)
+        if mesh is None:
+            mesh_points = 0
+        elif mesh_dimensions(mesh) is None:
+            # the superlattice of a generalized grid: its points
+            mesh_points = int(round(abs(float(np.linalg.det(np.asarray(mesh, dtype=np.float64))))))
+        else:
+            mesh_points = int(np.prod(mesh_dimensions(mesh))) if len(mesh_dimensions(mesh)) else 0
         points = int(self.k_points.shape[0])
         if taken is not None:
             how, pairs, mesh_points, operations = taken
@@ -1010,16 +1226,19 @@ class BlochExchange:
         return sets
 
     def exchange(self, sets, *, columns: str = "occupied", known=None):
-        return [
+        applications = [
             apply_bloch_exchange(
                 orbital_set,
                 self.potentials,
                 columns=columns,
                 known=None if known is None else known[index],
                 batch_size=self.batch_size,
+                little_group_budget=self.little_group_budget(),
             )
             for index, orbital_set in enumerate(sets)
         ]
+        self.note_little_groups(applications, known)
+        return applications
 
     def fock_operator(self, sets, applications, fraction: float) -> PeriodicFockOperator:
         channels = []
@@ -1256,12 +1475,14 @@ def _any_size_key() -> str | None:
 def _check_kpoint_hybrid_switches() -> None:
     """Read the switches that only the k-point loops of a hybrid read (``PARSEC_KPOINT_SECTOR_LEVELS``,
     ``PARSEC_KPOINT_SECTOR_GUARD_FOCK``, ``PARSEC_HYBRID_KPOINT_SECTORS``, ``PARSEC_HYBRID_IMAGE_PAIRS``,
-    ``PARSEC_HYBRID_WEDGE_SECTOR_STATES``, ``PARSEC_HYBRID_WEDGE_LEVELS``; ``PARSEC_HYBRID_KPOINT_WEDGE`` and
+    ``PARSEC_HYBRID_WEDGE_SECTOR_STATES``, ``PARSEC_HYBRID_WEDGE_LEVELS``, ``PARSEC_HYBRID_LITTLE_GROUPS``;
+    ``PARSEC_HYBRID_KPOINT_WEDGE`` and
     ``PARSEC_HYBRID_KPOINT_FORCE_WEDGE``, which the input reader reads for a bulk cell with a Monkhorst-Pack mesh only)
     before its first loop, so that a bad value is an error before any SCF."""
 
     from ..Grid.kpoints import hybrid_kpoint_force_wedge_setting, hybrid_kpoint_wedge_setting
     from ..V_xc.bloch_exchange import image_pairs_setting
+    from ..V_xc.bloch_little_groups import little_groups_setting
     from .wedge_levels import wedge_levels_setting
 
     hybrid_kpoint_wedge_setting()
@@ -1269,6 +1490,7 @@ def _check_kpoint_hybrid_switches() -> None:
     image_pairs_setting()
     wedge_sector_states_setting()
     wedge_levels_setting()
+    little_groups_setting()
     try:
         from ..acceleration.SCF.kpoint_sectors import (
             hybrid_kpoint_sectors_setting,
@@ -1437,6 +1659,9 @@ __all__ = [
     "hybrid_force_system",
     "bloch_warm_start",
     "full_mesh_counts",
+    "mesh_dimensions",
+    "mesh_text",
+    "uniform_grid_superlattice",
     "hybrid_mesh_stars",
     "result_stars",
     "result_wedge",

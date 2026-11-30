@@ -348,7 +348,8 @@ class KeywordTests(_Inputs):
     def test_keywords_and_units(self) -> None:
         mixing = parse_parsec_input(self.write(_BULK.format(extra=""))).problem.mixing
         self.assertEqual(mixing.preconditioner, "none")
-        self.assertEqual(mixing, MixingSettings())
+        # (auto of a bulk cell: the class rule of Mixer/metal_class.py, test_metal_class)
+        self.assertEqual(mixing, MixingSettings(class_rule="bulk_metal"))
         mixing = parse_parsec_input(
             self.write(_BULK.format(extra="Mixing_Preconditioner: Kerker\nKerker_Wavevector: 1.0 ang^-1"))
         ).problem.mixing
@@ -362,7 +363,7 @@ class KeywordTests(_Inputs):
 
     def test_auto_and_inert_keywords(self) -> None:
         translation = parse_parsec_input(self.write(_BULK.format(extra="Mixing_Preconditioner: auto\nKerker_Wavevector: 2")))
-        self.assertEqual(translation.problem.mixing, MixingSettings())
+        self.assertEqual(translation.problem.mixing, MixingSettings(class_rule="bulk_metal"))
         self.assertTrue(any(w.startswith("Kerker_Wavevector has no effect") for w in translation.warnings))
         translation = parse_parsec_input(self.write(_CLUSTER.format(extra="Mixing_Preconditioner: auto")))
         self.assertEqual(translation.problem.mixing.preconditioner, "none")

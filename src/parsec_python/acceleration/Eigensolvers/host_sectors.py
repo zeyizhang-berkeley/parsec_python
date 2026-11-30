@@ -65,27 +65,86 @@ from .symmetry import (
 from .sector_growth import sector_warm_growth_setting, warm_growth_host_setting
 
 CPU_SECTORS_SWITCH = "PARSEC_CPU_SECTORS"
+#: The terms of the loop the host sectors carry since 2026-11-29, each under a switch of its own (``auto`` takes the
+#: sectors, ``off`` keeps the full grid of before): LDA+U and the orbital term of a meta-GGA
+#: (``Hamiltonian/host_sector_terms.py``).
+CPU_LDAU_SECTORS_SWITCH = "PARSEC_CPU_LDAU_SECTORS"
+CPU_META_GGA_SECTORS_SWITCH = "PARSEC_CPU_META_GGA_SECTORS"
+#: The self-consistent hybrid of a cluster on a CPU backend: the accelerated driver with the exchange on the host
+#: (``SCF/host_hybrid.py``) under ``auto``, the reference solver under ``off``.
+CPU_HYBRID_SECTORS_SWITCH = "PARSEC_CPU_HYBRID_SECTORS"
+#: The reflection-parity classes of the pair densities of that Fock loop (``SCF/host_hybrid.ParityPairPoisson``).
+CPU_EXCHANGE_PARITY_SWITCH = "PARSEC_CPU_EXCHANGE_PARITY"
+
+
+def _auto_or_off(name: str) -> str:
+    value = os.environ.get(name, "auto").strip().lower() or "auto"
+    if value not in {"auto", "off"}:
+        raise ValueError(f"{name} must be auto or off, not {value!r}")
+    return value
 
 
 def cpu_sectors_setting() -> str:
-    """``PARSEC_CPU_SECTORS``: ``auto`` (default) or ``off``; another value is an error."""
+    """``PARSEC_CPU_SECTORS``: ``auto`` (default) or ``off``; another value is an error (and so is one of the switches
+    of the terms the sectors carry, read with it)."""
 
-    value = os.environ.get(CPU_SECTORS_SWITCH, "auto").strip().lower() or "auto"
-    if value not in {"auto", "off"}:
-        raise ValueError(f"{CPU_SECTORS_SWITCH} must be auto or off, not {value!r}")
+    value = _auto_or_off(CPU_SECTORS_SWITCH)
     sector_blas_threads_setting()  # (and the BLAS threads of the sector solves, checked with it)
+    cpu_ldau_sectors_setting()
+    cpu_meta_gga_sectors_setting()
+    cpu_hybrid_sectors_setting()
+    cpu_exchange_parity_setting()
     return value
+
+
+def cpu_ldau_sectors_setting() -> str:
+    """``PARSEC_CPU_LDAU_SECTORS``: ``auto`` (default) solves an LDA+U run on a CPU backend in the sectors, the term
+    of each sector its reduced projectors and the potential matrices of the loop
+    (:class:`..Hamiltonian.host_sector_terms.HostSectorHubbard`); ``off`` keeps the full grid, as before."""
+
+    return _auto_or_off(CPU_LDAU_SECTORS_SWITCH)
+
+
+def cpu_hybrid_sectors_setting() -> str:
+    """``PARSEC_CPU_HYBRID_SECTORS``: ``auto`` (default) runs the self-consistent hybrid of a cluster on a CPU backend
+    in one process on the accelerated driver, in the host sectors where the run takes them and on its full grid
+    otherwise, with the exchange of the reference path on the host (``SCF/host_hybrid.py``); ``off`` sends it to the
+    reference solver, as before.  The hybrid of a periodic cell keeps the reference solver under either value: in the
+    weighted sectors of a cell with translations (Si8, Si64 at Gamma) its Fock loop did not converge, and a cell was not
+    faster than the reference solver on the host (C8 PBE0 at h = 0.28 bohr 78.5 against 18.0 s)."""
+
+    return _auto_or_off(CPU_HYBRID_SECTORS_SWITCH)
+
+
+def cpu_exchange_parity_setting() -> str:
+    """``PARSEC_CPU_EXCHANGE_PARITY``: ``auto`` (default) solves the pair densities of the host Fock loop of a cluster
+    on a CPU backend in the reflection-parity classes of the Kronecker solver (``SCF/host_hybrid.ParityPairPoisson``);
+    ``off`` solves every pair on the whole box, as the reference loop does."""
+
+    return _auto_or_off(CPU_EXCHANGE_PARITY_SWITCH)
+
+
+def cpu_meta_gga_sectors_setting() -> str:
+    """``PARSEC_CPU_META_GGA_SECTORS``: ``auto`` (default) solves a meta-GGA on a CPU backend in the sectors, with the
+    derivatives between them of the GPU route on the host (:class:`..Hamiltonian.host_sector_terms.HostSectorMetaGGA`);
+    ``off`` keeps the full grid, as before."""
+
+    return _auto_or_off(CPU_META_GGA_SECTORS_SWITCH)
 
 
 def host_sector_refusal(problem, *, mpi_context=None) -> str | None:
     """Why a run on a CPU backend keeps its orbitals on the full grid, or ``None`` where it takes the sectors.
 
-    The host sector operators carry the kinetic, local and nonlocal terms of the Hamiltonian.  A term the loop
-    adds to the bound full-grid Hamiltonian (LDA+U, the kinetic potential of a meta-GGA, the exchange of a hybrid,
-    the kinetic terms of an embedding) stays on the full grid, and so do the ranks of an MPI run.  A cluster and a
-    cell that the route of the sectors of the driver takes (a cell at the Gamma point; its other conditions are
-    those of the GPU route) are solved in them.  Read on every input of the driver, so that a value of the switch
-    it does not know stops the run at preparation.
+    The host sector operators carry the kinetic, local and nonlocal terms of the Hamiltonian, and since 2026-11-29
+    the LDA+U term, the orbital term of a meta-GGA (``Hamiltonian/host_sector_terms.py``) and the exchange of the
+    hybrid of a cluster (``SCF/host_hybrid.py``) under their switches (:func:`cpu_ldau_sectors_setting`,
+    :func:`cpu_meta_gga_sectors_setting`, :func:`cpu_hybrid_sectors_setting`; ``off``: the full grid, as before).  A
+    term the loop adds to the bound full-grid Hamiltonian that they do not carry (the kinetic terms of an embedding,
+    LDA+U with a meta-GGA or a hybrid, the hybrid of a cell) stays on the full grid, and so do the ranks of an MPI
+    run.
+    A cluster and a cell that the route of the sectors of the driver takes (a cell at the Gamma point; its other
+    conditions are those of the GPU route) are solved in them.  Read on every input of the driver, so that a value of
+    the switch it does not know stops the run at preparation.
     """
 
     if cpu_sectors_setting() == "off":
@@ -94,10 +153,20 @@ def host_sector_refusal(problem, *, mpi_context=None) -> str | None:
         return "the ranks of an MPI run (the sectors of the CPU backends are those of one process)"
     scf = getattr(problem, "scf", None)
     species = getattr(problem, "pseudopotentials", {}) or {}
+    hubbard = any(getattr(item, "has_hubbard", False) for item in species.values())
+    meta_gga = bool(getattr(scf, "is_meta_gga", False))
+    hybrid = bool(getattr(scf, "is_hybrid", False))
     for condition, reason in (
-        (any(getattr(item, "has_hubbard", False) for item in species.values()), "LDA+U"),
-        (bool(getattr(scf, "is_meta_gga", False)), "a meta-GGA"),
-        (bool(getattr(scf, "is_hybrid", False)), "a hybrid functional"),
+        (hubbard and cpu_ldau_sectors_setting() == "off", f"LDA+U under {CPU_LDAU_SECTORS_SWITCH}=off"),
+        (meta_gga and cpu_meta_gga_sectors_setting() == "off", f"a meta-GGA under {CPU_META_GGA_SECTORS_SWITCH}=off"),
+        (hybrid and cpu_hybrid_sectors_setting() == "off", f"a hybrid functional under {CPU_HYBRID_SECTORS_SWITCH}=off"),
+    ):
+        if condition:
+            return reason
+    for condition, reason in (
+        (hubbard and meta_gga, "LDA+U with a meta-GGA"),
+        (hybrid and hubbard, "a hybrid functional with LDA+U"),
+        (hybrid and getattr(problem, "periodic_cell", None) is not None, "a hybrid functional of a periodic cell"),
         (getattr(problem, "embedding", None) is not None, "an embedding (FDET)"),
         (
             bool(getattr(scf, "self_consistent_spin_orbit", False)) or bool(getattr(scf, "noncollinear", False)),
@@ -377,16 +446,64 @@ class HostSectorResult:
         return self.vectors
 
 
+#: The names of the terms a sector holds beside its backend, in the order they are added to a product
+#: (:meth:`HostSymmetrySCFEigensolver.bind_sector_term`, ``Hamiltonian/host_sector_terms.py``).
+SECTOR_TERM_NAMES = ("hubbard", "kinetic", "exchange")
+
+
+def _backend_operator(backend) -> LinearOperator:
+    return LinearOperator(
+        backend.shape, matvec=backend.apply, matmat=backend.apply, rmatvec=backend.apply, dtype=np.float64
+    )
+
+
+def _sector_operator(backend, terms) -> LinearOperator:
+    """The operator of a sector with its bound ``terms``: ``backend x + sum_t t x`` (each term in turn, as the CPU full
+    grid adds its host terms to the bound backend, ``SCF/single_point.py``).  A term with a Gershgorin bound of its
+    eigenvalues (``spectral_margin``, the orbital term of a meta-GGA) gives the operator that margin and the operator
+    without it (``without_orbital_term``), which the reference bounds read
+    (:func:`parsec_python.Eigensolvers.spectral_bounds.orbital_term_margin`), as on the devices, and the row sums of
+    that bound (``spectral_start_vector``), the start of the targeted Lanczos bound where the policy reads one."""
+
+    def apply(vectors):
+        block = np.asarray(vectors, dtype=np.float64)
+        result = backend.apply(block)
+        for term in terms:
+            result = result + term.apply(block)
+        return result
+
+    operator = LinearOperator(backend.shape, matvec=apply, matmat=apply, rmatvec=apply, dtype=np.float64)
+    margin = sum(float(getattr(term, "spectral_margin", 0.0) or 0.0) for term in terms)
+    if margin > 0.0:
+        bare = [term for term in terms if not float(getattr(term, "spectral_margin", 0.0) or 0.0) > 0.0]
+        operator.spectral_margin = float(margin)
+        operator.without_orbital_term = lambda: _sector_operator(backend, bare) if bare else _backend_operator(backend)
+        # the row sums of the terms' Gershgorin bounds: the start vector of the targeted Lanczos bound
+        # (PARSEC_META_GGA_FILTER_BOUND=targeted reads spectral_start_vector where the operator has one)
+        starts = [
+            np.asarray(start, dtype=np.float64)
+            for start in (getattr(term, "spectral_start_vector", None) for term in terms)
+            if start is not None
+        ]
+        if starts:
+            operator.spectral_start_vector = starts[0] if len(starts) == 1 else np.sum(starts, axis=0)
+    return operator
+
+
 class HostSectorSolver:
     """The persistent reference eigensolver of one sector on its host Hamiltonian.
 
     ``solve`` is :func:`~parsec_python.Eigensolvers.eigval.solve_eigval` with the saved state of the last call,
     the policy of the CPU full grid: the selected first solver, then one SUBSPACE pass per call.  The interface is
-    the part of :class:`.eigval.CuPyEigvalSolver` that the sector eigensolver uses.
+    the part of :class:`.eigval.CuPyEigvalSolver` that the sector eigensolver uses.  ``terms`` (shared with the
+    sector eigensolver and the other spin channel's solver of the sector): the terms of the loop bound to the
+    sector beside its backend (LDA+U, the orbital term of a meta-GGA, the exchange of a hybrid,
+    :data:`SECTOR_TERM_NAMES`), each with ``apply``; none, the backend alone, as before.
     """
 
-    def __init__(self, backend: HamiltonianBackend) -> None:
+    def __init__(self, backend: HamiltonianBackend, terms: dict | None = None) -> None:
         self.backend = backend
+        self.terms = {} if terms is None else terms
         self.settings = EigvalSettings(safety_buffer=0)
         self._state: EigvalState | None = None
         self.growth_record = dict(saved=0, no_room=0, failed=0, other_rank=0)
@@ -457,9 +574,8 @@ class HostSectorSolver:
 
     def _operator(self) -> LinearOperator:
         backend = self.backend
-        return LinearOperator(
-            backend.shape, matvec=backend.apply, matmat=backend.apply, rmatvec=backend.apply, dtype=np.float64
-        )
+        terms = [self.terms[name] for name in SECTOR_TERM_NAMES if self.terms.get(name) is not None]
+        return _sector_operator(backend, terms) if terms else _backend_operator(backend)
 
     def solve(self, requested_states: int, *, settings: EigvalSettings | None = None, spectral_bound=None):
         if settings is not None:
@@ -713,6 +829,9 @@ class HostSymmetrySCFEigensolver(CuPySymmetrySCFEigensolver):
             values.setflags(write=False)
             scales.append(values)
         self._sector_scales = tuple(scales)
+        # the terms of the loop bound to each sector beside its backend (bind_sector_term), shared by the solvers of
+        # both spin channels of the sector
+        self._sector_terms = tuple({} for _ in range(count))
         for index in range(count):
             backend = backend_factory(laplacians[index], nonlocals[index])
             self._operators.append(backend)
@@ -728,7 +847,26 @@ class HostSymmetrySCFEigensolver(CuPySymmetrySCFEigensolver):
     # ----- what the GPU route asks of its devices --------------------------------------------------------------
 
     def _new_sector_solver(self, representation: int) -> HostSectorSolver:
-        return HostSectorSolver(self._operators[representation])
+        return HostSectorSolver(self._operators[representation], self._sector_terms[representation])
+
+    def bind_sector_term(self, name: str, representation: int, term) -> None:
+        """Bind ``term`` (an object with ``apply``; ``None`` removes it) as the term ``name`` of
+        :data:`SECTOR_TERM_NAMES` of sector ``representation``: every later solve of the sector, in either spin
+        channel, applies it beside the backend.  The loop binds the terms of a channel before it solves that
+        channel, as on the devices (``SCF/single_point.py``, ``hamiltonian``)."""
+
+        if name not in SECTOR_TERM_NAMES:
+            raise ValueError(f"a sector term is one of {', '.join(SECTOR_TERM_NAMES)}, not {name!r}")
+        terms = self._sector_terms[int(representation)]
+        if term is None:
+            terms.pop(name, None)
+        else:
+            terms[name] = term
+
+    def sector_term(self, name: str, representation: int):
+        """The term ``name`` bound to sector ``representation`` (``None``: none)."""
+
+        return self._sector_terms[int(representation)].get(name)
 
     def _configure_large_problem_allocator(self, counts) -> None:
         return None

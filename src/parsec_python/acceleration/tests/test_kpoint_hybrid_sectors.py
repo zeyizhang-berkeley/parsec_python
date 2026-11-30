@@ -87,7 +87,8 @@ class SwitchTests(unittest.TestCase):
         from parsec_python.SCF import hybrid_periodic
 
         problem = _silicon()
-        for name in ("PARSEC_KPOINT_SECTOR_LEVELS", "PARSEC_KPOINT_SECTOR_GUARD_FOCK", "PARSEC_HYBRID_KPOINT_WEDGE"):
+        for name in ("PARSEC_KPOINT_SECTOR_LEVELS", "PARSEC_KPOINT_SECTOR_GUARD_FOCK", "PARSEC_HYBRID_KPOINT_WEDGE",
+                     "PARSEC_HYBRID_LITTLE_GROUPS"):
             with self.subTest(name=name), mock.patch.object(hybrid_periodic, "BlochExchange") as engine:
                 with self.assertRaises(ValueError):
                     _run(problem, np.zeros((1, 3)), np.ones(1), {name: "yes"})

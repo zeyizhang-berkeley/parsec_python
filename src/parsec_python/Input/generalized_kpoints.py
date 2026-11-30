@@ -8,10 +8,11 @@ The input gives the distance instead of the counts of a Monkhorst-Pack grid::
 
 and the run takes the grid with the fewest irreducible points among those whose superlattice keeps the point group
 of the run and reaches that distance (:func:`parsec_python.Grid.generalized_kgrid.search_generalized_grid`), or, on
-the routes that run the whole grid (molecular dynamics and manual movements, spinors, slabs and wires,
-``Create_DOS``, ``Output_GW``, forces under ``PARSEC_GENERALIZED_FORCE_WEDGE=off``), the grid of the fewest points
-(of the fewest time-reversal pairs where the forces of the default routines run those).  The grid follows the symmetry of the structure; the note in parsec.out gives the blocks that
-take it again whatever the structure::
+the routes that run the whole grid (molecular dynamics and manual movements, spinors, the slabs and wires outside
+``PARSEC_GENERALIZED_CONFINED_WEDGE``, ``Create_DOS``, ``Output_GW``, forces under
+``PARSEC_GENERALIZED_FORCE_WEDGE=off``), the grid of the fewest points (of the fewest time-reversal pairs where the
+forces of the default routines or a hybrid functional run those).  The grid follows the symmetry of the structure;
+the note in parsec.out gives the blocks that take it again whatever the structure::
 
     Kpoint_Method: generalized
     begin Kpoint_Superlattice             # the superlattice vectors in lattice coordinates, one per row
@@ -44,11 +45,20 @@ k-point drivers as a list of points with weights, the machinery of a ``Kpoint_Li
   Fortran-derived routines the subgroup of their space group that keeps those of their general grid of an oblique
   cell); ``Move_Flag`` keeps fixed and movable atoms apart on the default routines, and on the Fortran-derived
   routines a group that exchanges them, or a density average they refuse, keeps the whole grid;
-* molecular dynamics and ``manual`` movements, spin-orbit coupling and non-collinear magnetism, slabs and wires,
-  ``Create_DOS`` and ``Output_GW`` (and the forces under ``PARSEC_GENERALIZED_FORCE_WEDGE=off``) run every point of
-  the grid with equal weights, as a written-out mesh (forces and moving atoms of scalar or collinear-spin orbitals of
-  a bulk cell on the default routines as its time-reversal pairs);
-* a hybrid functional is refused: its exchange needs a Monkhorst-Pack mesh.
+* a single point of scalar or collinear-spin orbitals of a slab or wire on the Fortran-derived routines with a native
+  LDA or GGA (``PARSEC_GENERALIZED_CONFINED_WEDGE=auto``, :func:`generalized_confined_wedge_setting`) takes the grid
+  of the fewest points, as before, and runs, of a slab, its irreducible points under the operations of the wedge of
+  ``PARSEC_SLAB_MESH_SYMMETRY`` with the density averaged over them where they stand for the whole grid
+  (:func:`imaged_wedge_sampling`), else, as a wire, its time-reversal pairs, each point at the image the whole grid
+  takes;
+* a hybrid functional runs the time-reversal pairs of the whole grid (one image per point, the set closed under
+  ``k -> -k``): its exchange sums over every point of the grid with the kernel of the Born-von Karman cell of the
+  superlattice (:func:`parsec_python.SCF.hybrid_periodic.full_mesh_counts`,
+  :class:`parsec_python.Hartree.exchange_kernel.PeriodicExchangeKernel`);
+* molecular dynamics and ``manual`` movements, spin-orbit coupling and non-collinear magnetism, the other slabs and
+  wires, ``Create_DOS`` and ``Output_GW`` (and the forces under ``PARSEC_GENERALIZED_FORCE_WEDGE=off``) run every
+  point of the grid with equal weights, as a written-out mesh (forces and moving atoms of scalar or collinear-spin
+  orbitals of a bulk cell on the default routines as its time-reversal pairs).
 
 The points are the shortest images of the grid's points (the first Brillouin zone); on an oblique cell of the
 default routines a point of the zone boundary runs as all its shortest images with equal shares of its weight, as
@@ -339,6 +349,168 @@ def default_routines_group(atoms, periodic_cell, grid, *, stencil_exact: bool):
     return group if group.order > 1 else None
 
 
+_CONFINED_WEDGE_SWITCH = "PARSEC_GENERALIZED_CONFINED_WEDGE"
+
+
+def generalized_confined_wedge_setting() -> str:
+    """``PARSEC_GENERALIZED_CONFINED_WEDGE``: the points a single point of a slab or wire takes from its grid.
+
+    ``auto`` (the default): a single point of scalar or collinear-spin orbitals of a slab or wire on the
+    Fortran-derived routines, with a native LDA or GGA (no meta-GGA, libxc functional, hybrid, LDA+U or
+    Tkatchenko-Scheffler correction), without forces, moving atoms, ``bandstruc``, ``nscf_kpoints``, ``Create_DOS``,
+    ``Output_GW`` or ``Polarizability``: a slab takes the operations ``PARSEC_SLAB_MESH_SYMMETRY`` gives the wedge of
+    a Monkhorst-Pack mesh of a slab (``auto``: the signed permutations of the lattice directions among those of its
+    group that keep the slab grid; ``full``: all of those; ``off``: none, :func:`confined_groups`).  The grid is that
+    of ``off`` (the fewest points), and the run takes its irreducible points under those operations and time reversal
+    where every point of the whole grid (the shortest image of each class, the set closed under ``k -> -k``) is an
+    exact image ``+-G k`` of its representative, not one modulo a reciprocal vector, which the finite-difference Bloch
+    operator does not treat alike (the test of the Monkhorst-Pack wedge of ``PARSEC_SLAB_MESH_SYMMETRY=auto``;
+    :func:`parsec_python.Grid.generalized_kgrid.exact_representatives`), with the density averaged over the
+    operations, else its time-reversal pairs without an average (each point at the image the whole grid takes); the
+    pairs are exact (``H_-k = conj(H_k)``), the wedge has the levels of the whole grid, and at a point of the zone
+    boundary with several shortest images its average holds images as short as the whole grid's that differ from it by
+    a reciprocal vector.  A wire, whose operations act on its k-points as ``k -> +-k`` alone, runs the time-reversal
+    pairs of its grid.  The points of ``off``, fewer solved.  ``exact``: the
+    wedge only where also every image of a representative under every operation is the whole grid's point of its class
+    (the density of the whole grid to round-off; fewer grids pass, those of hexagonal slabs through the edges of the
+    zone rarely).  ``off``: every point of the grid of the fewest points, as before."""
+
+    value = os.environ.get(_CONFINED_WEDGE_SWITCH, "auto").strip().lower() or "auto"
+    if value not in ("auto", "exact", "off"):
+        raise ValueError(f"{_CONFINED_WEDGE_SWITCH} must be auto, exact or off, not {value!r}")
+    return value
+
+
+def confined_groups(atoms, periodic_cell, grid, periodicity: int, *, sheets=(), symmetrize: bool = True):
+    """``(whole, wedge)``: the space group of a wire or slab (PARSEC's search,
+    :func:`parsec_python.Grid.space_group.find_wire_slab_space_group`, ``None`` without one) and the subgroup a slab's
+    wedge takes (that of a slab's Monkhorst-Pack mesh under ``PARSEC_SLAB_MESH_SYMMETRY``,
+    :func:`parsec_python.Grid.space_group.slab_mesh_subgroup`, its ``z`` reversals dropped where charged ``sheets``
+    ``(charge, height)`` are not symmetric about ``z = 0``; ``None`` for a wire, without ``symmetrize`` and where only
+    the identity remains)."""
+
+    from ..Grid.space_group import find_wire_slab_space_group, slab_mesh_subgroup, slab_mesh_symmetry_setting
+
+    setting = slab_mesh_symmetry_setting()
+    try:
+        whole, _dropped = find_wire_slab_space_group(
+            periodic_cell.lattice_vectors, periodicity, grid.confinement_radius, atoms
+        )
+    except ValueError:
+        return None, None
+    if whole.order <= 1:
+        return None, None
+    if periodicity != 2 or setting == "off" or not symmetrize:
+        return whole, None
+    from ..Grid.confined import slab_grid_layout
+
+    try:
+        counts, planes = slab_grid_layout(periodic_cell, grid)
+    except ValueError:
+        return whole, None
+    reverse_z = True
+    if sheets:
+        from .parsec_input import _sheets_symmetric_about_zero
+
+        reverse_z = _sheets_symmetric_about_zero(sheets)
+    wedge, _off_grid = slab_mesh_subgroup(
+        whole, counts, grid.shift, planes, exact=setting == "auto", reverse_z=reverse_z
+    )
+    return whole, (wedge if wedge.order > 1 else None)
+
+
+def imaged_wedge_sampling(grid: GeneralizedGrid, lattice_vectors, k_rotations, *, exact: bool = True,
+                            strict: bool = True) -> GeneralizedSampling | None:
+    """The irreducible points of a grid under the k-space matrices ``k_rotations`` (``G = M^T``; the identity alone
+    where ``None``) and time reversal, each representative at the image the whole grid takes of its class
+    (:func:`full_sampling`), or ``None`` where an operation moves a point off the grid or, with ``exact``, where an
+    orbit has no point that stands for it (:func:`parsec_python.Grid.generalized_kgrid.exact_representatives`, with
+    ``strict``: its images under every operation are the whole grid's points; otherwise every point of the orbit is
+    an exact image of it; the finite-difference Bloch operator is not invariant under ``k -> k + G``;
+    ``PARSEC_SLAB_MESH_SYMMETRY=full`` accepts that, as for a Monkhorst-Pack mesh).  The time-reversal pairs
+    (``k_rotations`` ``None``) always pass: the whole grid is closed under ``k -> -k`` exactly."""
+
+    from ..Grid.generalized_kgrid import exact_representatives
+
+    rotations = np.eye(3, dtype=np.int64)[None] if k_rotations is None else np.asarray(k_rotations, dtype=np.int64)
+    found = exact_representatives(
+        grid.superlattice, grid.shift, rotations.reshape(-1, 3, 3), lattice_vectors, exact=exact, strict=strict
+    )
+    if found is None:
+        return None
+    representatives, counts, images = found
+    k_points = images[representatives] @ _reciprocal(lattice_vectors)
+    weights = counts.astype(np.float64) / float(grid.points)
+    weights = weights / float(np.sum(weights))
+    return GeneralizedSampling(
+        k_points=np.ascontiguousarray(k_points), weights=weights, grid=grid, wedge=True,
+        tied=_tied_count(images[representatives], lattice_vectors),
+    )
+
+
+def _confined_resolve(request, *, atoms, periodic_cell, grid, periodicity: int, ignore_symmetry: bool,
+                      symmetrize_density: bool, symmetrize_given: bool, time_reversal: bool, sheets) -> Resolved:
+    """:func:`resolve` of a single point of a slab or wire under ``PARSEC_GENERALIZED_CONFINED_WEDGE`` ``auto`` or
+    ``exact``: the grid of ``off`` (the fewest points, chosen for the group of the atoms as :func:`resolve` chooses
+    it), reduced to its wedge under the operations of :func:`confined_groups` where the wedge stands for the whole
+    grid, else to its time-reversal pairs (a wire always): the points of ``off``, fewer solved."""
+
+    from ..Grid.space_group import find_space_group, slab_mesh_symmetry_setting
+
+    lattice_vectors = np.asarray(periodic_cell.lattice_vectors, dtype=np.float64)
+    rotations = None
+    physical = None
+    wedge_group = None
+    if not ignore_symmetry:
+        crystal = find_space_group(lattice_vectors, atoms)
+        physical = crystal.rotation_matrices
+        rotations = crystal.rotation_matrices if crystal.order > 1 else None
+        _whole, wedge_group = confined_groups(
+            atoms, periodic_cell, grid, periodicity, sheets=sheets,
+            symmetrize=not (symmetrize_given and not symmetrize_density),
+        )
+    # (the grid of the whole-grid route, as before)
+    chosen = choose_grid(
+        request, lattice_vectors, rotations, periodic=periodicity, time_reversal=time_reversal,
+        physical_rotations=physical, objective="points",
+    )
+    reason = None
+    if wedge_group is not None:
+        exact = slab_mesh_symmetry_setting() == "auto"
+        strict = generalized_confined_wedge_setting() == "exact"
+        group = grid_preserving_group(wedge_group, chosen)
+        sampling = None
+        if group.order > 1:
+            sampling = imaged_wedge_sampling(
+                chosen, lattice_vectors, group.reciprocal_rotations, exact=exact, strict=strict
+            )
+        if sampling is not None and len(sampling.k_points) < _pair_count(chosen):
+            how = (
+                f"the run takes its {len(sampling.k_points)} irreducible points under {group.order} operations of the "
+                "slab's group and time reversal and averages the density over them, each point at the image the whole "
+                "grid takes (PARSEC_GENERALIZED_CONFINED_WEDGE; PARSEC_SLAB_MESH_SYMMETRY chooses the operations)"
+            )
+            return Resolved(sampling, True, group, note(sampling, lattice_vectors, how=how))
+        reason = (
+            "no operation but the identity keeps the grid" if group.order <= 1
+            else "a point of the zone boundary with several shortest images is no exact image of its representative"
+            if sampling is None else "the wedge has as many points as the pairs"
+        )
+    sampling = imaged_wedge_sampling(chosen, lattice_vectors, None)
+    how = (
+        f"the run takes its {len(sampling.k_points)} time-reversal pairs, each at the image the whole grid takes "
+        "(PARSEC_GENERALIZED_CONFINED_WEDGE" + ("" if reason is None else f"; the slab's operations: {reason}") + ")"
+    )
+    return Resolved(sampling, symmetrize_density, None, note(sampling, lattice_vectors, how=how))
+
+
+def _pair_count(grid: GeneralizedGrid) -> int:
+    """The time-reversal pairs of a grid."""
+
+    reduced = reduce_grid(grid.superlattice, grid.shift, np.eye(3, dtype=np.int64)[None], time_reversal=True)
+    return int(reduced[1].shape[0])
+
+
 @dataclass(frozen=True)
 class Resolved:
     """What the parser takes from a request: the points, the density average and the group of the wedge."""
@@ -415,6 +587,10 @@ def resolve(
     whole_grid_pairs: bool = False,
     forces: bool = False,
     movable=None,
+    hybrid: bool = False,
+    hybrid_wedge: bool = False,
+    confined: bool = False,
+    sheets=(),
 ) -> Resolved:
     """The grid of ``request`` and the points the run takes from it (see the module docstring).
 
@@ -426,12 +602,27 @@ def resolve(
     :func:`wedge_sampling`); otherwise the default routines' group (:func:`default_routines_group`).
     ``shared_ties``: a point of the zone boundary runs as all its shortest images (the note says so).  A route that
     runs the whole grid takes the grid of the fewest points (``whole_grid_pairs``: of the fewest time-reversal pairs,
-    which the forces of the default routines run), a wedge that of the fewest irreducible points.  Raises
-    ``ValueError`` with the reason where no grid is found.
+    which the forces of the default routines run), a wedge that of the fewest irreducible points.  ``hybrid``: a
+    hybrid functional, whose run takes the time-reversal pairs of the whole grid (its exchange sums over every point
+    of the grid, :func:`parsec_python.SCF.hybrid_periodic.full_mesh_counts`): the grid of the fewest pairs, one image
+    per point (on the default routines for the operations that keep the grid's finite-difference operators); with
+    ``hybrid_wedge`` (a single point under ``PARSEC_HYBRID_KPOINT_WEDGE=on``, ``wedge_allowed``) the run takes the wedge
+    of that grid under those operations (each point at the image the whole grid takes), whose exchange reaches every
+    point of the grid through the images of the wedge (:func:`parsec_python.SCF.hybrid_periodic.hybrid_mesh_stars`):
+    the grid of ``off``, fewer points solved.
+    ``confined``: a single point of a slab or wire that takes the wedge of
+    ``PARSEC_GENERALIZED_CONFINED_WEDGE=auto`` (:func:`generalized_confined_wedge_setting`; ``sheets``: the charged
+    sheets ``(charge, height)`` of a slab).  Raises ``ValueError`` with the reason where no grid is found.
     """
 
     from ..Grid.space_group import find_space_group
 
+    if confined and periodicity < 3:
+        return _confined_resolve(
+            request, atoms=atoms, periodic_cell=periodic_cell, grid=grid, periodicity=periodicity,
+            ignore_symmetry=ignore_symmetry, symmetrize_density=symmetrize_density, symmetrize_given=symmetrize_given,
+            time_reversal=time_reversal, sheets=sheets,
+        )
     lattice_vectors = np.asarray(periodic_cell.lattice_vectors, dtype=np.float64)
     group = None
     physical = None
@@ -443,7 +634,9 @@ def resolve(
         if periodicity < 3 or fortran:
             group = crystal if crystal.order > 1 else None
         else:
-            group = default_routines_group(atoms, periodic_cell, grid, stencil_exact=stencil_exact)
+            # (the wedge of a hybrid keeps the operations that keep the finite-difference operators, as on a mesh; its
+            # pairs choose the grid for the same operations)
+            group = default_routines_group(atoms, periodic_cell, grid, stencil_exact=stencil_exact or bool(hybrid))
     # The grid is chosen for the group of the atoms as before; the forces of a relaxation reduce it by the subgroup
     # that keeps the atoms Move_Flag fixes apart from the movable ones (a species of their own on the default
     # routines; the Fortran-derived routines keep the whole grid where their group exchanges them).
@@ -456,14 +649,18 @@ def resolve(
         # an operation of the Fortran routines' group exchanges fixed and movable atoms: the whole grid, as before
         wedge_allowed = False
     rotations = None if choice is None else choice.rotation_matrices
-    wedge = bool(wedge_allowed and periodicity == 3)
+    wedge = bool(wedge_allowed and periodicity == 3 and (hybrid_wedge or not hybrid))
     # (forces take the grid of the whole-grid route, the fewest points or time-reversal pairs, as before, and its
-    # wedge: the same points and results, fewer solved)
+    # wedge: the same points and results, fewer solved; a hybrid the grid of the fewest pairs, which its wedge reduces:
+    # the grid of PARSEC_HYBRID_KPOINT_WEDGE=off)
     chosen = choose_grid(
         request, lattice_vectors, rotations, periodic=periodicity, time_reversal=time_reversal,
         physical_rotations=physical,
-        objective="irreducible" if wedge and not forces else ("pairs" if whole_grid_pairs else "points"),
-        shared_ties=shared_ties,
+        objective=(
+            "irreducible" if wedge and not forces and not hybrid
+            else ("pairs" if (whole_grid_pairs or hybrid) else "points")
+        ),
+        shared_ties=shared_ties and not hybrid,
     )
     if group is not None:
         # a written superlattice may not keep every operation: the wedge takes those that keep it
@@ -471,7 +668,15 @@ def resolve(
         if group.order <= 1:
             group = None
     averaged = bool(group is not None and not (symmetrize_given and not symmetrize_density))
-    if wedge:
+    if wedge and hybrid and averaged:
+        sampling = imaged_wedge_sampling(chosen, lattice_vectors, group.reciprocal_rotations, exact=False)
+        how = (
+            f"the run takes its {len(sampling.k_points)} irreducible points, each at the image the whole grid takes, "
+            f"and averages the density over the {group.order} operations; the exact exchange of the hybrid reaches "
+            "every point of the grid through the images of the wedge (PARSEC_HYBRID_KPOINT_WEDGE)"
+        )
+        return Resolved(sampling, True, group, note(sampling, lattice_vectors, how=how))
+    if wedge and not hybrid:
         if averaged:
             sampling = wedge_sampling(chosen, lattice_vectors, group.reciprocal_rotations)
             how = (
@@ -493,6 +698,12 @@ def resolve(
         )
         return Resolved(sampling, symmetrize_density, None, note(sampling, lattice_vectors, how=how, shared=shared_ties))
     sampling = full_sampling(chosen, lattice_vectors)
+    if hybrid:
+        how = (
+            "a hybrid functional runs its time-reversal pairs, its exact exchange summing over every point of the grid "
+            "with the Coulomb singularity treated on the Born-von Karman cell of the superlattice"
+        )
+        return Resolved(sampling, symmetrize_density, None, note(sampling, lattice_vectors, how=how))
     how = "the run takes every point (forces, moving atoms, spinors, a slab or wire, Create_DOS or Output_GW)"
     return Resolved(sampling, symmetrize_density, None, note(sampling, lattice_vectors, how=how, shared=shared_ties))
 
@@ -530,6 +741,16 @@ def note(sampling: GeneralizedSampling, lattice_vectors, *, how: str, shared: bo
             + (", and each runs as all of them with an equal share of its weight" if shared else "")
         )
     return text + "; " + pin_text(grid)
+
+
+def superlattice_record(grid: GeneralizedGrid) -> tuple:
+    """``(H, t)`` of a grid for ``SinglePointInput.kpoint_superlattice``: the rows of the Hermite normal form of its
+    superlattice and the bits of its shift."""
+
+    return (
+        tuple(tuple(int(value) for value in row) for row in np.asarray(grid.superlattice)),
+        tuple(int(value) for value in grid.shift),
+    )
 
 
 def pin_text(grid: GeneralizedGrid) -> str:

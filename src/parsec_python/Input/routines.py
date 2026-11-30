@@ -454,6 +454,35 @@ def file_keyword_routines_setting() -> str:
     return value
 
 
+#: An atom of a bulk cell given outside the cell (``SCF.pbc.atom_outside_cell``: a coordinate below 0 or at or above
+#: the side of an orthorhombic cell, a fractional coordinate outside ``[0, 1)`` beyond 1e-12 of an oblique one).  Its
+#: periodic image inside the cell is the same atom: every periodic sum runs over the lattice images, and the
+#: preparation of Andrew Grieder's routines folds such an atom into the cell for its builders
+#: (``SCF.pbc.atoms_for_cell_builders``, as after every move of a relaxation).  Under
+#: ``PARSEC_OUTSIDE_ATOM_ROUTINES=neutral`` (the default since 2026-11-29) it chooses nothing: the parser translates
+#: the atom by lattice vectors into the cell (``Grid.cell.wrap_into_cell``, the translation of the Fortran-derived
+#: preparation) and the input keeps the routines it has with the atom given inside, so that a scan of an atom across
+#: a face of the cell stays on one set of routines.  ``fortran`` restores the former choice, in which such an atom moved
+#: the input to the Fortran-derived routines (the Fe atom of B2 FeAu at ``z = -0.001`` bohr there, at ``+0.001`` on
+#: Andrew Grieder's routines).  An input with ``Recenter_Atoms_In_Aperiodic_Directions: .false.``, which keeps the
+#: coordinates of the input, keeps the former choice under both values.
+OUTSIDE_ATOM_ROUTINES_ENV = "PARSEC_OUTSIDE_ATOM_ROUTINES"
+
+
+def outside_atom_routines_setting() -> str:
+    """``PARSEC_OUTSIDE_ATOM_ROUTINES``: ``neutral`` (the default) or ``fortran`` (:data:`OUTSIDE_ATOM_ROUTINES_ENV`).
+
+    The parser reads it for every input, so that a wrong value stops before the SCF.
+    """
+
+    import os
+
+    value = os.environ.get(OUTSIDE_ATOM_ROUTINES_ENV, "neutral").strip().lower() or "neutral"
+    if value not in ("neutral", "fortran"):
+        raise ValueError(f"{OUTSIDE_ATOM_ROUTINES_ENV} must be neutral or fortran, got {value!r}")
+    return value
+
+
 @dataclass(frozen=True)
 class RoutineChoice:
     """The routines of one calculation.
@@ -1051,6 +1080,8 @@ __all__ = [
     "INTERMEDIATE_FILE_KEYWORDS",
     "FILE_KEYWORD_ROUTINES_ENV",
     "file_keyword_routines_setting",
+    "OUTSIDE_ATOM_ROUTINES_ENV",
+    "outside_atom_routines_setting",
     "file_keywords_choose_nothing",
     "KEYWORD",
     "NEUTRAL_BLOCK_KEYS",

@@ -259,6 +259,59 @@ class BlochTermTests(unittest.TestCase):
                 bare = KPointKohnShamHamiltonian(laplacian, gradient, potential, _empty_projectors(size), k_point)
                 self.assertEqual(bare.spectral_margin, 0.0)
 
+    def test_targeted_bound_covers_a_vtau_spike(self) -> None:
+        """PARSEC_META_GGA_FILTER_BOUND=targeted: the host bound covers the spectrum and is tighter than gershgorin."""
+
+        from unittest import mock
+
+        from parsec_python.Eigensolvers.spectral_bounds import lanczos_upper_bound
+
+        for name, grid, _ in _grids():
+            with self.subTest(grid=name):
+                gradient = build_gradient(grid)
+                laplacian = build_negative_laplacian(grid)
+                size = grid.size
+                rng = np.random.default_rng(12)
+                k_point = np.array([0.23, -0.17, 0.08])
+                vtau = 0.3 + 0.1 * rng.random(size)
+                vtau[size // 3] = 400.0
+                flux = tuple(0.05 * rng.standard_normal(size) for _ in range(3))
+                potential = 0.2 * rng.standard_normal(size)
+                hamiltonian = KPointKohnShamHamiltonian(
+                    laplacian, gradient, potential, _empty_projectors(size), k_point,
+                    kinetic_potential=vtau, gradient_flux=flux,
+                )
+                terms = _dense_terms(gradient, k_point, vtau, flux)
+                dense = (
+                    laplacian.toarray()
+                    + 1j * 0.0
+                    + np.diag(potential + float(k_point @ k_point))
+                    - 2j * sum(k_point[axis] * gradient[axis].toarray() for axis in range(3))
+                    + terms
+                )
+                top = float(np.max(np.linalg.eigvalsh(dense)))
+                from parsec_python.acceleration.Eigensolvers.chebff_spinor import (
+                    _CountingOperator,
+                    _lanczos_upper_bound,
+                    _Stats,
+                )
+                from parsec_python.acceleration.Hamiltonian.device_bloch import DeviceBlochConverter, NumpyArrayBackend
+
+                bounds, device_bounds = {}, {}
+                for policy in ("targeted", "gershgorin", "lanczos"):
+                    with mock.patch.dict("os.environ", {"PARSEC_META_GGA_FILTER_BOUND": policy}):
+                        operator = hamiltonian.as_linear_operator()
+                        self.assertEqual(hasattr(operator, "spectral_start_vector"), policy == "targeted")
+                        bounds[policy] = lanczos_upper_bound(operator, steps=8, rng=np.random.default_rng(3)).upper_bound
+                        # the device k-point solve (the NumPy double of its operator)
+                        device = DeviceBlochConverter(NumpyArrayBackend()).operator(hamiltonian)
+                        counted = _CountingOperator(device, _Stats(None))
+                        device_bounds[policy], _ = _lanczos_upper_bound(np, counted, size, 6, np.random.default_rng(1))
+                for values in (bounds, device_bounds):
+                    self.assertGreaterEqual(values["targeted"], top)
+                    self.assertLess(values["targeted"], values["gershgorin"])
+                np.testing.assert_allclose(hamiltonian.spectral_start_vector.max(), hamiltonian.spectral_margin)
+
     def test_restart_run_of_a_periodic_meta_gga_is_refused(self) -> None:
         from parsec_python.Input import UnsupportedParsecOptionError
 

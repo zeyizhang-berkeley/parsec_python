@@ -112,16 +112,36 @@ def _world_size() -> int:
         return 1
 
 
+def _replicated_mpi_run(system) -> bool:
+    """Whether every rank of this MPI run solves the whole calculation alike (``--mpi`` of the command line, whose
+    accelerated driver is replicated: a cluster, a Gamma cell under ``PARSEC_MPI_GAMMA_SPIN=on``), so that each tests
+    its state as one process does, with no collective call (``PARSEC_SPIN_STABILITY_MPI=auto``; ``off`` declines, as
+    before).  Not the MPI full-SCF runner, whose ranks divide the sectors of the run (its sector eigensolver names
+    the MPI context)."""
+
+    from ..Parallel import mpi
+    from .kpoint_spin_stability import spin_stability_mpi_setting
+
+    if spin_stability_mpi_setting() != "auto" or not mpi.requested():
+        return False
+    for owner in (getattr(system, "backend", None), getattr(system, "eigenproblem_solver", None)):
+        for candidate in (owner, getattr(owner, "symmetry_eigensolver", None)):
+            if getattr(candidate, "mpi_context", None) is not None:
+                return False
+    return True
+
+
 def refusal(system, warm_start) -> str | None:
     """Why the converged state of this full-grid run is not tested under ``auto``, ``None`` where it is: the first
     structure of a collinear spin run of a semilocal functional with Fermi-Dirac occupations on the CuPy backend of one
-    process (no MPI ranks), with the CHEBFF or CHEBDAV eigensolver, without TS, a hybrid, a meta-GGA or the route of
+    process (no MPI ranks, or every rank of ``--mpi`` alike under ``PARSEC_SPIN_STABILITY_MPI=auto``:
+    :func:`_replicated_mpi_run`), with the CHEBFF or CHEBDAV eigensolver, without TS, a hybrid, a meta-GGA or the route of
     ``PARSEC_SPIN_FLIP_SYMMETRY=auto``; with LDA+U where the device Hamiltonians hold its term, under
     ``PARSEC_SPIN_STABILITY_LDAU=auto`` (the default; ``off`` declines LDA+U, as before)."""
 
     if warm_start is not None:
         return "a later structure of the run, or a run that continues another"
-    if _world_size() > 1:
+    if _world_size() > 1 and not _replicated_mpi_run(system):
         return "the ranks of an MPI run"
     from .sector_stability import spin_stability_ldau_setting
     from .spin_flip import spin_flip_from_start

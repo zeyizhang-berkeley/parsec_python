@@ -378,6 +378,56 @@ class RepeatTests(unittest.TestCase):
 
 
 @unittest.skipUnless(_cuda(), "needs a CUDA device")
+class AtomicFirstSolveTests(unittest.TestCase):
+    """``PARSEC_DEFAULT_FIRST_SOLVE=auto``: a CHEBDAV first solve whose operator says ``atomic_chebff`` runs CHEBFF
+    from the pseudo-atomic start where the start fills it, and CHEBDAV, bit for bit, where it does not."""
+
+    def test_chebff_from_the_start_and_chebdav_without_it(self):
+        import cupy as cp
+
+        from parsec_python.Eigensolvers.chebdav import ChebDavSettings
+        from parsec_python.Eigensolvers.eigval import EigvalSettings
+        from parsec_python.Eigensolvers.subspace import SubspaceSettings
+        from parsec_python.acceleration.Eigensolvers.eigval import CuPyEigvalSolver
+        from parsec_python.acceleration.tests.test_ritz_handover import _ROUTE, _operator
+
+        rows, states = 600, 40
+        settings = EigvalSettings(
+            initial_method="chebdav", safety_buffer=6,
+            chebff=ChebFFSettings(polynomial_degree=12, filter_cycles=2),
+            chebdav=ChebDavSettings(polynomial_degree=20, convergence_tolerance=1e-6, block_size=6),
+            subspace=SubspaceSettings(polynomial_degree=8, degree_delta=1))
+        dense = cp.asnumpy(_operator(rows) @ cp.eye(rows, dtype=cp.float64, order="F"))
+        values, vectors = np.linalg.eigh(0.5 * (dense + dense.T))
+        start = vectors[:, :60] + 1e-3 * np.random.default_rng(6).normal(size=(rows, 60))
+
+        def solve(source, chebff_flag):
+            operator = _operator(rows)
+            if source is not None:
+                operator.atomic_start = source
+            operator.atomic_chebff = chebff_flag
+            with _clean(**_ROUTE, PARSEC_ATOMIC_START="auto"):
+                solver = CuPyEigvalSolver(operator, settings=settings, retain_vectors_on_device=True,
+                                          compute_subspace_residuals=False)
+                return solver.solve(states), operator
+
+        started, operator = solve(lambda wanted: sp.csc_matrix(start), True)
+        self.assertEqual(started.solver_path, "chebff")
+        self.assertEqual(operator.timing_stats.atomic_start_solves, 1)
+        np.testing.assert_allclose(np.asarray(started.eigenvalues)[:states], values[:states], rtol=0, atol=1e-4)
+        # no start (or the flag off): the CHEBDAV of the settings, the same bits with the flag and without it
+        plain, _ = solve(None, False)
+        flagged, _ = solve(lambda wanted: None, True)
+        self.assertEqual(plain.solver_path, "chebdav")
+        self.assertEqual(flagged.solver_path, "chebdav")
+        np.testing.assert_array_equal(np.asarray(flagged.eigenvalues), np.asarray(plain.eigenvalues))
+        # a start of part of the basis (fewer functions than states): CHEBDAV, the same bits
+        partial, _ = solve(lambda wanted: sp.csc_matrix(start[:, :20]), True)
+        self.assertEqual(partial.solver_path, "chebdav")
+        np.testing.assert_array_equal(np.asarray(partial.eigenvalues), np.asarray(plain.eigenvalues))
+
+
+@unittest.skipUnless(_cuda(), "needs a CUDA device")
 class DeviceGroupTests(unittest.TestCase):
     """A basis that the devices of one process hold (one GPU named twice stands for a group of devices): the Ritz
     step spread over them gives the start of one device."""
@@ -448,14 +498,15 @@ class SharedBasisTests(unittest.TestCase):
                 operator.atomic_start = (lambda wanted: None) if rank == failing else (lambda wanted: block)
                 group = MPIShardGroup(_ThreadComm(world, rank), operator, transport="host")
                 layout = group.column_layout(uniform_filter_blocks(wanted, 6, 10))
-                with _clean(PARSEC_ATOMIC_START="on"):
-                    start = shared_atomic_start(group, operator, wanted)
+                start = shared_atomic_start(group, operator, wanted)
                 if start is None:
                     return None, None, None, layout
                 basis = atomic_basis(group, layout, rows, start, 7)
                 return start, None, cp.asnumpy(basis.local), layout
 
-        with ThreadPoolExecutor(size) as pool:
+        # (the environment set once around both threads: patch.dict entered in each thread restored a snapshot taken
+        # by the other one, which left PARSEC_ATOMIC_START=on in the process)
+        with _clean(PARSEC_ATOMIC_START="on"), ThreadPoolExecutor(size) as pool:
             return list(pool.map(run, range(size)))
 
     def test_the_ranks_fill_their_columns_and_agree(self):

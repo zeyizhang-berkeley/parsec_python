@@ -24,6 +24,7 @@ Rydberg convention used throughout this solver.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from math import factorial
 
 import numpy as np
@@ -31,6 +32,7 @@ from scipy.ndimage import correlate1d
 
 from ..Grid import RealSpaceGrid
 from .ca_lda import SpinPolarizedXCResult, XCResult
+from .hole_weight import hole_weight, weighted_partials
 from .nuclear_gradient import active_correction, note_flux, recording, share_potentials, spin_shares
 
 
@@ -438,7 +440,21 @@ def discrete_gga(
     derivative along each lattice direction, with its own step, made
     Cartesian by ``inv(A_n)^T`` (Fortran ``gradmvs`` with
     ``grad_bvec_norm``), and the potential uses its exact transpose.
+    Under ``PARSEC_GGA_HOLE_WEIGHT`` ``on`` (``full``) the gradient variable
+    of a point at the bottom of (in) an unresolved density hole is weighted
+    (:mod:`parsec_python.V_xc.hole_weight`).
     """
+
+    weights = hole_weight(density, grid)
+    if weights is None:
+        return _discrete_gga(density, grid, partials)
+    held: dict = {}
+    energy, potential = _discrete_gga(density, grid, weighted_partials(partials, weights, "unpolarized", held))
+    return energy, potential + weights.extra_potential(held["c"], held["slope"])
+
+
+def _discrete_gga(density: np.ndarray, grid, partials) -> tuple[np.ndarray, np.ndarray]:
+    """:func:`discrete_gga` without the hole weight."""
 
     if getattr(grid, "is_general_periodic", False):
         from ..Laplacian.nonorthogonal import (
@@ -776,8 +792,22 @@ def discrete_spin_gga_ab(up: np.ndarray, down: np.ndarray, grid, partials) -> Sp
     returned in Rydberg with the energy.  ``up`` and ``down`` already hold
     their halves of any frozen core density.  The stencil, the zero padding of
     a cluster, the wraparound of a periodic cell and the oblique and
-    non-orthogonal grids are those of :func:`discrete_gga`.
+    non-orthogonal grids are those of :func:`discrete_gga`, and so is the
+    hole weight of ``PARSEC_GGA_HOLE_WEIGHT`` ``on`` and ``full`` (of the
+    total density, on the three gradient variables alike).
     """
+
+    weights = hole_weight(np.asarray(up, dtype=np.float64) + np.asarray(down, dtype=np.float64), grid)
+    if weights is None:
+        return _discrete_spin_gga_ab(up, down, grid, partials)
+    held: dict = {}
+    result = _discrete_spin_gga_ab(up, down, grid, weighted_partials(partials, weights, "ab", held))
+    extra = 2.0 * weights.extra_potential(held["c"], held["slope"])
+    return replace(result, potential_up=result.potential_up + extra, potential_down=result.potential_down + extra)
+
+
+def _discrete_spin_gga_ab(up: np.ndarray, down: np.ndarray, grid, partials) -> SpinPolarizedXCResult:
+    """:func:`discrete_spin_gga_ab` without the hole weight."""
 
     if getattr(grid, "is_general_periodic", False):
         return _pbe_spin_polarized_general_periodic(up, down, grid, partials)

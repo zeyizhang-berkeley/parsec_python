@@ -1427,21 +1427,14 @@ def partly_filled_states(occupations, tolerance: float = HYBRID_WEDGE_FRACTIONAL
     """``(count, largest)`` of the partly filled states among ``occupations`` (a sequence of arrays, one per spin
     channel or k-point, or one array; values per spin orbital in ``[0, 1]``): ``count`` those with
     ``tolerance <= f <= 1 - tolerance``, ``largest`` the largest ``min(f, 1 - f)`` of all (0 where every state is
-    exactly 0 or 1)."""
+    exactly 0 or 1): the numbers of :func:`parsec_python.Occupations.electronic_class.electronic_class`."""
 
-    tolerance = float(tolerance)
-    if not 0.0 < tolerance < 0.5:
-        raise ValueError("the tolerance of a partly filled state must lie between 0 and 1/2")
+    from ..Occupations.electronic_class import electronic_class
+
     if isinstance(occupations, np.ndarray):
         occupations = [occupations]
-    count, largest = 0, 0.0
-    for values in occupations:
-        values = np.asarray(values, dtype=np.float64).reshape(-1)
-        if not values.size:
-            continue
-        count += int(np.count_nonzero((values >= tolerance) & (values <= 1.0 - tolerance)))
-        largest = max(largest, float(np.max(np.minimum(values, 1.0 - values))))
-    return count, max(largest, 0.0)
+    found = electronic_class(list(occupations), tolerance=tolerance)
+    return found.partly_filled, found.largest_fraction
 
 
 @dataclass(frozen=True)
@@ -1882,7 +1875,16 @@ def fortran_mesh_wedge_setting() -> str:
       :func:`kpoint_mesh_guard_setting` and the default routines take a mesh, whose wedge then gives the energy of the
       whole mesh at its shortest images on the same grid.  A mesh whose points do not change keeps every bit.
       ``Use_Fortran_Routines: .true.`` keeps PARSEC 1.5's wedge, with a note.
-    * ``all``: the same under ``Use_Fortran_Routines: .true.`` too.
+    * ``check`` (opt-in): as ``auto``, and a single point of the scalar or collinear-spin k-point loop starts on the
+      wedge of every operation (``group``) and keeps its state where the exact wedge's step from it moves the free
+      energy by no more than the convergence criterion, else continues on the exact wedge; a magnetic metal takes the
+      exact wedge (:mod:`parsec_python.SCF.wedge_check`, ``SinglePointInput.kpoint_cheap_wedge``).
+    * ``group`` (opt-in): every operation of the space group at the shortest representatives with the images of a
+      point of the zone boundary sharing its weight, without a check: the k-points of ``off`` and an error of the order
+      of the discretization that follows the hardness of the occupied states, not the gap (A100, order 12, 8x8x8:
+      wurtzite ZnO -9.6e-4 Ry, bcc Fe with spin +8.3e-4, Si -8.0e-6, fcc Al -2.2e-7), 1.4 to 1.9 times faster than
+      ``auto`` at 8x8x8 and 12x12x12 (2.4 to 3.6 for the magnetic metals).
+    * ``all``: the exact wedge also under ``Use_Fortran_Routines: .true.``.
     * ``off``: PARSEC 1.5's wedge on every Fortran-derived route, as before.
 
     The value is read through :func:`parsec_python.fortran_numerics.switch_value`; ``PARSEC_FORTRAN_NUMERICS`` does not
@@ -1892,8 +1894,8 @@ def fortran_mesh_wedge_setting() -> str:
     from ..fortran_numerics import switch_value
 
     value = switch_value(FORTRAN_MESH_WEDGE_ENV, "auto") or "auto"
-    if value not in ("auto", "all", "off"):
-        raise ValueError(f"{FORTRAN_MESH_WEDGE_ENV} must be auto, all or off, got {value!r}")
+    if value not in ("auto", "check", "group", "all", "off"):
+        raise ValueError(f"{FORTRAN_MESH_WEDGE_ENV} must be auto, check, group, all or off, got {value!r}")
     return value
 
 

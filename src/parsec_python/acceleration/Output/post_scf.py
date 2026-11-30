@@ -178,9 +178,9 @@ def run_post_scf_outputs(system, translation, result, reporter, write, directory
     reference_system = getattr(system, "reference", system)
     if bands:
         from ..SCF.band_sectors import (
-            HOST_FRACTION,
             band_kpoint_sectors_setting,
             band_symmetry_of,
+            host_fraction,
             last_band_sector_record,
         )
 
@@ -213,8 +213,8 @@ def run_post_scf_outputs(system, translation, result, reporter, write, directory
                 )
                 + (
                     f"; {record['host_parts']} chunk(s) of k-points solved in parts, their subspaces on the host "
-                    f"(up to {record['host_need'] / float(1 << 30):.1f} GiB) over {100 * HOST_FRACTION:.0f} % of the "
-                    f"{record['host_share'] / float(1 << 30):.1f} GiB available (PARSEC_BAND_HOST_CHECK=auto)"
+                    f"(up to {record['host_need'] / float(1 << 30):.1f} GiB) over {100 * host_fraction():.0f} % of the "
+                    f"{record['host_share'] / float(1 << 30):.1f} GiB available (PARSEC_BAND_HOST_CHECK)"
                     if record.get("host_parts")
                     else ""
                 )

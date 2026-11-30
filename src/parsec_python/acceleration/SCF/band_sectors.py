@@ -67,12 +67,16 @@ def band_kpoint_sectors_setting() -> str:
 
 
 _HOST_SWITCH = "PARSEC_BAND_HOST_CHECK"
-#: PARSEC_BAND_HOST_CHECK=auto: a chunk of band k-points whose subspaces would take more than this fraction of the host
-#: memory available to the process between their solves is solved in two parts.  The process takes about 1.5 times
-#: those subspaces on the host while it solves the chunk (a 2,744-atom diamond cube on four A100: 107 GiB of
-#: subspaces of a chunk of four k-points, 162 GiB more host memory than its SCF), so at a half the chunk takes about
-#: three quarters of what is available.
+#: PARSEC_BAND_HOST_CHECK=half (and auto under PARSEC_KPOINT_HOST_MEMORY=off): a chunk of band k-points whose subspaces
+#: would take more than this fraction of the host memory available to the process between their solves is solved in
+#: two parts.  The process took about 1.5 times those subspaces on the host while it solved the chunk (a 2,744-atom
+#: diamond cube on four A100: 107 GiB of subspaces of a chunk of four k-points, 162 GiB more host memory than its SCF),
+#: so at a half the chunk takes about three quarters of what is available.
 HOST_FRACTION = 0.5
+#: PARSEC_BAND_HOST_CHECK=auto under PARSEC_KPOINT_HOST_MEMORY=auto (the defaults): the fraction where the subspaces a
+#: worker restores from the host go to the device without the pinned staging blocks that CuPy rounds up to powers of
+#: two and keeps (``device_bloch.kpoint_host_memory_setting``).
+HOST_FRACTION_RELEASED = 0.75
 
 
 def band_host_check_setting() -> str:
@@ -80,17 +84,30 @@ def band_host_check_setting() -> str:
     their sectors, the subspaces that the workers whose device is short would keep on the host between their solves
     (``rows x (states + buffer) x 16`` bytes of every sector,
     :meth:`.kpoint_parallel.PooledKPointSolver.host_subspace_bytes`) against the host memory available to the process
-    (``MemAvailable``, shared by the MPI ranks of a node): a chunk over :data:`HOST_FRACTION` of it is solved in two
+    (``MemAvailable``, shared by the MPI ranks of a node): a chunk over :func:`host_fraction` of it is solved in two
     parts, and a single k-point over all of it stops with a MemoryError that says what it needs, instead of being
     killed by the host for lack of memory (a 2,744-atom diamond cube with a band path, one process on four A100: 187
     GiB of host memory, 107 GiB of them subspaces of a chunk of four k-points; solved in parts, 96 GiB, the same
-    levels).  ``off``: every chunk as many k-points as the devices, bit for bit as before 2026-11-28.  Read where
+    levels).  ``half``: the fraction :data:`HOST_FRACTION` whatever ``PARSEC_KPOINT_HOST_MEMORY`` is, as before
+    2026-11-29.  ``off``: every chunk as many k-points as the devices, bit for bit as before 2026-11-28.  Read where
     ``PARSEC_BAND_KPOINT_SECTORS`` is read; another value is an error before the SCF."""
 
     value = os.environ.get(_HOST_SWITCH, "auto").strip().lower() or "auto"
-    if value not in {"auto", "off"}:
-        raise ValueError(f"{_HOST_SWITCH} must be auto or off, not {value!r}")
+    if value not in {"auto", "half", "off"}:
+        raise ValueError(f"{_HOST_SWITCH} must be auto, half or off, not {value!r}")
     return value
+
+
+def host_fraction() -> float:
+    """The share of the available host memory the subspaces of a chunk of band k-points may take before it is solved
+    in parts (:func:`band_host_check_setting`): :data:`HOST_FRACTION_RELEASED` under ``auto`` where
+    ``PARSEC_KPOINT_HOST_MEMORY`` is ``auto`` (the default), else :data:`HOST_FRACTION`."""
+
+    from ..Hamiltonian.device_bloch import kpoint_host_memory_setting
+
+    if band_host_check_setting() == "auto" and kpoint_host_memory_setting() == "auto":
+        return HOST_FRACTION_RELEASED
+    return HOST_FRACTION
 
 
 def _cgroup_room(root: str = "/sys/fs/cgroup", table: str = "/proc/self/cgroup") -> int | None:
@@ -430,7 +447,7 @@ def solve_band_sectors(
                 # ranks of a node share it), read now: a chunk whose subspaces do not fit is solved in parts
                 need = _host_need(solver, job, degree)
                 host_share = _host_share(context) if need else None
-                if host_share is not None and need is not None and need > HOST_FRACTION * host_share:
+                if host_share is not None and need is not None and need > host_fraction() * host_share:
                     if len(indices) > 1:
                         # PARSEC_BAND_HOST_CHECK=auto: fewer k-points at a time, each part with all the devices
                         half = (len(indices) + 1) // 2
@@ -496,7 +513,11 @@ def _mpi_context():
 
 __all__ = [
     "BandSymmetry",
+    "HOST_FRACTION",
+    "HOST_FRACTION_RELEASED",
     "band_kpoint_sectors_setting",
+    "band_host_check_setting",
+    "host_fraction",
     "band_symmetry_of",
     "last_band_sector_record",
     "solve_band_sectors",

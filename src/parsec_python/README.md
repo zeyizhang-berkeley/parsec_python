@@ -760,7 +760,7 @@ potential residual `R = V_out - V_in` before the mixer of `Mixing_Method` sees i
 ```text
 kerker:  R -> P R,   P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2) for G != 0,   P(0) = 1
 ldos:    R -> (1 - v_c chi0)^-1 R,   chi0 x = -D x + D <D, x>/<D, 1>,   D(r) = sum_i w_i f_i (1 - f_i)/s |psi_i(r)|^2
-Mixing_Preconditioner: kerker        # auto (default) = none; none; ldos
+Mixing_Preconditioner: kerker        # auto (default): the class rule of a bulk cell (below), none elsewhere; none; ldos
 Kerker_Wavevector: 1.0               # q0, bohr^-1 (or ang^-1), default 1.0
 Kerker_Dielectric_Constant: 5.7      # eps, default infinite (Kerker's G^2/(G^2 + q0^2))
 ```
@@ -831,6 +831,65 @@ default mixing (Max_Iter 300), the LDOS step converges the Fe2 cube at 2e-4 (83 
 (85 without it) nor the Fe atom (which a GMRES tolerance of 1e-2 had converged); spin channels of a metal take it as
 the unpolarized loop (Al55 with two channels 109 -> 35 iterations, the Al + vacuum cell 27 -> 17).  Both
 preconditioners therefore stay opt-in.
+
+The class rule of bulk cells.  `Mixing_Preconditioner: auto` (the default) of a 3-D periodic cell takes Kerker's
+filter where the run's own state needs it and mixes without a preconditioner elsewhere (`Mixer/metal_class.py`,
+`PARSEC_BULK_METAL_PRECONDITIONER`; `off` restores the plain mixer everywhere).  The plain step `V_in + alpha R`
+multiplies the error of a wavevector `G` by `1 - alpha eps(G)`, and a metal screens with `eps(G) = 1 + q^2/G^2`
+(`q^2 = 8 pi D/V`, `D` its density of states at the Fermi level per cell): the step grows the error of the longest
+wavelengths of a cell where `alpha (1 + q^2/G_min^2) > 2`, which happens in large and long metal cells (charge
+sloshing) and never in a gapped state (`D = 0`) or a small cell.  The run measures `D` from its levels at every
+iteration: at its own `kT` (zero where no level lies at the Fermi level, also between the shells of a Gamma-point
+cell) and as the mean over the 0.1 Ry below the Fermi level (the material's, smooth over the levels of a coarse mesh),
+and takes the smaller.  `G_min` is the smallest wavevector of the cell, also where the run solves a k-point mesh of
+one or two points per axis as the Gamma point of the supercell (`PARSEC_KPOINT_SUPERCELL`, one GPU): the supercell's
+states repeat the cell, so the k-point route (several GPUs, `--mpi`) and the supercell route of a mesh take the same
+decisions.  Where the plain step is unstable it builds the local density of states once and compares the condition
+numbers of the LDOS model of the response without and with Kerker's filter at `q0 = q` (30 Lanczos steps on the host,
+on the box of the wavevectors below `3 q` of the cell; 0.02 to 0.21 s, the LDOS 0.06 s at most): the filter acts
+where it at least halves it, so that vacuum or an insulating layer in the cell, whose unscreened modes the filter
+damps, keeps the plain mixer.  The check is repeated where the stability or `q^2` changes during the SCF (a cell
+whose first levels leave the Fermi level in a gap and fill it later), and a change clears the mixer's history; each
+check prints a NOTE.  The filter does not change the fixed point.  Measured (first runs on one A100, PBE tables of
+the library, 500 K; iterations to the default criterion 2e-4 Ry / to 1e-6 Ry and the seconds of the SCF (wall time
+with spin) of the criterion they follow; the converged energies of a case at 1e-6 within 5e-7 Ry and the same
+moments, at 2e-4 the two loops stop at different points of the same SCF):
+
+| system | plain mixer | class rule | Kerker, q0 = 1 bohr^-1 (1e-6) |
+|---|---|---|---|
+| fcc Al 256 atoms (shaken), Gamma | 21, 46.5 s / 48, 56.4 s | 7, 42.9 s / 15, 45.8 s | 23 |
+| Al 1x1x6 cubes, 4x4x1 | 23, 14.4 s / 47, 20.2 s | 7, 10.9 s / 16, 13.5 s | 17 |
+| Al 1x1x12 cubes, 4x4x1 | diverges | 7, 34.1 s / 17 | 15 |
+| fcc Cu 108 atoms, Gamma (no level at the Fermi level after the first solve: filter from iteration 4) | 31, 277.7 s / 49, 298.7 s | 15, 263.4 s / 22, 271.3 s | 21 |
+| fcc Ni 32 atoms with spin, 2x2x2 | 40, 172.5 s / 196, 504 s | 11, 114.4 s / 56, 210 s | 61 |
+| fcc Pd 32 atoms with spin, 2x2x2 | 15, 86.2 s / 30, 113.0 s | 10, 77.8 s / 16, 94.3 s | - |
+| bcc Mo 54 atoms, 2x2x2: k-point route / supercell route | 13, 42.0 s / 23; 10, 8.8 s / 23 | 11, 40.5 s / 19; 8, 8.6 s / 17 | 20 |
+| fcc Al 32, 2x2x2: k-point route / supercell route | 5, 7.2 s / 15; 6 / 12 | 6, 7.5 s / 13; 6 / 12 | 11 |
+| fcc Al 108, 2x2x2: k-point route / supercell route | 5, 8.0 s / 12; 7 / 13 | 6, 8.7 s / 12; 6 / 12 | 12 |
+| bcc Na 54, 2x2x2: k-point route / supercell route | 3, 6.3 s / 10; 3 / 10 | 4, 6.6 s / 10; 4 / 9 | 11 |
+| fcc Pt 32 atoms, 2x2x2, k-point route (also on 4 GPUs) / supercell route | 5, 8.5 s / 9, 11.2 s; 9 / 21 | **8, 10.4 s / 15, 14.8 s**; 9 / 17 | |
+| bcc Fe 16 atoms with spin, Gamma | 260, 30.5 s to 2e-4 | **no convergence in 600 (residual 9.4e-4)** | no convergence |
+| fcc Cu 32, Au 32 (2x2x2), Pt 4 (4x4x4) | 7 / 11 (k-point route), 6 / 8, 5 / 12 | the same, bit for bit (the model ratio 1.4 for Cu32; a stable step) | |
+| small metal cells (Al, Cu, Na, Li, Mo, W, Fe, Ni, Co, Pd: 1 to 16 atoms), 1e-6 | 6 to 32 | the same, bit for bit | slower on Na2 (6 -> 9), Na16 (8 -> 11), W16 (13 -> 17), faster on primitive Fe (27 -> 22) |
+| Si 8 / 64 / 216, MgO 8 / 64, NaCl 8, 1e-6 | 10 / 10 / 13, 13 / 10, 13 | the same, bit for bit | 13 / 13 / -, 17 / 15, 17 |
+| Al(001) 10 layers + vacuum in a 3-D cell; Al on NaCl, 1e-6 | 25; 16 | the same, bit for bit | 78; 36 |
+
+The two losses.  fcc Pt32 on a 2x2x2 mesh: the plain step's factor 7.8 and a model ratio 3.4 take the filter, and the
+k-point route, whose plain mixer converges in 9 iterations, needs 15 with it (5 -> 8 to 2e-4).  bcc Fe16 with spin at
+the Gamma point: the plain mixer reaches 2e-4 Ry at its 260th iteration; the rule takes the filter at iterations 4
+and 8 (q0 2.37, then 1.57) and the loop does not converge in 600 iterations, nor does Kerker's filter at q0 = 1.
+Neither a larger margin of the model's ratio (3: it keeps the plain mixer for Fe16, ratio 2.8, but loses the gains of
+Ni32 and Pd32 with spin, ratios 2.5 and 3.4 then 2.8: 196 and 29 iterations) nor a filter dropped after it acted (a
+limit of four iterations: the loop still stalls at 3.9e-3) separates them; the plain mixer's own path is fragile
+there (`PARSEC_MIXING_STALL=broyden` does not converge it either).  Unconverged in 200 iterations with either mixer: bcc Fe 54
+atoms with spin at Gamma and on a 2x2x2 mesh (the class rule ends at a residual of 4.2e-3 against 3.0e-2 on the mesh)
+and bcc Na 128 atoms at Gamma (a partly filled shell of levels at the Fermi level with few empty levels above it).  A
+finite dielectric constant in Kerker's form does not help the gapped cells (Si 8 / 64 / 216 with eps 12: 12 / 13 / 14
+iterations, MgO 8 with eps 3: 15).  Under `--mpi` (k-point pools, 2 ranks) every rank takes the same decisions: the
+Al 1x1x6 cells and Al256 end at the energies of one process (7.6e-13 Ry, and to the last digit), Ni32 in 55
+iterations against 56 (2.4e-7 Ry, the same moment); the MPI full-SCF runner of Gamma-point cells keeps the plain mixer.
+`PARSEC_MIXING_STALL=broyden` does not take the steps while the filter acts (a NOTE says so at the stall); where it
+takes them, the class checks end with a NOTE.
 
 ### Energy refinement by a hybrid functional
 
@@ -1533,8 +1592,9 @@ components, their references and libxc's citation under "Correlation data".
   and the first inner loop starts as every meta-GGA loop starts (the PBE
   potential of the start density, no orbital term yet); its inner loops
   restart their mixer (`Exx_Mixer_History: carry` is refused for them). The
-  density gradient follows the meta-GGA's form (`auto`: the orbital form for
-  r2SCAN0, SCAN0, M06-2X, the density form for TPSSh); in the orbital form the
+  density gradient follows the meta-GGA's form (`auto`: the orbital form, for
+  TPSSh with its edge at `tau_W`, `PARSEC_META_GGA_WEIZSAECKER_EDGE`; the
+  density form for TPSSh under its `off`); in the orbital form the
   inner loops converge as those of a GGA hybrid (NH3 r2SCAN0, h 0.16, one
   A100: 4 outer iterations of 12-20 inner ones, 88 s, against 3062 s in the
   density form). An exchange-only hybrid
@@ -1583,8 +1643,9 @@ The molecules of the meta-GGA references (FHI98PP `NCPPs/PBE` H, C, N, O;
 Quantum ESPRESSO 7.5 + libxc at 150 Ry, ecutfock 300 Ry, 20 bohr box, its
 hybrids TPSSh and r2SCAN0 stock, SCAN0 from a pw.x that takes libxc's
 exchange-only hybrid once); `E - E_PBE` in mRy, each code against its own
-PBE; the default form of the density gradient (`auto`: density form for TPSS
-and TPSSh, orbital form for the others); one A100, `Exx_Tolerance` 1e-8 Ry,
+PBE; the default form of the density gradient of these runs (`auto` then:
+density form for TPSS and TPSSh, orbital form for the others; since 29
+November 2026 the orbital form for all, `PARSEC_META_GGA_WEIZSAECKER_EDGE`); one A100, `Exx_Tolerance` 1e-8 Ry,
 `Convergence_Criterion` 1e-6 Ry, `Max_Iter` 200. M06-2X and the O2 TPSSh and
 r2SCAN0 have no Quantum ESPRESSO reference (Quantum ESPRESSO 7.5 aborts on
 M06-2X, and its O2 TPSSh and r2SCAN0 diverge before the exact exchange starts).
@@ -1749,7 +1810,8 @@ native SCAN and the libxc functionals smooth across `tau = tau_W` (as Quantum
 ESPRESSO); a libxc functional with a kink there (TPSS-type correlation, which
 clamps `z = tau_W/tau` at 1) has `tau` of each channel floored at `tau_W`
 with the exact derivatives, so that all its components see `z <= 1`
-(`LibXC_Enforce_FHC` sets it either way). `tau` of each channel of a libxc
+(`LibXC_Enforce_FHC` sets it either way; in the orbital form the points at
+the edge itself take the side `z < 1`, Method below). `tau` of each channel of a libxc
 meta-GGA is also floored at `LibXC_Tau_Threshold` (1e-12 Hartree/bohr^3): where
 every occupied orbital has a zero gradient (the bond centre of Si at the
 Gamma point) `tau` and `sigma` are round-off, and `z` of TPSS would be a
@@ -1769,15 +1831,28 @@ hybrids).
 - **The density gradient.** Two forms (`PARSEC_META_GGA_GRADIENT`):
   `orbital` takes `g = (d/h^3) sum_n f_n 2 q_n (G q_n)` from the orbitals,
   `density` takes the stencil gradient of the density, `G n`, as the GGAs do;
-  `auto` (the default) takes the orbital form for a functional whose
-  derivatives are continuous across `tau = tau_W` and the density form for
-  one with a kink there (TPSS-type correlation clamps `z = tau_W/tau <= 1`;
-  `LibXC_Enforce_FHC: .true.` floors `tau` at `tau_W`), decided by a probe of
-  the functional's derivatives at `tau_W (1 -+ 1e-6)` on a few densities and
-  gradients; `parsec.out` names the form and why. In the orbital form every
-  point of a one-orbital region sits at `tau = tau_W` up to round-off, and a
-  kink there makes those points change sides from one iteration to the next
-  (libxc TPSS on H2: the residual stays at 1e-2).
+  `auto` (the default) takes the orbital form; a probe of the functional's
+  derivatives at `tau_W (1 -+ 1e-6)` on a few densities and gradients finds
+  the functionals with a kink at `tau = tau_W` (TPSS-type correlation clamps
+  `z = tau_W/tau <= 1`; `LibXC_Enforce_FHC: .true.` floors `tau` at `tau_W`),
+  and `parsec.out` names the form and why. Where one orbital carries the
+  density of a channel (all of H2, the tails of every molecule) every point
+  sits at that edge: in the density form on either side by the
+  finite-difference error of `G n`, in the orbital form at `z = 1` up to
+  round-off. A kink there makes the points change sides from one iteration
+  to the next (libxc TPSS on H2 in either form: a charge-weighted residual
+  of 0.04 to 0.3 in 200 iterations). In the orbital form no change of the
+  orbitals raises `z` above 1 (Cauchy-Schwarz below), so the derivative at
+  the edge is that of the side `z < 1`: the points within round-off of it
+  (`tau_W/(1 + 1e-8) <= tau < tau_W (1 + 1e-14)`) are evaluated at
+  `tau_W (1 + 1e-14)` with the derivatives of that side, a point further
+  above it (a frozen core density in `n` and `g`, none in `tau`) keeps the
+  floor `tau_W` with its exact derivatives
+  (`PARSEC_META_GGA_WEIZSAECKER_EDGE=auto`, the default; `off`: the density
+  form for the functionals with the kink, as before). A functional with the
+  kink but without the floor (`LibXC_Enforce_FHC: .false.`), where the edge
+  cannot act, and the loops of `PARSEC_META_GGA_MIXING=output` or `linear`
+  keep the density form.
   On the grid only the orbital form keeps `tau >= |g|^2/(8n)` (Cauchy-Schwarz;
   equality where one orbital carries the density); with `G n`, `tau - tau_W`
   of the grid is noise of either sign in the tails and near the nuclei, which
@@ -1792,8 +1867,25 @@ hybrids).
   `2 sum_c [W_c G_c + G_c^T W_c]` of `W = de/dg`. The two forms differ by the
   grid error (first-order energy differences of at most 0.04 mRy at
   h = 0.20, 0.006 at 0.16 and 0.001 at 0.13 on the molecules of the
-  references). The functionals with a kink at `tau_W` keep the density form
-  and its convergence (libxc TPSS, H2O h = 0.30: 1e-7 in 19 iterations).
+  references). The functionals with a kink at `tau_W` converge in the
+  density form where few points sit at the edge (libxc TPSS, H2O h = 0.30:
+  1e-7 in 19 iterations) and not where many do (H2). With the edge (libxc
+  TPSS on an A100, 1e-6 Ry, `auto` against `off`, the filter bound
+  `gershgorin`): H2 in 24 and 13
+  iterations at h = 0.20 and 0.30 bohr (200 unconverged), the six molecules
+  of `examples/0d_meta_gga` in 25 to 50 (26 to 46), `E - E_PBE` within 0.07
+  mRy of QE's in both forms at h = 0.16 bohr, the two forms 0.001 to 0.007
+  mRy apart at 0.13 and the orbital form the nearer to QE at 0.20 (H2O
+  -0.04 against -0.18 mRy, O2 -0.16 against -0.46), the Si meshes of
+  `examples/3d_meta_gga` in 16 and 14 (18 and 17) within 3.4e-7 Ry, Si at
+  the Gamma point at h = 0.25 in 125 (200 unconverged), all under the
+  Gershgorin filter bound (with the targeted bound, the default since, the
+  meshes take 15 and 12, and the Gamma cell at h = 0.25 reaches 2e-4 Ry in
+  29 and not 1e-6 Ry in 200). It costs more per
+  iteration and memory (the term `W` in every Hamiltonian): first runs on
+  one A100, H2O, CH4, NH3 and O2 17 to 31 % longer (9 to 33 % in the
+  protocol of `examples/0d_meta_gga`), the device's peak 9 to
+  12 % higher (H2O 2.22 against 1.99 GB, O2 1.55 against 1.43 GB).
   SCAN itself is sensitive to `alpha` near 1 (its switching function): on CH4
   the energy converges to 1e-10 Ry within 16-30 iterations, while the SRE
   stays at 5e-6 to 2e-5 (h = 0.16-0.25), set by points of density 1e-5 to
@@ -1818,8 +1910,10 @@ hybrids).
 - **Energy.** The band energy holds `<psi|H_tau|psi>`; the total removes
   `2 h^3 sum (vtau_in tau + W_in . g)` (printed as `Integral_{2 vtau*tau}`
   under the energy corrections of `parsec.out`).
-- **Eigensolver.** The filter's upper bound takes in Gershgorin's bound of
-  the orbital term ([acceleration/README.md](acceleration/README.md#meta-gga-functionals-on-the-device)).
+- **Eigensolver.** The filter's upper bound takes in the orbital term: a
+  second short Lanczos recurrence from the rows where it is large
+  (`PARSEC_META_GGA_FILTER_BOUND=targeted`), or Gershgorin's bound of it
+  (`gershgorin`) ([acceleration/README.md](acceleration/README.md#meta-gga-functionals-on-the-device)).
 
 ### Accuracy and grid spacing
 
@@ -1978,25 +2072,37 @@ meV between 120 and 250 Ry.
 sampled at the Gamma point alone, every occupied orbital can have a zero
 gradient at the same points (in Si the bond centres, at the density
 maximum), where `tau` and `sigma` vanish together. A functional of
-`z = tau_W/tau` (TPSS; the density form of the gradient under `auto`) has
+`z = tau_W/tau` (TPSS) has
 `vtau` and `vsigma` growing like `1/tau` there: spikes of `vtau` on the grid
 points next to the centres, and a ratio of round-off on a point at the centre.
 Two defaults keep the loop of such a cell in hand: the smooth floor of `tau`
 of the functionals of `z` (`PARSEC_META_GGA_TAU_REGULARIZATION`) and the
 floor of the mixed `vtau`, which keeps Anderson's extrapolation from turning
 the kinetic coefficient `1 + vtau` negative (`PARSEC_META_GGA_VTAU_FLOOR`;
-without it the energy jumped by hundreds of Ry). Si at Gamma (`main.py`, the
-TPSS input of `examples/3d_meta_gga` with `Monkhorst_Pack_Grid 1 1 1`,
-1e-6 Ry; A100, 28 November 2026): h = 0.25 bohr converges in 181
-iterations (45 to the default 2e-4 Ry; 200 without the two, stalled at an
-SRE of 3e-2 to 0.17), `E - E_PBE` 0.25 mRy above QE's and the gap 65 meV
-below it; h = 0.40 in 21 (22). At h = 0.16 the loop still stalls (an SRE of
-0.07 to 0.3 in the last 100 of 200 iterations, also with `Chebyshev_Degree`
-30 or the factor 1e-2 of the floor): the spikes beside the centres widen the
-spectrum the filter covers, and its subspaces do not converge from step to
-step. A k-mesh avoids it: the 2x2x2 and 4x4x4 rows above converge in 18 and
-17 iterations, bit for bit with and without the two switches. SCAN and r2SCAN
-(written with `alpha`) are not affected.
+without it the energy jumped by hundreds of Ry). The orbital form of the
+gradient (`PARSEC_META_GGA_WEIZSAECKER_EDGE=auto`, Method) converges such a
+cell further: Si at Gamma (`main.py`, the TPSS input of
+`examples/3d_meta_gga` with `Monkhorst_Pack_Grid 1 1 1`; A100, 29 November
+2026) at the default 2e-4 Ry in 33 iterations at h = 0.16 bohr and 44 at
+0.25 (the density form, `off`: 200 unconverged and 173), at 1e-6 Ry in 125
+iterations at h = 0.25 and 35 at 0.40 (200 unconverged and 30); at h = 0.16
+the charge-weighted SRE then stays in a two-step cycle between 1e-5 and
+2.5e-4 to the 200th iteration (the density form between 1.8e-3 and 3.1e-2).
+At h = 0.25 `E - E_PBE` is -43.553 mRy, 0.12 mRy above QE's -43.673 (the
+density form 0.25 above), and the gap 3.753 eV, 48 meV below QE's 3.801
+(the density form 65 meV below). These runs had the filter bound
+`gershgorin`; with `targeted`, the default since, h = 0.25 does not reach
+1e-6 Ry in 200 iterations either (an SRE of 3.8e-5 to 2.8e-4 in the last
+50; h = 0.16 between 2.8e-6 and 1.8e-4, h = 0.40 converges in 17),
+while k-meshes and molecules converge as fast or faster (`PARSEC_META_GGA_FILTER_BOUND`).
+The largest eigensolver residual of the log stays at about
+4e-2 at h = 0.16 while the SCF residual falls to 1e-5, and the filter's
+bound is not what holds the cycle (with the Lanczos bound alone the loop of
+a NumPy TPSS on the CPU converges no further). A k-mesh
+avoids it: the 2x2x2 and 4x4x4 rows above converge in 15 and 12 iterations
+under the defaults (16 and 14 with the Gershgorin bound, 18 and 17 in the
+density form). SCAN and r2SCAN (written with `alpha`) are
+not affected.
 With `Spin_Polarization` such a cell met a NaN of libxc's polarized TPSS:
 `vsigma` where the gradients of the two channels are anti-parallel round-off
 with `|grad n|^2 = 0` (on the atoms, once the channels have become equal),
@@ -2027,10 +2133,11 @@ devices than sectors.
 | variable | default | meaning |
 |---|---|---|
 | `PARSEC_META_GGA_GRADIENT` | `auto` | `auto`, `orbital` or `density`: the density gradient (see Method) |
+| `PARSEC_META_GGA_WEIZSAECKER_EDGE` | `auto` | a functional floored at `tau_W` (a kink there; TPSS, TPSSh, `LibXC_Enforce_FHC: .true.`) takes the orbital form under `PARSEC_META_GGA_GRADIENT=auto` and `PARSEC_META_GGA_MIXING=joint`, and in the orbital form its points within round-off of `tau = tau_W` take the side `z < 1` (see Method); a kinked functional without the floor (`LibXC_Enforce_FHC: .false.`) keeps the density form; `off`: the density form for such a functional and the floor with its exact derivatives at every point (`PARSEC_FORTRAN_NUMERICS=on` gives `off`) |
 | `PARSEC_META_GGA_ANDERSON` | `weighted` | `weighted` or `plain`: the inner products of Anderson's least squares |
-| `PARSEC_META_GGA_MIXING` | `joint` | `joint` mixes `(V, vtau[, W])`; `output` takes `vtau_out` unmixed and `linear` mixes `vtau` linearly (density form only) |
+| `PARSEC_META_GGA_MIXING` | `joint` | `joint` mixes `(V, vtau[, W])`; `output` takes `vtau_out` unmixed and `linear` mixes `vtau` linearly (density form only: under them `PARSEC_META_GGA_GRADIENT=auto` gives a functional floored at `tau_W`, TPSS, the density form, as before `PARSEC_META_GGA_WEIZSAECKER_EDGE`; an explicit `orbital` is refused) |
 | `PARSEC_META_GGA_VTAU_FLOOR` | `auto` | `auto` holds the mixed `vtau` of the next Hamiltonian at or above `min(-1/2, min vtau_out)` of the iteration, so that Anderson's extrapolation cannot turn the kinetic coefficient `1 + vtau` negative (a fixed point is never cut; where it acts the log prints a NOTE); `off` keeps the mixed `vtau` as it is |
-| `PARSEC_META_GGA_FILTER_BOUND` | `gershgorin` | the filter's upper bound with the orbital term: `gershgorin` adds the term's Gershgorin bound to the last bound without it (safe; H2O at h = 0.16-0.20 bohr takes 36-42 % more SCF time than without it, k04 none); `targeted` runs a second short Lanczos recurrence from the term's largest rows; `lanczos` leaves the term out (comparisons only; the filter can fail) |
+| `PARSEC_META_GGA_FILTER_BOUND` | `targeted` | the filter's upper bound with the orbital term: `targeted` (the default since 29 November 2026) runs a second short Lanczos recurrence from the term's Gershgorin row sums times random signs (drawn once per grid size), which overlap the localized eigenvectors of a spike of `vtau`, and takes the larger of the two Lanczos bounds (host, device cluster and cell, k-point and CPU-backend operators; the operators of k-point sectors, `kpoint_sectors` and `sector_bloch_meta_gga`, have no start vector and keep `gershgorin`); `gershgorin` (the default before) adds the term's Gershgorin bound to the bound without it (safe, but four to five times the top of the spectrum where the spikes are wide; the CPU backends' operators carried no term then, so their bound was the Lanczos bound alone, and they keep it under `gershgorin`); `lanczos` leaves the term out (comparisons only). First runs on one A100 (empty kernel caches), `targeted` / `gershgorin`, s (iterations): a moved triclinic Si2 cell with SCAN at h = 0.5 bohr 9.6 / 11.9 (35 / 123) and 9.9 / 15.0 (37 / 226), CH4 TPSS 23.7 / 26.1 (25 / 38), N2 r2SCAN 21.2 / 24.0 (20 / 35), O2 SCAN 41.1 / 43.9 (31 / 41), Si 4x4x4 SCAN 22.7 / 24.3 (17 / 19), NH3 TPSS 50.7 / 52.1 (47 / 50), H2O SCAN 38.0 / 38.2 (44 / 45), Si 2x2x2 TPSS 11.8 / 11.8 (15 / 16), O2 TPSS 38.9 / 37.8 (34 / 35), Si 2x2x2 SCAN 13.8 / 13.4 (17 / 20), H2O TPSS 31.3 / 29.9 (30 / 30); 313 / 328 s in all (the second recurrence of the k-points applies the whole Hamiltonian, the bare bound of `gershgorin` the Hamiltonian without the term). On the CPU backends, where `gershgorin` keeps the Lanczos bound alone of before, `targeted` costs iterations: SCF iterations to 1e-6 Ry, `targeted` / before (eight threads of the A100 node), the triclinic cell 35 / 28 and 37 / 35, H2O SCAN at h = 0.25 bohr 27 / 25, Si 2x2x2 SCAN at h = 0.25 16 / 20, 115 / 108 in all (+6 %); the price of a bound that covers a spike of `vtau` the Lanczos recurrence from a random start can miss; `PARSEC_FORTRAN_NUMERICS=on` takes `gershgorin` |
 | `PARSEC_META_GGA_DENSITY_CUT` | `off` | `low,high` (bohr^-3): below `low` the energy is the functional's own `alpha = 1` GGA limit `e(n, sigma, tau_W + tau_unif)`, between `low` and `high` a quintic switch in `log n`, with exact derivatives |
 | `PARSEC_META_GGA_TAU_REGULARIZATION` | `auto` | a functional of `z = tau_W/tau` (TPSS-type, found by a probe) sees `tau + tau_r exp(-tau/tau_r)`, `tau_r = 3e-3 tau_unif(n)`, where every orbital is flat (`tau < 0.12 tau_unif`, else `tau` exactly), with exact derivatives; a positive number sets the factor; `off` gives `tau` as it is. SCAN and r2SCAN are not affected (see the limitation above) |
 | `PARSEC_SCAN_TAU_FLOOR` | - | `weizsaecker` floors `tau` at `tau_W` for the native SCAN |
@@ -2531,8 +2638,14 @@ Eigensolver and SCF controls (`Input/solver_options.py`, measured in the 1.5 rou
   `PARSEC_FILTER_DEGREE_STALL=auto` (since 23 November 2026) gives a loop that goes twenty iterations without
   halving its weighted SRE after the first drop its starting degree back, which rescues loops that stall there
   (the broken-symmetry O2 pair of the consistency matrix) but lengthens some loops that converge without it.
-- The default eigensolver stays CHEBDAV (1.5's is CHEBFF): CHEBFF is faster on the large clusters, whose inputs
-  write it, and slower or less accurate at the same criterion on Si28H36 and on periodic cells.
+- The first solve of an input without an `Eigensolver` line (`Input/first_solve_default.py`,
+  `PARSEC_DEFAULT_FIRST_SOLVE`): CHEBDAV, the earlier PARSEC's default (1.5's is CHEBFF), and since 30 November 2026
+  CHEBFF from the pseudo-atomic start in its place where that start fills a first solve of the accelerated driver
+  (`auto`; a gapped closed shell without spin, 2-8 times faster on the larger clusters and cells); every other first
+  solve keeps CHEBDAV, because from random vectors CHEBFF ended metals at the default criterion with the energy
+  still falling (mRy above CHEBDAV's). `on` takes CHEBFF for every such input, as 1.5; `off` CHEBDAV alone (also
+  under `PARSEC_FORTRAN_NUMERICS=on`). A cluster with self-consistent spin-orbit coupling takes CHEBFF under every
+  value: its spinor loop runs no other first solve (CHEBDAV stopped such an input before).
 - Opt-in labels of 1.5: `Vector_Rng_Seed` (start vectors of the first solve; -1 a seed from the clock, named in a
   warning), `Smart_Subspace` (1.5's SUBSPACE lower bound, on the reference and the device filters since 8 November
   2026, see [Bulk cells: the SUBSPACE lower bound](#bulk-cells-the-subspace-lower-bound)), `Chebyshev_Scaled`,

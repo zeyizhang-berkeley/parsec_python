@@ -50,6 +50,7 @@ from ..V_ion import (
     apply_fourier_filters,
     build_nonlocal_projectors,
     check_core_density,
+    filtered_cores,
     ionic_charge,
     load_pseudopotentials,
     normalize_density,
@@ -363,7 +364,8 @@ def _atom_dependent_parts(
     core_density = check_core_density(
         superpose_atomic_density(
             grid, atoms, pseudopotentials, problem.pseudopotentials, lattice_vectors, core=True
-        )
+        ),
+        clip=not filtered_cores(pseudopotentials),
     )
     core_density_seconds = time.perf_counter() - stage_start
 

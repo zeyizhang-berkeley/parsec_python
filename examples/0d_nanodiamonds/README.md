@@ -132,10 +132,10 @@ A run is reported as `ok` when its total energy lies within the
 numerics and route, the weighted D2d sectors (the default route since
 15 November 2026) or the four sectors of D2 (`--abelian`,
 `PARSEC_ORBITAL_GROUP=abelian`): other GPU counts, first solves and the two
-launchers give energies within it (on D2d `main.py` and the runner lie 1.5e-6
-to 3.5e-6 Ry apart for k06 to k08 of `gpu_benchmark/` on four A100 and up to
-1.7e-5 Ry apart for k00 to k06 of `fortran_comparison/` on one, where the
-runner takes up to 32 SCF steps instead of 12). The two routes give energies
+launchers give energies within it (on D2d `main.py` and the runner lie up to
+1.7e-5 Ry apart for k06 to k08 of `gpu_benchmark/` on four A100 and for k00 to
+k06 of `fortran_comparison/` on one, where the runner takes up to 32 SCF steps
+instead of 12). The two routes give energies
 up to 2.1e-4 Ry apart (k14; 4.0e-5 Ry for k00 to k06 of
 `fortran_comparison/`). With `--abelian` a run is `ok` within 1e-5 Ry of a
 reference of the D2 route made with the same launcher: at the code's numerics
@@ -164,18 +164,25 @@ That run compiles the CUDA kernels into CuPy's cache, as the warm-up runs
 before the reference times did; `--no-warmup` skips it. Use the default
 launcher for timing comparisons. `--launcher main` runs `main.py` with the
 code's defaults, without the launch settings of the runner; its Hartree
-solver runs on the GPU as well. With the code of 28 November 2026 on the four
-A100 of one node, k06 took 10.0 to 11.1 s with `main.py` against 4.3 to 5.0 s
-with the runner (six runs each after a warm-up), most of the difference
-in the first eigensolve (3.8 against 0.7 s), with total energies 3.5e-6 Ry
-apart. `main.py` took 4.5 and 4.8 s with the three differences of the
-runner's launch together: disjoint groups of GPUs for the sectors
-(`PARSEC_SECTOR_DEVICE_POOL=off`; by default one process spreads every sector
-over its four GPUs and solves them in turn), the `PARSEC_*` settings that
-`scripts/run_multi_gpu_scf.sh` exports, and its thread counts (16 OpenMP and
-4 BLAS threads against 28 and the library's default); each of them alone gave
-8.2 to 9.1 s. `main.py` reads a copy of each input in its run folder, where
-it also writes `parsec.dat`.
+solver runs on the GPU as well. Since 29 November 2026 one process on four
+GPUs solves the four weighted sectors of these clusters as tasks, each whole
+on its GPU with the pseudo-atomic start of one GPU (the device pool only where
+the sectors do not fit that way, `PARSEC_CUPY_SECTOR_POOL_MIN_GAIN`), records
+filter graphs for the sectors it filters at once
+(`PARSEC_CUPY_FILTER_GRAPHS=auto`), takes at most four BLAS
+threads in its SCF loops (`PARSEC_GPU_BLAS_THREADS`) and creates the CUDA
+contexts of its GPUs beside its preparation, as the runner does. On the four
+A100 of one node (after a warm-up) k06, k07 and k08 took 4.6, 6.7 and 9.5 s
+with `main.py` against 4.4 to 4.6, 6.5 and 8.7 s with the runner and 6.9, 12.0
+and 15.3 s with `main.py` on one GPU; k05 and k06 of `fortran_comparison/`
+4.3 and 4.5 s in 12 SCF steps, as on one GPU (5.1 and 6.6 s), where the
+runner starts from random vectors and takes 32 and 28 steps (6.5 and 7.3 s).
+`main.py` and the runner then lie up to 1.7e-5 Ry apart on D2d (the
+pseudo-atomic start against random vectors), within the criterion. With the
+code of 28 November 2026 `main.py` spread every sector over the four GPUs and
+started them from random vectors: k06 took 10.0 to 11.1 s, k05 and k06 of
+`fortran_comparison/` 41 and 24 SCF steps (16 to 17 s). `main.py` reads a
+copy of each input in its run folder, where it also writes `parsec.dat`.
 
 ## Running this code by hand
 

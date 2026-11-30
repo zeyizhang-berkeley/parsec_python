@@ -78,7 +78,9 @@ class PeriodicSymmetryOptionTests(unittest.TestCase):
         self.assertEqual(_periodic_solver_symmetry(ignored, "auto", "off"), "auto")
 
     def test_unknown_switch_values_are_refused(self) -> None:
-        for name in ("PARSEC_GENERALIZED_FORCE_WEDGE", "PARSEC_PERIODIC_SUPERCELL_GROUP"):
+        for name in (
+            "PARSEC_GENERALIZED_FORCE_WEDGE", "PARSEC_GENERALIZED_CONFINED_WEDGE", "PARSEC_PERIODIC_SUPERCELL_GROUP"
+        ):
             with self.subTest(name=name), patch.dict(os.environ, {name: "maybe"}):
                 error = StringIO()
                 with tempfile.TemporaryDirectory() as folder:

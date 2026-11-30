@@ -1313,6 +1313,12 @@ class HostKineticHamiltonian:
     def spectral_margin(self) -> float:
         return float(self.term.spectral_margin)
 
+    @property
+    def spectral_start_vector(self):
+        """The Gershgorin row sums of the term (the start of the targeted Lanczos bound)."""
+
+        return self.term.spectral_start_vector
+
     def without_orbital_term(self):
         """The bound CPU Hamiltonian without the term (the bare spectral bound)."""
 
@@ -1333,7 +1339,15 @@ class HostKineticHamiltonian:
     def as_linear_operator(self):
         from scipy.sparse.linalg import LinearOperator
 
-        return LinearOperator(self.shape, matvec=self.apply, matmat=self.apply, rmatvec=self.apply, dtype=np.float64)
+        operator = LinearOperator(self.shape, matvec=self.apply, matmat=self.apply, rmatvec=self.apply, dtype=np.float64)
+        from parsec_python.Eigensolvers.spectral_bounds import filter_bound_policy
+
+        if filter_bound_policy() == "targeted":
+            # PARSEC_META_GGA_FILTER_BOUND=targeted: the eigensolvers' bounds read the term through the wrapper
+            # (under gershgorin and lanczos the wrapper carries no term: the Lanczos bound alone, as before)
+            operator.spectral_margin = self.spectral_margin
+            operator.spectral_start_vector = self.spectral_start_vector
+        return operator
 
     def as_eigensolver_operator(self):
         return self.as_linear_operator()

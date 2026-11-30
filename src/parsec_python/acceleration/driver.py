@@ -591,7 +591,7 @@ def spin_cell_group_refusal(reason: str) -> str:
 
 
 def periodic_sector_refusal(
-    problem, *, hybrid_sectors: bool = False, features: bool = False, ranks: bool = False
+    problem, *, hybrid_sectors: bool = False, features: bool = False, ranks: bool = False, host: bool = False
 ) -> str | None:
     """Why a periodic cell cannot be solved in the sectors of the Gamma route, or ``None``.
 
@@ -640,6 +640,11 @@ def periodic_sector_refusal(
     ``PARSEC_GAMMA_META_GGA_SECTORS``, ``PARSEC_GAMMA_LIBXC_SECTORS``:
     :mod:`.SCF.gamma_features`); not with a hybrid.  The other callers keep
     refusing them.
+
+    ``host``: the cell runs in the host sectors of a CPU backend with the floors of ``auto``
+    (``Eigensolvers/host_sectors.host_cell_any_size``): LDA+U and a meta-GGA take them without the floors of their
+    switches, which weigh the fixed work of a sector on a device (the floor of the host cell decides, since
+    2026-11-29, ``PARSEC_CPU_LDAU_SECTORS``, ``PARSEC_CPU_META_GGA_SECTORS``).
     """
 
     from parsec_python.Grid import kpoint_sampling
@@ -671,7 +676,9 @@ def periodic_sector_refusal(
     # A cell in the frame of its grid indices takes libxc, TS and LDA+U from the floor of the cell, not from the
     # floors of their switches (_frame_feature_floors, since 2026-11-28)
     feature_floors = not _frame_feature_floors(problem, features=features)
-    functional_refusal = meta_gga_or_libxc_refusal(problem, features=features, feature_floors=feature_floors)
+    functional_refusal = meta_gga_or_libxc_refusal(
+        problem, features=features, feature_floors=feature_floors, **({"meta_floor": False} if host else {})
+    )
     if functional_refusal is not None:
         return functional_refusal
     if not np.allclose(lattice, np.diag(np.diag(lattice)), atol=1.0e-10):
@@ -680,7 +687,11 @@ def periodic_sector_refusal(
         )
         if oblique_refusal is not None:
             return oblique_refusal
-    return correction_refusal(problem, features=features, feature_floors=feature_floors)
+    # (LDA+U on the ranks of the MPI runner under PARSEC_MPI_LDAU=auto, SCF/hubbard_mpi.py; in the host sectors of a
+    # CPU backend without the floor of its switch)
+    return correction_refusal(
+        problem, features=features, feature_floors=feature_floors, ranks=ranks, ldau_floor=not host
+    )
 
 
 _OBLIQUE_REASON = "an oblique cell (lattice vectors not along the Cartesian axes)"
@@ -1418,7 +1429,9 @@ def _frame_spin_floor_cell(problem) -> bool:
     return oblique_sectors_setting() == "auto" and _index_frame_cell(problem)
 
 
-def _orbital_group_refusal(problem, spin_polarized: bool, mpi_context, *, basis: int | None = None) -> str | None:
+def _orbital_group_refusal(
+    problem, spin_polarized: bool, mpi_context, *, basis: int | None = None, host: bool = False
+) -> str | None:
     """Why the orbitals keep the abelian group of before, or ``None`` where the weighted sectors serve.
 
     The sectors of a subgroup with weights (:class:`.Symmetry.PointGroupReduction`) solve one partner of a
@@ -1463,6 +1476,11 @@ def _orbital_group_refusal(problem, spin_polarized: bool, mpi_context, *, basis:
         hybrid_refusal = _weighted_hybrid_refusal(problem, mpi_context)
         if hybrid_refusal is not None:
             return hybrid_refusal
+        if host and getattr(scf, "is_hybrid", False):
+            # (the Fock loop of a CPU backend, SCF/host_hybrid.py: the abelian sectors, whose states are each in one
+            # sector; in the weighted sectors of a cell the host loop did not converge, and those of a cluster are
+            # not taken without that understood)
+            return "a hybrid functional on a CPU backend"
     if getattr(scf, "is_meta_gga", False) and (
         weighted_input_setting("meta_gga") == "off"
         or (getattr(problem, "periodic_cell", None) is not None and weighted_input_setting("meta_gga_cell") == "off")
@@ -3832,6 +3850,14 @@ def _planned_sector_device_groups(
     }
 
 
+def _device_random_requested() -> bool:
+    """``PARSEC_CUPY_DEVICE_RANDOM`` (``Eigensolvers/lapack_random.device_random_requested``)."""
+
+    from .Eigensolvers.lapack_random import device_random_requested
+
+    return device_random_requested()
+
+
 def _process_placement_refusal(reference) -> str | None:
     """Why one process keeps the cyclic deal of its sectors although it places them by size, or ``None``.
 
@@ -3934,7 +3960,11 @@ def _process_sector_placement(reference, decomposition, device_ids, filter_plan=
         process_sector_placement_setting,
     )
 
+    from .Eigensolvers.process_pool import process_pool_min_gain
+
     setting = process_sector_placement_setting()
+    # (read here, at the preparation, also where it decides nothing: a wrong value stops the run before the SCF)
+    process_pool_min_gain()
     if setting == "cyclic" or len(tuple(device_ids)) < 2:
         return None, None, None
     refusal = _process_placement_refusal(reference)
@@ -3950,7 +3980,10 @@ def _process_sector_placement(reference, decomposition, device_ids, filter_plan=
         record = process_placement_record(groups, device_ids, int(decomposition.representation_count))
         return groups, divided, f"{record}; {one_device}"
     notes: list[str] = []
-    groups = process_sector_device_groups(decomposition, device_ids, filter_plan, divided=divided, notes=notes)
+    # (both channels' bases where the run is spin-polarized, for the memory of disjoint groups)
+    channels = 2 if getattr(getattr(getattr(reference, "input", None), "scf", None), "spin_polarized", False) else 1
+    groups = process_sector_device_groups(decomposition, device_ids, filter_plan, divided=divided, notes=notes,
+                                          channels=channels)
     # The record of the placement with the reason of a pool decision (PARSEC_CUPY_SECTOR_POOL_MIN_BYTES).
     note = None
     if groups and notes:
@@ -5248,7 +5281,16 @@ def _refuse_hybrid_routes(problem, *, backend, mpi_context) -> None:
             f"the self-consistent hybrid functional {label!r} needs an MPI sector context made "
             "for the exchange (MPISectorContext(comm, exchange=True), as the MPI runner makes it)"
         )
-    if str(backend).lower() not in ("auto", "cupy"):
+    from .Eigensolvers.host_sectors import cpu_hybrid_sectors_setting
+
+    host_cluster = (
+        str(backend).lower() in ("native", "scipy")
+        and mpi_context is None
+        and getattr(problem, "periodic_cell", None) is None
+        and cpu_hybrid_sectors_setting() == "auto"
+    )
+    if str(backend).lower() not in ("auto", "cupy") and not host_cluster:
+        # (a cluster on a CPU backend in one process: the exchange on the host, PARSEC_CPU_HYBRID_SECTORS=auto)
         raise NotImplementedError(
             f"the self-consistent hybrid functional {label!r} runs on the CuPy backend of the "
             "accelerated path; use --backend auto or cupy, or the reference solver "
@@ -5682,12 +5724,19 @@ def _prepare_single_point(
     from .V_xc.meta_gga_xc import device_meta_gga_orbits_setting
 
     device_meta_gga_orbits_setting()
-    from parsec_python.SCF.meta_gga import meta_gga_vtau_floor
+    from parsec_python.SCF.meta_gga import meta_gga_mixing, meta_gga_vtau_floor
+    from parsec_python.V_xc.meta_gga import meta_gga_weizsaecker_edge
     from parsec_python.V_xc.tau_regularization import tau_regularization
 
-    # (and PARSEC_META_GGA_VTAU_FLOOR and PARSEC_META_GGA_TAU_REGULARIZATION of a meta-GGA's loop and functional)
+    # (and PARSEC_META_GGA_VTAU_FLOOR, PARSEC_META_GGA_TAU_REGULARIZATION, PARSEC_META_GGA_WEIZSAECKER_EDGE,
+    # PARSEC_META_GGA_MIXING and PARSEC_META_GGA_FILTER_BOUND of a meta-GGA's loop, functional and filter)
+    from parsec_python.Eigensolvers.spectral_bounds import filter_bound_policy
+
     meta_gga_vtau_floor()
     tau_regularization()
+    meta_gga_weizsaecker_edge()
+    meta_gga_mixing()
+    filter_bound_policy()
     from .Forces.sector_symmetry import fortran_sector_forces_setting
 
     # (and PARSEC_FORTRAN_SECTOR_FORCES, which compute_forces and move_atoms read for a cell of the Fortran-derived
@@ -5727,8 +5776,12 @@ def _prepare_single_point(
     ldau_sector_forces_setting()
     from .Hamiltonian.hubbard_device import ldau_weighted_sectors_setting
 
-    # (PARSEC_LDAU_WEIGHTED_SECTORS too, which _orbital_group_refusal reads for an LDA+U run only)
+    # (PARSEC_LDAU_WEIGHTED_SECTORS too, which _orbital_group_refusal reads for an LDA+U run only, and PARSEC_MPI_LDAU,
+    # LDA+U on the ranks of the MPI runner)
     ldau_weighted_sectors_setting()
+    from .SCF.hubbard_mpi import mpi_ldau_setting
+
+    mpi_ldau_setting()
     from .Symmetry.axis_reflection import slab_wire_sectors_setting
     from .Symmetry.oblique_frame import oblique_sectors_setting
 
@@ -5750,6 +5803,11 @@ def _prepare_single_point(
     # An unpolarized Gamma-point hybrid on the ranks of the MPI runner: its sectors or the one sector of the identity
     # (_mpi_periodic_hybrid, since 2026-11-22; None: not such a run).
     mpi_hybrid = _mpi_periodic_hybrid(problem, mpi_context) if is_periodic else None
+    # A cell in the sectors of a CPU backend (PARSEC_CPU_SECTORS): the floors of auto weigh the fixed work of a sector
+    # on a device, which the host does not have; its sectors take every size there (an integer or off as given).
+    from .Eigensolvers.host_sectors import HOST_CELL_FLOOR_ENTRIES, host_cell_any_size as _host_cell_any_size
+
+    host_cell_floors = is_periodic and _host_cell_any_size(problem, backend, mpi_context)
     periodic_refusal = (
         periodic_sector_refusal(
             problem,
@@ -5759,6 +5817,8 @@ def _prepare_single_point(
             features=mpi_context is None,
             # the ranks of the MPI runner: oblique cells, wires and slabs in their sectors (as in one process)
             ranks=mpi_context is not None,
+            # (and LDA+U and a meta-GGA there without the floors of their switches)
+            host=host_cell_floors,
         )
         if is_periodic
         else None
@@ -5776,11 +5836,7 @@ def _prepare_single_point(
     periodic_floor = periodic_sector_floor_setting()
     # (and PARSEC_PERIODIC_SPIN_SECTOR_FLOOR, the floor of a spin-polarized cell)
     periodic_spin_floor = periodic_spin_sector_floor_setting()
-    # A cell in the sectors of a CPU backend (PARSEC_CPU_SECTORS): the floors of auto weigh the fixed work of a sector
-    # on a device, which the host does not have; its sectors take every size there (an integer or off as given).
-    from .Eigensolvers.host_sectors import HOST_CELL_FLOOR_ENTRIES, host_cell_any_size as _host_cell_any_size
-
-    host_cell_any_size = is_periodic and periodic_symmetry and _host_cell_any_size(problem, backend, mpi_context)
+    host_cell_any_size = periodic_symmetry and host_cell_floors
     from .Symmetry.axis_reflection import sector_overhead_entries
 
     # (and PARSEC_SECTOR_OVERHEAD, the fixed cost of a sector in the choice of the weighted plan of a cell)
@@ -5789,6 +5845,10 @@ def _prepare_single_point(
     from .Symmetry.sector_shares import weighted_first_share_setting
 
     weighted_first_share_setting()
+    from parsec_python.Eigensolvers.chebdav_completion import completion_setting
+
+    # (PARSEC_CHEBDAV_COMPLETION, read by every CHEBDAV first solve)
+    completion_setting()
     # (PARSEC_BAND_KPOINT_SECTORS, read by the band stage after the SCF)
     band_kpoint_sectors_setting()
     # An unpolarized cell whose basis is below the floor keeps the full grid in one process
@@ -5915,6 +5975,16 @@ def _prepare_single_point(
     # devices share: its first step comes after the preparation too.
     shared_ritz_pipeline = ritz_pipeline()
     shared_exchange_copies = "strided" if strided_exchange_requested() else "packed"
+    # A hybrid on a CPU backend (the host Fock loop, PARSEC_CPU_HYBRID_SECTORS) keeps the abelian group
+    # (_orbital_group_refusal); decided from the backend the run resolves to.
+    host_backend = False
+    if bool(getattr(getattr(problem, "scf", None), "is_hybrid", False)):
+        try:
+            from .backends.selection import resolve_backend as _resolve_backend
+
+            host_backend = _resolve_backend(backend, problem).selected != "cupy"
+        except Exception:  # (a backend that cannot be resolved is refused later, with its reason)
+            host_backend = False
     if is_periodic or symmetry_mode == "off":
         # No symmetry is looked for: nobody waits for a reduction.  (A
         # periodic cell detects its point group in line below; its ionic
@@ -5930,13 +6000,13 @@ def _prepare_single_point(
             stages=stages,
         )
         preparation.symmetry_maps.point_group_wanted = (
-            _orbital_group_refusal(problem, spin_polarized, mpi_context) is None
+            _orbital_group_refusal(problem, spin_polarized, mpi_context, host=host_backend) is None
         )
         if spin_polarized and spin_floor > 0:
             # (decided again on the grid: the floor of the weighted spin sectors, as the detection in line decides)
             preparation.symmetry_maps.point_group_wanted_for = lambda grid: (
                 _orbital_group_refusal(
-                    problem, spin_polarized, mpi_context, basis=_spin_floor_basis(problem, grid)
+                    problem, spin_polarized, mpi_context, basis=_spin_floor_basis(problem, grid), host=host_backend
                 )
                 is None
             )
@@ -6103,6 +6173,7 @@ def _prepare_single_point(
                 mpi_context,
                 # (counted only where a floor is given: none under auto, SPIN_FLOOR_ENTRIES = 0)
                 basis=_spin_floor_basis(problem, reference.grid) if spin_polarized and spin_floor > 0 else None,
+                host=host_backend,
             )
             if candidate.group_order > 1 or is_periodic:
                 # A spin or occup.in run that keeps the abelian group by the rules of 2026-11-21 says so at every
@@ -8501,8 +8572,7 @@ def _prepare_single_point(
                 "gpu_initial_random_basis",
                 (
                     "bit-exact device DLARNV for initial CHEBFF basis"
-                    if os.environ.get("PARSEC_CUPY_DEVICE_RANDOM", "0").lower()
-                    in {"1", "true", "on"}
+                    if _device_random_requested()
                     else "bit-exact host DLARNV before device upload"
                 ),
             ),
@@ -9201,6 +9271,17 @@ def _prepare_single_point(
     hubbard_device = device_hubbard_for(
         reference, implementation, symmetry_eigensolver, selection.selected
     )
+    if host_sectors and hubbard_device is None:
+        # (the sectors of a CPU backend: the term of each sector beside its host operator, PARSEC_CPU_LDAU_SECTORS)
+        from .Hamiltonian.host_sector_terms import host_sector_hubbard_for
+
+        hubbard_device = host_sector_hubbard_for(reference, implementation, symmetry_eigensolver)
+    if hubbard_device is not None and mpi_context is not None:
+        # Several ranks: the coefficients, occupation matrices and forces of the term are commands to all of them
+        # (SCF/hubbard_mpi.py, PARSEC_MPI_LDAU).
+        from .SCF.hubbard_mpi import ranks_hubbard
+
+        hubbard_device = ranks_hubbard(hubbard_device, mpi_context, symmetry_eigensolver, lambda: reference)
     dispersion_device = None
     if selection.selected == "cupy" and getattr(
         getattr(problem, "scf", None), "van_der_waals", False
@@ -9211,16 +9292,33 @@ def _prepare_single_point(
     # A hybrid functional: its exact exchange in the device Hamiltonians.
     from .SCF.hybrid import device_exchange_for
 
-    exchange_device = device_exchange_for(
-        reference,
-        implementation,
-        symmetry_eigensolver,
-        selected_backend=selection.selected,
-        # The structure of the present atoms (move_atoms rebinds it).
-        start_xc=_start_xc_with_reducer(
-            hybrid_start_xc, lambda: reference, scf_reducer, spin_sectors=spin_sectors
-        ),
-    )
+    hybrid_start = _start_xc_with_reducer(hybrid_start_xc, lambda: reference, scf_reducer, spin_sectors=spin_sectors)
+    from .Eigensolvers.host_sectors import cpu_hybrid_sectors_setting
+
+    if (
+        selection.selected != "cupy"
+        and getattr(getattr(reference.input, "scf", None), "is_hybrid", False)
+        and cpu_hybrid_sectors_setting() == "auto"
+        and not is_periodic
+        and mpi_context is None
+    ):
+        # A cluster on a CPU backend in one process (PARSEC_CPU_HYBRID_SECTORS): the exchange of the reference path on
+        # the host, its blocks bound to the host sectors or its term to the full grid (SCF/host_hybrid.py).  A cell
+        # and the ranks of an MPI run are refused below as before, whatever backend string resolved to the CPU.
+        from .SCF.host_hybrid import host_exchange_for
+
+        exchange_device = host_exchange_for(
+            reference, implementation, symmetry_eigensolver if host_sectors else None, start_xc=hybrid_start
+        )
+    else:
+        exchange_device = device_exchange_for(
+            reference,
+            implementation,
+            symmetry_eigensolver,
+            selected_backend=selection.selected,
+            # The structure of the present atoms (move_atoms rebinds it).
+            start_xc=hybrid_start,
+        )
     if exchange_device is not None and mpi_context is not None:
         # Several ranks: every piece of the Fock loop is a command to all of
         # them, and this rank's service answers it (SCF/hybrid_mpi.py).
@@ -9229,7 +9327,7 @@ def _prepare_single_point(
         exchange_device = mpi_device_exchange_for(
             exchange_device, mpi_context, symmetry_eigensolver, reference
         )
-    if exchange_device is not None and symmetry_eigensolver is not None:
+    if exchange_device is not None and symmetry_eigensolver is not None and selection.selected == "cupy":
         # The memory rules of the sectors count what the hybrid keeps on the
         # devices: its device XC evaluators and the exchange (xi, the
         # expansions, the Kronecker plans and the tile work), so that the
@@ -9295,6 +9393,18 @@ def _prepare_single_point(
                     f"{sum(resident.values())} B)",
                 ),
             ),
+        )
+        stages.add("meta_gga_term", stage_started)
+    elif host_sectors and getattr(getattr(getattr(reference, "input", None), "scf", None), "is_meta_gga", False):
+        # (the sectors of a CPU backend: the derivatives between them on the host, PARSEC_CPU_META_GGA_SECTORS)
+        from .Hamiltonian.host_sector_terms import host_sector_meta_gga_for
+
+        stage_started = perf_counter()
+        meta_gga_device = host_sector_meta_gga_for(reference, implementation, symmetry_eigensolver, scf_reducer)
+        implementation.info = replace(
+            implementation.info,
+            details=implementation.info.details
+            + (("meta_gga_term", "-div(vtau grad) as sum_a B_a^T diag(vtau) B_a of every sector, CSR on the host"),),
         )
         stages.add("meta_gga_term", stage_started)
     # Spin_Symmetry_Sectors: the adapter of the two channels' orbit fields,
@@ -9546,9 +9656,10 @@ def _refuse_corrections(problem, *, is_periodic: bool, mpi_context) -> None:
 
     It covers both for clusters, unpolarized and spin-polarized, and for the
     Gamma point of a bulk cell, in one process (Hamiltonian.hubbard_device,
-    Energy.dispersion_device); the accelerated command line sends the others
-    to the reference solver, whose k-point drivers run them on its device
-    workers.
+    Energy.dispersion_device), and LDA+U on the ranks of the MPI full-SCF
+    runner under ``PARSEC_MPI_LDAU=auto`` (SCF/hubbard_mpi.py); the
+    accelerated command line sends the others to the reference solver, whose
+    k-point drivers run them on its device workers.
     """
 
     species = getattr(problem, "pseudopotentials", {}).values()
@@ -9560,10 +9671,15 @@ def _refuse_corrections(problem, *, is_periodic: bool, mpi_context) -> None:
             "the input with parsec_python/reference_main.py"
         )
     if hubbard and mpi_context is not None:
-        raise NotImplementedError(
-            "LDA+U is not implemented for the MPI SCF of several ranks; run it in "
-            "one process (--serial-control)"
-        )
+        # The ranks of the full-SCF runner carry the term under PARSEC_MPI_LDAU=auto (SCF/hubbard_mpi.py); off refuses
+        # it with the message of before.
+        from .SCF.hubbard_mpi import mpi_ldau_setting
+
+        if mpi_ldau_setting() == "off":
+            raise NotImplementedError(
+                "LDA+U is not implemented for the MPI SCF of several ranks; run it in "
+                "one process (--serial-control)"
+            )
     if (
         hubbard
         and is_periodic
@@ -11291,17 +11407,26 @@ def run_scf(
             callback(_stability_skipped_record(
                 "it solves both spin channels without the symmetry sectors of the spin guard (the full grid)"
             ))
-    if fallback is None:
-        result = run_accelerated_scf(
-            system, callback=callback, warm_start=warm_start, **keywords
-        )
-        # PARSEC_SPIN_FULL_GRID_STABILITY=auto (acceleration/SCF/full_grid_stability.py)
-        result = _full_grid_tested(system, run_accelerated_scf, result, callback, warm_start, keywords)
-        _say_floor_doublet(system, result, callback)
-        _say_symmetric_level(system, result, callback)
-    else:
-        result = fallback.run(
-            system, run_accelerated_scf, callback=callback, warm_start=warm_start, **keywords
+    # The BLAS threads of the host while the loop runs on the GPU (PARSEC_GPU_BLAS_THREADS, gpu_blas.py)
+    from .gpu_blas import gpu_blas_threads
+
+    with gpu_blas_threads(system) as blas_count:
+        if fallback is None:
+            result = run_accelerated_scf(
+                system, callback=callback, warm_start=warm_start, **keywords
+            )
+            # PARSEC_SPIN_FULL_GRID_STABILITY=auto (acceleration/SCF/full_grid_stability.py)
+            result = _full_grid_tested(system, run_accelerated_scf, result, callback, warm_start, keywords)
+            _say_floor_doublet(system, result, callback)
+            _say_symmetric_level(system, result, callback)
+        else:
+            result = fallback.run(
+                system, run_accelerated_scf, callback=callback, warm_start=warm_start, **keywords
+            )
+    if blas_count is not None:
+        result.backend = replace(
+            result.backend,
+            details=result.backend.details + (("gpu_blas_threads", f"{blas_count} (PARSEC_GPU_BLAS_THREADS)"),),
         )
     # A hybrid on several MPI ranks: what the builds of its exchange left on
     # the devices of the ranks (replicas of other ranks' orbitals, the last

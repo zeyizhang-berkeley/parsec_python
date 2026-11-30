@@ -204,7 +204,11 @@ class _Directory(unittest.TestCase):
     def parse_text(self, text: str, setting: str | None = None):
         path = self.directory / "parsec.in"
         path.write_text(text, encoding="utf-8")
-        environment = {} if setting is None else {SLAB_MESH_SYMMETRY_ENV: setting}
+        # (the slab's group on PARSEC 1.5's folded representatives; the shortest representatives of an oblique
+        # in-plane lattice, PARSEC_FORTRAN_SLAB_WEDGE=auto, are tests/unit/test_fortran_kpoint_wedges.py's)
+        environment = {"PARSEC_FORTRAN_SLAB_WEDGE": "off"}
+        if setting is not None:
+            environment[SLAB_MESH_SYMMETRY_ENV] = setting
         with mock.patch.dict(os.environ, environment):
             if setting is None:
                 os.environ.pop(SLAB_MESH_SYMMETRY_ENV, None)

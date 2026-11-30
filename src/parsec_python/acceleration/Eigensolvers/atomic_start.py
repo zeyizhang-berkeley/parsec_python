@@ -546,6 +546,17 @@ def _c_ordered(cp: Any, array: Any):
     return out
 
 
+def _peer_copy(cp: Any, array: Any, stream: Any) -> Any:
+    """A copy of the contiguous device array ``array`` on the current device, made on ``stream`` (``cupy.asarray``
+    keeps an array of another device where it is)."""
+
+    order = "F" if array.flags.f_contiguous and not array.flags.c_contiguous else "C"
+    moved = cp.empty(array.shape, dtype=array.dtype, order=order)
+    if array.nbytes:
+        moved.data.copy_from_device_async(array.data, array.nbytes, stream)
+    return moved
+
+
 def _copy_into(cp: Any, source: Any, target: Any) -> None:
     rows, columns = map(int, source.shape)
     if rows == 0 or columns == 0:
@@ -660,7 +671,9 @@ class DeviceAtomicStart:
         Each column is ``B C e_j + share * r_j / |r_j|`` with ``r_j`` uniform in ``[-1, 1)`` from a hash of ``seed``,
         the column and the row (``'atomic+random'``): the random stream of PARSEC, which the host draws at about the
         cost of a filter cycle, is not drawn.  ``B C`` is formed on the device of the start and copied where
-        ``target`` lies elsewhere.
+        ``target`` lies elsewhere: on the current streams of both devices, which events order (the stream of the
+        target waits for the columns, the stream of the start for the copy before the next chunk takes their memory;
+        both are the non-blocking streams of the sector threads, which a copy on the legacy streams does not wait for).
         """
 
         cp, _ = require_cupy()
@@ -675,8 +688,23 @@ class DeviceAtomicStart:
             column = int(first) + offset
             with cp.cuda.Device(home):
                 values = self.columns(column, int(first) + stop, home)
+                if there != home:
+                    home_stream = cp.cuda.get_current_stream()
+                    formed = cp.cuda.Event(disable_timing=True)
+                    formed.record(home_stream)
             with cp.cuda.Device(there):
-                moved = values if there == home else cp.asarray(values)
+                if there == home:
+                    moved = values
+                else:
+                    # the copy on the stream of the target, after the columns are formed; the start's stream waits
+                    # for it before the memory of the columns goes back to its pool
+                    target_stream = cp.cuda.get_current_stream()
+                    target_stream.wait_event(formed)
+                    moved = _peer_copy(cp, values, target_stream)
+                    copied = cp.cuda.Event(disable_timing=True)
+                    copied.record(target_stream)
+                    with cp.cuda.Device(home):
+                        home_stream.wait_event(copied)
                 norms = cp.empty(stop - offset, dtype=cp.float64)
                 _launch(cp, "atomic_noise_norms", stop - offset, (np.int64(rows), hashed, np.int64(column), norms))
                 view = target[:, offset:stop]
@@ -1800,6 +1828,9 @@ def atomic_start_source(reference: Any, reduction: Any = None):
     # the switches are read here, at the preparation, so that a value they do not know stops the run before the SCF
     atomic_start_cycles_setting()
     atomic_start_min_size()
+    from .group_start import device_group_start_setting
+
+    device_group_start_setting()
     if not atomic_start_requested():
         return None
     grid = getattr(reference, "grid", None)
@@ -1894,25 +1925,36 @@ def attach_atomic_start(
         # (the switches read at the preparation all the same, so that a value they do not know stops the run)
         atomic_start_cycles_setting()
         atomic_start_min_size()
+        from .group_start import device_group_start_setting
+
+        device_group_start_setting()
         return 0
     symmetry = getattr(implementation, "symmetry_eigensolver", None)
     reduction = None if decomposition is None else getattr(decomposition, "reduction", None)
     source = atomic_start_source(reference, reduction if symmetry is not None else None)
     if source is None:
         return 0
+    # PARSEC_DEFAULT_FIRST_SOLVE=auto (Input/first_solve_default.py): a CHEBDAV first solve that this start fills runs
+    # CHEBFF from it in its place (CuPyEigvalSolver.solve)
+    atomic_chebff = bool(
+        getattr(getattr(getattr(reference, "input", None), "eigensolver", None), "atomic_first_solve", False)
+    )
     attached = 0
     if symmetry is not None:
         for representation, operator in enumerate(getattr(symmetry, "_operators", ()) or ()):
             if operator is None:
                 continue
             operator.atomic_start = _SectorBlocks(source, symmetry.decomposition, representation)
+            operator.atomic_chebff = atomic_chebff
             attached += 1
         symmetry.atomic_start_source = source
+        symmetry.atomic_chebff = atomic_chebff
         return attached
     solver = getattr(implementation, "eigenproblem_solver", None)
     operator = getattr(solver, "operator", None)
     if operator is not None and hasattr(operator, "timing_stats"):
         operator.atomic_start = _SectorBlocks(source, None, None)
+        operator.atomic_chebff = atomic_chebff
         attached += 1
     return attached
 

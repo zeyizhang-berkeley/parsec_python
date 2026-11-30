@@ -331,7 +331,10 @@ class LaunchTests(unittest.TestCase):
             chebff = self._input(folder, "Eigensolver: chebff")
             self.assertTrue(_input_first_solve_is_chebff(chebff))
             plain = self._input(folder, "Grid_Spacing: 0.5")
-            self.assertFalse(_input_first_solve_is_chebff(plain))
+            # (an input without the line: CHEBDAV under PARSEC_DEFAULT_FIRST_SOLVE auto and off, CHEBFF under on)
+            for value, expected in (("auto", False), ("off", False), ("on", True)):
+                with patch.dict(os.environ, {"PARSEC_DEFAULT_FIRST_SOLVE": value}):
+                    self.assertEqual(_input_first_solve_is_chebff(plain), expected)
             chebff = self._input(folder, "Eigensolver: chebff")
             args = SimpleNamespace(serial_control=False, devices=(0, 1, 2, 3), input=chebff)
             slurm = {"SLURM_NTASKS": "2", "SLURM_NTASKS_PER_NODE": "1"}

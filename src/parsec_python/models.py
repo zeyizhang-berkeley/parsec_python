@@ -1020,7 +1020,11 @@ class EigensolverSettings:
     ``filter_restart`` is ``(Filter_Restart_After, Restart_Cheb_Remained_Times,
     Remained_Times_Atomic_Chrg_Den)`` of PARSEC 1.5 for relaxation and
     molecular dynamics (:mod:`parsec_python.SCF.filter_restart`), ``None``
-    without it.
+    without it.  ``atomic_first_solve`` (a CHEBDAV input without an
+    ``Eigensolver`` line under ``PARSEC_DEFAULT_FIRST_SOLVE=auto``,
+    :mod:`parsec_python.Input.first_solve_default`): a first solve of the
+    accelerated driver that the pseudo-atomic start of ``PARSEC_ATOMIC_START``
+    fills runs CHEBFF from it in place of CHEBDAV.
     """
 
     method: EigensolverName = "chebff"
@@ -1046,6 +1050,7 @@ class EigensolverSettings:
     lanczos_bounds: str = "parsec"
     lanczos_bound_steps: int = 10
     filter_restart: tuple[int, int, int] | None = None
+    atomic_first_solve: bool = False
 
     def __repr__(self) -> str:
         # Hidden at their defaults: the text of these settings is hashed by
@@ -1064,6 +1069,7 @@ class EigensolverSettings:
             "lanczos_bounds": self.lanczos_bounds == "parsec",
             "lanczos_bound_steps": self.lanczos_bound_steps == 10,
             "filter_restart": self.filter_restart is None,
+            "atomic_first_solve": not self.atomic_first_solve,
         }
         shown = [
             f"{item.name}={getattr(self, item.name)!r}"
@@ -1270,6 +1276,11 @@ class MixingSettings:
     :mod:`parsec_python.Mixer.preconditioner`.  With ``ldos`` the mixer sees
     the step ``(1 - v_c chi0)^-1 (V_out - V_in)`` of the local density of
     states at the Fermi level (:mod:`parsec_python.Mixer.ldos_preconditioner`).
+    ``class_rule`` ``bulk_metal`` (``Mixing_Preconditioner: auto`` of a 3-D
+    cell under ``PARSEC_BULK_METAL_PRECONDITIONER=auto``, with ``preconditioner``
+    ``none``) lets the run filter the residual by Kerker's form at its own
+    Thomas-Fermi wavevector where its state screens as a metal
+    (:mod:`parsec_python.Mixer.metal_class`).
     """
 
     parameter: float = 0.30
@@ -1289,6 +1300,12 @@ class MixingSettings:
     preconditioner: str = "none"
     kerker_wavevector: float = DEFAULT_KERKER_WAVEVECTOR
     kerker_dielectric_constant: float = float("inf")
+    #: ``bulk_metal``: ``Mixing_Preconditioner: auto`` of a 3-D cell under PARSEC_BULK_METAL_PRECONDITIONER=auto
+    #: (Mixer/metal_class.py: Kerker's filter where the run's state is a screening metal); ``none``: no rule.
+    class_rule: str = "none"
+    #: The k-point mesh a supercell stands for (Grid/SCF kpoint_supercell): the class rule judges the cell's longest
+    #: wavelength, the supercell's grid divided by these repeats.
+    class_cell_repeats: tuple = (1, 1, 1)
 
     def __repr__(self) -> str:
         # The text of these settings is hashed by the cache keys of the
@@ -1306,6 +1323,8 @@ class MixingSettings:
             "preconditioner": "none",
             "kerker_wavevector": DEFAULT_KERKER_WAVEVECTOR,
             "kerker_dielectric_constant": float("inf"),
+            "class_rule": "none",
+            "class_cell_repeats": (1, 1, 1),
         }
         shown = [
             f"{item.name}={getattr(self, item.name)!r}"
@@ -1392,6 +1411,16 @@ class MixingSettings:
             raise ValueError("the Kerker dielectric constant must be at least 1 (inf for Kerker's form)")
         object.__setattr__(self, "kerker_wavevector", wavevector)
         object.__setattr__(self, "kerker_dielectric_constant", dielectric)
+        rule = str(self.class_rule).strip().lower()
+        if rule not in ("none", "bulk_metal"):
+            raise ValueError(f"unknown mixing class rule {self.class_rule!r}; the rules are none, bulk_metal")
+        if rule != "none" and preconditioner != "none":
+            raise ValueError("the mixing class rule stands for Mixing_Preconditioner: auto (no preconditioner given)")
+        object.__setattr__(self, "class_rule", rule)
+        repeats = tuple(int(value) for value in self.class_cell_repeats)
+        if len(repeats) != 3 or min(repeats) < 1:
+            raise ValueError("the cell repeats of the mixing class rule are three positive integers")
+        object.__setattr__(self, "class_cell_repeats", repeats)
 
 
 #: ``Exx_Max_Iter``: outer (Fock) iterations of a hybrid SCF.  100 is the cap of
@@ -2402,6 +2431,11 @@ class SinglePointInput:
     mesh onto themselves, of which a wedge of the default routines keeps those that keep the grid's finite-difference
     operators (``PARSEC_KPOINT_FORCE_GROUP=crystal``, :func:`parsec_python.Forces.periodic.periodic_force_operations`).
     ``None``: those of ``space_group``."""
+    density_stage_group: object | None = None
+    """The subgroup of ``space_group`` a single point continues with after its SCF has converged with the density
+    averaged over ``space_group``: from that state the loop runs again with the density averaged over this group
+    (``PARSEC_KPOINT_LIST_DENSITY_GROUP=staged``, a ``Kpoint_List`` whose stars are complete on an oblique grid,
+    :func:`parsec_python.Grid.list_density_group.list_density_group`).  ``None``: one SCF."""
     hybrid_kpoint_wedge: bool = False
     """Whether the Monkhorst-Pack mesh of a hybrid single point runs as its irreducible wedge under the operations of
     ``space_group`` that map the mesh onto itself and the grid's finite-difference operators onto themselves (and time
@@ -2409,11 +2443,22 @@ class SinglePointInput:
     ``PARSEC_HYBRID_KPOINT_WEDGE=on``, the default since 2026-11-23
     (:func:`parsec_python.Grid.kpoints.hybrid_wedge_group`, :func:`parsec_python.SCF.hybrid_periodic.hybrid_mesh_stars`).
     ``False``: the time-reversal pairs of the mesh (or the deferred wedge of ``auto``, below)."""
+    kpoint_superlattice: tuple | None = None
+    """The generalized regular grid whose irreducible wedge ``kpoints`` is for a hybrid (``Kpoint_Method:
+    generalized`` with ``hybrid_kpoint_wedge``): ``(H, t)``, the Hermite normal form of the superlattice (the rows of
+    the 3x3 integer matrix whose columns are the superlattice vectors in lattice coordinates) and the bits of its shift
+    ``H^-T t/2``, of which the exchange
+    reaches every point through the images of the wedge (:func:`parsec_python.SCF.hybrid_periodic.hybrid_mesh_stars`).
+    ``None``: a Monkhorst-Pack mesh or no wedge."""
     hybrid_kpoint_wedge_deferred: object | None = None
     """The wedge a hybrid single point takes after its semilocal start (``PARSEC_HYBRID_KPOINT_WEDGE=auto``, a
     :class:`parsec_python.Grid.kpoints.DeferredHybridWedge`): the input is that of the time-reversal pairs (``off``),
     and the Fock loop moves to the wedge where the start fills every state to 0 or 1
     (:meth:`parsec_python.SCF.hybrid_periodic.BlochExchange.after_start`).  ``None``: no such wedge."""
+    kpoint_cheap_wedge: object | None = None
+    """The wedge of the whole space group that a single point of an oblique Fortran-route mesh starts on and checks
+    against the exact wedge this input holds (``PARSEC_FORTRAN_MESH_WEDGE=check``, a
+    :class:`parsec_python.SCF.wedge_check.CheapWedge`).  ``None``: the input's wedge alone."""
     bands: BandStructureSettings | None = None
     """Non-self-consistent band structure to compute after the SCF (periodic
     systems only); see :class:`BandStructureSettings`."""
@@ -2446,6 +2491,10 @@ class SinglePointInput:
     ``PARSEC_HARTREE_VARIATIONAL=auto`` can give such a cluster the Hartree
     potential that is the derivative of its Hartree energy
     (:mod:`parsec_python.Hartree.variational`)."""
+    ionic_loop: bool = field(default=False, compare=False)
+    """Whether the structure is one of an ionic loop (``Minimization``, also manual movements and their restarts, or
+    molecular dynamics), which the input reader records: ``PARSEC_FOCK_SPIN_FLIP=auto`` tests single points only
+    (:mod:`parsec_python.SCF.fock_stability`).  Not in the repr, nor in comparisons of inputs."""
 
     def __repr__(self) -> str:
         # Point charges and charged sheets that are not there, and the
@@ -2462,8 +2511,12 @@ class SinglePointInput:
             "kpoint_tie_images": not self.kpoint_tie_images,
             "kpoint_written_ties": not self.kpoint_written_ties,
             "kpoint_wedge_list": not self.kpoint_wedge_list,
+            "kpoint_superlattice": self.kpoint_superlattice is None,
+            "kpoint_cheap_wedge": self.kpoint_cheap_wedge is None,
             "force_space_group": self.force_space_group is None,
+            "density_stage_group": self.density_stage_group is None,
             "forces_wanted": not self.forces_wanted,
+            "ionic_loop": True,
         }
         shown = [
             f"{item.name}={getattr(self, item.name)!r}"

@@ -54,7 +54,7 @@ def _environment(**values):
     """The switches of the placement unset (their defaults) but ``values``."""
 
     names = ("PARSEC_CUPY_SECTOR_PLACEMENT", "PARSEC_SECTOR_PLACEMENT", "PARSEC_SECTOR_DEVICE_POOL",
-             "PARSEC_CUPY_SECTOR_POOL_MIN_BYTES", "PARSEC_CUPY_DISTRIBUTED_STATE", "PARSEC_CUPY_GENERALIZED_RITZ",
+             "PARSEC_CUPY_SECTOR_POOL_MIN_BYTES", "PARSEC_CUPY_SECTOR_POOL_MIN_GAIN", "PARSEC_CUPY_DISTRIBUTED_STATE", "PARSEC_CUPY_GENERALIZED_RITZ",
              "PARSEC_CUPY_GENERALIZED_RITZ_WORK_THRESHOLD", "PARSEC_CUPY_SUBSPACE_ORTHOGONALIZATION")
     with mock.patch.dict(os.environ, values):
         for name in names:
@@ -131,14 +131,17 @@ class RuleTests(unittest.TestCase):
             # the same disjoint groups as with the pool switched off
             with mock.patch.dict(os.environ, PARSEC_SECTOR_DEVICE_POOL="off"):
                 self.assertEqual(groups, process_sector_device_groups(decomposition, self.devices, plan, divided=True))
-            # a least basis of 0 takes the pool by the memory rule alone, as the runner does
-            with mock.patch.dict(os.environ, PARSEC_CUPY_SECTOR_POOL_MIN_BYTES="0"):
+            # a least basis of 0 takes the pool by the memory rule alone, as the runner does (and no least gain of
+            # the pool, PARSEC_CUPY_SECTOR_POOL_MIN_GAIN, tests/test_process_pool.py)
+            with mock.patch.dict(os.environ, PARSEC_CUPY_SECTOR_POOL_MIN_BYTES="0",
+                                 PARSEC_CUPY_SECTOR_POOL_MIN_GAIN="0.05"):
                 notes = []
                 pooled = process_sector_device_groups(decomposition, self.devices, plan, divided=True, notes=notes)
                 self.assertEqual(pooled, {sector: self.devices for sector in range(10)})
                 self.assertTrue(notes[0].startswith("device pool:"), notes)
             # a least basis at the share takes the pool too
-            with mock.patch.dict(os.environ, PARSEC_CUPY_SECTOR_POOL_MIN_BYTES=str(int(share))):
+            with mock.patch.dict(os.environ, PARSEC_CUPY_SECTOR_POOL_MIN_BYTES=str(int(share)),
+                                 PARSEC_CUPY_SECTOR_POOL_MIN_GAIN="0.05"):
                 self.assertEqual(process_sector_device_groups(decomposition, self.devices, plan, divided=True),
                                  {sector: self.devices for sector in range(10)})
             # without a filter plan the counts are not known and nothing is judged
@@ -198,7 +201,8 @@ class RuleTests(unittest.TestCase):
 
     def test_the_placement_of_a_runner_rank_that_owns_every_sector(self) -> None:
         # One process places as the runner's one rank with the GPUs of its node (PARSEC_SECTOR_PLACEMENT=size)
-        # where it takes the pool by the memory rule alone, as the runner does (PARSEC_CUPY_SECTOR_POOL_MIN_BYTES=0).
+        # where it takes the pool by the memory rule alone, as the runner does (PARSEC_CUPY_SECTOR_POOL_MIN_BYTES=0,
+        # PARSEC_CUPY_SECTOR_POOL_MIN_GAIN=0.05).
         from parsec_python.acceleration.Eigensolvers.symmetry import sector_bases_divisible, sector_placement_costs
 
         for relative in (_ODD, _EVEN, (1.0,), (1.0, 0.5), (1.0, 0.98, 0.5)):
@@ -206,7 +210,8 @@ class RuleTests(unittest.TestCase):
                 decomposition = _decomposition(relative, rows=rows)
                 for divided in (True, False):
                     for devices in ((0, 1), (0, 1, 2), self.devices):
-                        with _environment(PARSEC_CUPY_SECTOR_POOL_MIN_BYTES="0"):
+                        with _environment(PARSEC_CUPY_SECTOR_POOL_MIN_BYTES="0",
+                                          PARSEC_CUPY_SECTOR_POOL_MIN_GAIN="0.05"):
                             mine = process_sector_device_groups(decomposition, devices, _LARGE, divided=divided)
                             runner = sector_device_groups(
                                 len(relative), 1, 0, devices,
@@ -332,9 +337,10 @@ class RunTests(unittest.TestCase):
 
         environment = {"PARSEC_CUPY_SECTOR_PLACEMENT": placement, "PARSEC_CUPY_DEVICES": "auto",
                        # small sectors: share the bases although they are below the threshold of the generalized
-                       # Ritz step, and pool them although they are below the least basis of the pool, as large
-                       # ones would be
-                       "PARSEC_CUPY_DISTRIBUTED_STATE": "on", "PARSEC_CUPY_SECTOR_POOL_MIN_BYTES": "0"}
+                       # Ritz step, and pool them although they are below the least basis of the pool and the pool
+                       # saves less than PARSEC_CUPY_SECTOR_POOL_MIN_GAIN of the fullest GPU, as large ones would be
+                       "PARSEC_CUPY_DISTRIBUTED_STATE": "on", "PARSEC_CUPY_SECTOR_POOL_MIN_BYTES": "0",
+                       "PARSEC_CUPY_SECTOR_POOL_MIN_GAIN": "0.05"}
         environment.update(extra or {})
         with mock.patch.dict(os.environ, environment), warnings.catch_warnings():
             warnings.simplefilter("ignore")

@@ -868,8 +868,8 @@ def run_scf_kpoints(
             first_k_count = eigenvalues_by_k[0].size
             iteration_record = SCFIteration(
                 iteration=iteration,
-                # PARSEC_FILTER_DEGREE_STALL: the NOTE of a restoration (once)
-                filter_degree_note=degree_schedule.take_note(),
+                # PARSEC_FILTER_DEGREE_STALL: the NOTE of a restoration (once); the class checks of the mixer
+                filter_degree_note=degree_schedule.take_note() + mixer_note(mixer),
                 weighted_residual=metrics.weighted,
                 plain_residual=metrics.plain,
                 eigen_residual_max=residual_max,
@@ -1776,7 +1776,8 @@ def _spin_kpoint_loop(
                             ]
                         return fields
 
-                    refresh_ldos(mixer, ldos_fields)
+                    # (the channel densities: the kernel of the opt-in Stoner term, PARSEC_LDOS_STONER)
+                    refresh_ldos(mixer, ldos_fields, densities=(density_up, density_down))
 
             with timer.stage("hartree"):
                 hartree = system.solve_hartree(

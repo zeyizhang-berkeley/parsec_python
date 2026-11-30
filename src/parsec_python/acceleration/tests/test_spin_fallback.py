@@ -161,7 +161,10 @@ class PlanTests(unittest.TestCase):
 
     def test_the_estimate_from_the_input(self) -> None:
         # driver.spin_full_grid_plan: the grid of the default routines, States_Num and the subspace buffer, both
-        # channels in FP64, from the input alone (O2 in a 9.9 bohr cube on the 0.55 bohr grid: 18^3 points)
+        # channels in FP64, from the input alone (O2 in a 9.9 bohr cube for a spacing of 0.55 bohr: 16^3 points on the
+        # default routines; the fixture's atom below the face z = 0 is translated into the cell and keeps them,
+        # PARSEC_OUTSIDE_ATOM_ROUTINES=neutral, where before 2026-11-29 it chose the Fortran-derived routines and
+        # their 18^3 points)
         from parsec_python.acceleration import driver
         from parsec_python.acceleration.tests.test_gamma_spin_sectors import _o2_cell
 
@@ -170,7 +173,7 @@ class PlanTests(unittest.TestCase):
         problem = translation.problem
         with mock.patch.dict(os.environ, {"PARSEC_SPIN_FALLBACK_SHARED": "auto"}):
             plan = driver.spin_full_grid_plan(problem)
-        points = 18**3
+        points = 16**3
         states = int(problem.scf.number_of_states) + int(problem.eigensolver.subspace_buffer)
         self.assertEqual(plan.basis_bytes, 2 * points * states * 8)
         self.assertTrue(plan.moves)

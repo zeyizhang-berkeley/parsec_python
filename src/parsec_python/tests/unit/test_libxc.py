@@ -519,8 +519,17 @@ class InputAndSCFTests(unittest.TestCase):
         # and the floors.
         from parsec_python.Output.parsec_output import _correlation_lines
 
-        for names, form in (("mgga_x_r2scan mgga_c_r2scan", "orbital"), ("hyb_mgga_xc_tpssh", "density")):
-            with self.subTest(names):
+        # (TPSSh: the orbital form with its edge at tau_W, the density form under PARSEC_META_GGA_WEIZSAECKER_EDGE=off)
+        from unittest import mock
+
+        for names, edge, form in (
+            ("mgga_x_r2scan mgga_c_r2scan", "auto", "orbital"),
+            ("hyb_mgga_xc_tpssh", "auto", "orbital"),
+            ("hyb_mgga_xc_tpssh", "off", "density"),
+        ):
+            with self.subTest(names=names, edge=edge), mock.patch.dict(
+                "os.environ", {"PARSEC_META_GGA_WEIZSAECKER_EDGE": edge}
+            ):
                 scf = self._translation(f"LibXC_Functional: {names}\n").problem.scf
                 lines = "\n".join(_correlation_lines(scf))
                 self.assertIn(f"density gradient: {form} form", lines)

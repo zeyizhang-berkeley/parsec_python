@@ -103,7 +103,7 @@ def load_pseudopotentials(
     file of another label is used with a warning.
     """
     from ..Pseudopotential.fhipp import fhi_origin_setting
-    from ..Pseudopotential.local_filter import local_filter_mask_setting, local_filter_setting
+    from ..Pseudopotential.local_filter import core_filter_setting, local_filter_mask_setting, local_filter_setting
     from ..Pseudopotential.potre import projector_tail_setting, spline_coulomb_tail_setting
     from ..V_xc.libxc import is_libxc_functional
 
@@ -112,6 +112,7 @@ def load_pseudopotentials(
     fhi_origin_setting()
     local_filter_setting()
     local_filter_mask_setting()
+    core_filter_setting()
     spline_coulomb_tail_setting()
     libxc = is_libxc_functional(xc_functional)
     result: dict[str, ParsecPseudopotential] = {}
@@ -770,13 +771,28 @@ def superpose_atomic_density(
     return density
 
 
-def check_core_density(core_density: np.ndarray) -> np.ndarray:
+def filtered_cores(potentials: Mapping[str, ParsecPseudopotential]) -> bool:
+    """Whether any species of ``potentials`` carries a core density filtered to the grid
+    (``ParsecPseudopotential.core_density_filtered``, ``PARSEC_CORE_DENSITY_FILTER``): its superposition keeps its
+    negative lobes (``check_core_density(..., clip=False)``)."""
+
+    return any(getattr(potential, "core_density_filtered", False) is True for potential in potentials.values())
+
+
+def check_core_density(core_density: np.ndarray, *, clip: bool = True) -> np.ndarray:
     """Apply the sign check of ``corecd.f90:193-213`` to a core density.
 
     A superposed core density with negative values whose most negative one
     lies within ``CORE_DENSITY_TOLERANCE`` of zero is set to zero there (a
     new array); a more negative one raises ``ValueError`` (Fortran error
     381).  Without negative values the array itself is returned.
+
+    ``clip=False`` keeps the small negative values (the error stays): the
+    superposition of a core density filtered to the grid
+    (``PARSEC_CORE_DENSITY_FILTER``, :func:`filtered_cores`), whose ringing
+    has shallow negative lobes.  The forces differentiate the tables, so the
+    energy must take the same core density: a clipped superposition breaks
+    force = slope (Ge2 at h 0.575: 1.6e-5 Ry/bohr, against 3e-8 unclipped).
     """
 
     values = np.asarray(core_density)
@@ -786,7 +802,7 @@ def check_core_density(core_density: np.ndarray) -> np.ndarray:
     if lowest >= 0.0:
         return values
     if abs(lowest) < CORE_DENSITY_TOLERANCE:
-        return np.maximum(values, 0.0)
+        return np.maximum(values, 0.0) if clip else values
     raise ValueError(
         "negative core-correction charge density: its most negative value is "
         f"{lowest:.6g} electrons/bohr**3 (PARSEC stops with error 381 below "

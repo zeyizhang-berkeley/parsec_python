@@ -41,6 +41,7 @@ from ..V_ion import (
     apply_fourier_filters,
     build_nonlocal_projectors,
     check_core_density,
+    filtered_cores,
     ewald_alpha_z_energy,
     ewald_ion_ion_energy,
     ewald_local_ionic_potential,
@@ -791,7 +792,7 @@ def _prepare_fortran_periodic_single_point(
         problem.periodic_cell.lattice_vectors,
         core=True,
     )
-    core_density = check_core_density(core_density)
+    core_density = check_core_density(core_density, clip=not filtered_cores(pseudopotentials))
     core_density_seconds = time.perf_counter() - stage_start
 
     # 5. Geometry-only ion--ion contribution to the total energy.
@@ -986,7 +987,8 @@ def fortran_update_periodic_geometry(
     core_density = check_core_density(
         superpose_atomic_density(
             grid, placed, pseudopotentials, specifications, lattice, core=True
-        )
+        ),
+        clip=not filtered_cores(pseudopotentials),
     )
     core_density_seconds = time.perf_counter() - stage_start
     stage_start = time.perf_counter()
@@ -1295,8 +1297,10 @@ def prepare_periodic_single_point(
     here).  An atom of a 3-D cell outside it (a ``relax_restart.dat`` or an
     ``mdinit.dat`` of an atom that crossed a face) is folded into the cell
     for the builders, and ``system.atoms`` keeps it as given, as after a move
-    (:func:`atoms_for_cell_builders`).  The parser still sends an input file
-    whose atoms lie outside the cell to the Fortran-derived routines; a
+    (:func:`atoms_for_cell_builders`).  The parser translates the atoms of an
+    input file that lie outside the cell into it and keeps these routines
+    (``PARSEC_OUTSIDE_ATOM_ROUTINES=neutral``, the default; ``fortran`` sends
+    such an input to the Fortran-derived routines, as before 2026-11-29); a
     restart file does not change the routines of its input.
 
     These are Andrew Grieder's routines, the default; ``problem.grid.fortran_routines``

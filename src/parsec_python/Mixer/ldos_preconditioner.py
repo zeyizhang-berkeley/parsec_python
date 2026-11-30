@@ -561,6 +561,8 @@ class LdosPreconditioner:
         self._channels = None
         self._total = None
         self._sum = 0.0
+        # PARSEC_LDOS_STONER=on (Mixer/stoner.py): the rigid-band Stoner term of two channels; None without it
+        self.stoner = None
         RECORD["width_ry"] = self.width
 
     @property
@@ -613,6 +615,13 @@ class LdosPreconditioner:
     def _operator(self, values):
         return values - self.coulomb.apply_native(self._response(values))
 
+    def set_spin_densities(self, densities) -> None:
+        """The valence densities of the two channels (full grid) for the kernel of the opt-in Stoner term
+        (``PARSEC_LDOS_STONER``, :mod:`parsec_python.Mixer.stoner`); nothing without it."""
+
+        if self.stoner is not None:
+            self.stoner.set_densities(densities)
+
     def apply(self, residual, channels: int = 1):
         given_module = _module_of(residual)
         residual = given_module.asarray(residual, dtype=given_module.float64)
@@ -624,6 +633,19 @@ class LdosPreconditioner:
         started = time.perf_counter()
         xp = self.xp
         values = residual if given_module is xp else _to_module(residual, xp)
+        step = self._step(values, channels)
+        if channels == 2 and self.stoner is not None and self.stoner.ready and len(self._channels) == 2:
+            # PARSEC_LDOS_STONER=on: the rigid-band Stoner term of the moment (Mixer/stoner.py)
+            step = self.stoner.corrected(step, lambda vector: self._step(vector, 2), *self._channels)
+            RECORD["stoner_enhancement"] = self.stoner.last_enhancement
+            RECORD["stoner_capped"] = self.stoner.capped
+        RECORD["seconds"] += time.perf_counter() - started
+        return step if given_module is xp else _to_module(step, given_module)
+
+    def _step(self, values, channels: int):
+        """``(1 - v_c chi0)^-1`` of ``values`` (an array of ``self.xp``; module docstring)."""
+
+        xp = self.xp
         size = self.size
         if channels == 1:
             charge = self._response(values)
@@ -649,8 +671,7 @@ class LdosPreconditioner:
         RECORD["krylov"] += int(count)
         RECORD["unconverged"] += int(relative > self.tolerance)
         RECORD["last_residual"] = float(relative)
-        RECORD["seconds"] += time.perf_counter() - started
-        return step if given_module is xp else _to_module(step, given_module)
+        return step
 
 
 def _array_module_for(system):
@@ -677,7 +698,14 @@ def box_preconditioner(system, name: str):
         temperature = float(getattr(scf, "fermi_temperature_kelvin", 0.0))
         width = ldos_width(temperature, getattr(scf, "fixed_occupations", None) is not None)
         _reset_record()
-        return LdosPreconditioner(box, width, xp, thermal=BOLTZMANN_RYDBERG_PER_KELVIN * temperature if width else 0.0)
+        preconditioner = LdosPreconditioner(
+            box, width, xp, thermal=BOLTZMANN_RYDBERG_PER_KELVIN * temperature if width else 0.0
+        )
+        from .stoner import StonerTerm, ldos_stoner_setting
+
+        if ldos_stoner_setting() == "on":
+            preconditioner.stoner = StonerTerm(xp)
+        return preconditioner
     raise ValueError(f"unknown mixing preconditioner {name!r}")
 
 
@@ -698,18 +726,20 @@ def ldos_target(mixer):
     else:
         return None
     preconditioner = mixer.preconditioner
-    if not isinstance(preconditioner, LdosPreconditioner):
+    # (the class check of a 3-D cell, Mixer/metal_class.py, reads the LDOS of its checks too)
+    if not isinstance(preconditioner, LdosPreconditioner) and not getattr(preconditioner, "reads_ldos", False):
         return None
     return preconditioner, mixer.adapter
 
 
-def refresh_ldos(mixer, fields_of) -> None:
+def refresh_ldos(mixer, fields_of, densities=None) -> None:
     """Hand the LDOS of a loop's states to the preconditioner of ``mixer`` (nothing for other mixers).
 
     ``fields_of(preconditioner)`` returns the LDOS of each spin channel in the loop's representation (``None`` for a
     channel without states at the Fermi level): the loop's density builder with the weights of
     :meth:`LdosPreconditioner.state_weights` in place of the occupations.  The adapter of the mixer (a symmetry-reduced
-    loop) brings them to the full grid.
+    loop) brings them to the full grid.  ``densities`` (the two channel densities of a spin loop, its representation)
+    are the kernel of the opt-in Stoner term (``PARSEC_LDOS_STONER``).
     """
 
     target = ldos_target(mixer)
@@ -720,6 +750,10 @@ def refresh_ldos(mixer, fields_of) -> None:
     preconditioner.set_fields(
         [None if values is None else (values if adapter is None else adapter.to_full(values)) for values in fields]
     )
+    if densities is not None and getattr(preconditioner, "stoner", None) is not None:
+        preconditioner.set_spin_densities(
+            [values if adapter is None else adapter.to_full(values) for values in densities]
+        )
 
 
 __all__ = [

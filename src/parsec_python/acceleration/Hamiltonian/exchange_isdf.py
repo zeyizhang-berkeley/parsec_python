@@ -86,7 +86,9 @@ classes) are interpolated on the full grid with one fit.
 Devices and memory.  Every device of a build takes fits (product characters, or slices of the points of one fit),
 with a copy of the orbital blocks in the rows of the layout and an accumulator of ``W`` for every target; the parts of
 ``W`` are added on the device of each sector and folded.  A slice of the interpolation vectors takes at most half the
-free memory of its device and :data:`SLICE_BYTES` where that leaves it twice as wide as the factors of its fit.  So
+free memory of its device and :data:`SLICE_BYTES` where that leaves it twice as wide as the factors of its fit; the
+slices of every fit of a build on a device are views of one block, allocated once as wide as the widest fit can be
+(a block per slice left CuPy's pool with a new block wherever a fit was wider than the one before).  So
 a build holds about twice the orbitals of a channel (in the coset form: the full grid over ``|H|``) on every device
 besides the slices; :func:`isdf_planned_bytes` is added to what stays of the exchange (the ACE projectors, the
 expansions and plans of the pair solver) in the memory plan of the sectors, a plan that cannot fit a device (on the
@@ -574,11 +576,16 @@ def _left_product(xp, data: FitBlocks, left, rows: slice, columns=None):
     return p
 
 
-def fit_slice(xp, data: FitBlocks, pairs, inverse, columns: slice, chunk: int, rows: int):
-    """The interpolation vectors ``zeta[:, columns]`` (rows x slice, C order) of one fit."""
+def fit_slice(xp, data: FitBlocks, pairs, inverse, columns: slice, chunk: int, rows: int, out=None):
+    """The interpolation vectors ``zeta[:, columns]`` (rows x slice, C order) of one fit; in ``out`` (a C-ordered
+    ``rows x slice`` array, zeroed here) where given."""
 
     width = int(columns.stop - columns.start)
-    zeta = xp.zeros((int(rows), width), dtype=xp.float64)
+    if out is None:
+        zeta = xp.zeros((int(rows), width), dtype=xp.float64)
+    else:
+        zeta = out
+        zeta.fill(0.0)
     projector = xp.ascontiguousarray(inverse[:, columns])
     for start in range(0, int(rows), int(chunk)):
         part = slice(start, min(int(rows), start + int(chunk)))
@@ -1223,6 +1230,13 @@ class IsdfExchange:
                 local.gather_seconds += perf_counter() - stage
                 current = None
                 inverse = None
+                # One block holds the slices of every fit of this device (views of it, C order), allocated once as
+                # wide as the widest fit can be.  A slice per fit took a new block of CuPy's pool wherever a fit was
+                # wider than the one before, the freed block being too small: at the first build, whose fits run in
+                # their order (their widths are not known before the pivoted Cholesky), C185H124 at c = 8 held two
+                # more blocks of 5.8 GiB (a device peak 20 % above that of the same run with every column).
+                slices = None
+                widest = max(int(math.ceil(width_of(index) / pieces)) for index, _piece in work)
                 for index, piece in sorted(work):
                     key, pairs = fits[index]
                     stage = perf_counter()
@@ -1261,13 +1275,22 @@ class IsdfExchange:
                     # Slices of the interpolation vectors that fit the device's free memory now, no larger than
                     # SLICE_BYTES where that leaves them eight times as wide as the factors.
                     # (the slice itself and a quarter of it for the work of its solves and products)
-                    share = int(SLICE_SHARE * _free_bytes(device) // (10 * max(1, rows)))
+                    # (the block of the slices counts as free: the slice of the fit before held it)
+                    held = 0 if slices is None else int(slices.nbytes)
+                    share = int(SLICE_SHARE * (_free_bytes(device) + held) // (10 * max(1, rows)))
                     cap = max(2 * factors, int(SLICE_BYTES // (8 * max(1, rows))))
                     width = max(1, min(share, cap))
                     for start in range(begin, end, width):
                         part = slice(start, min(end, start + width))
                         stage = perf_counter()
-                        zeta = fit_slice(cp, mine, pairs, inverse, part, chunk, rows)
+                        count = int(rows) * int(part.stop - part.start)
+                        if slices is None or int(slices.size) < count:
+                            slices = None
+                            slices = cp.empty(int(rows) * max(int(part.stop - part.start), min(widest, width)),
+                                              dtype=cp.float64)
+                        view = slices[:count].reshape(int(rows), int(part.stop - part.start))
+                        zeta = fit_slice(cp, mine, pairs, inverse, part, chunk, rows, out=view)
+                        del view
                         cp.cuda.get_current_stream().synchronize()
                         local.fit_seconds += perf_counter() - stage
                         stage = perf_counter()
@@ -1289,6 +1312,7 @@ class IsdfExchange:
                         cp.cuda.get_current_stream().synchronize()
                         local.update_seconds += perf_counter() - stage
                 inverse = None
+                slices = None
                 mine.at_points = []
                 cp.cuda.get_current_stream().synchronize()
                 results[device] = applied

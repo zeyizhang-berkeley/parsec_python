@@ -314,6 +314,9 @@ def _supercell_problem(problem, repeats, states: int | None = None):
         monkhorst_pack_dimensions=None,
         monkhorst_pack_shift=None,
     )
+    if getattr(problem.mixing, "class_rule", "none") != "none":
+        # the class rule of the mixer judges the cell's longest wavelength (Mixer/metal_class.py)
+        base = replace(base, mixing=replace(problem.mixing, class_cell_repeats=tuple(int(m) for m in repeats)))
     # the cell's grid steps: the supercell's counts are the cell's times the repeats.  The shortest step first (the
     # spacing of before), then just below it, which the points rule of the input (the largest even count whose step
     # is not below the spacing) keeps on the same side of every step where the steps of the cell differ.

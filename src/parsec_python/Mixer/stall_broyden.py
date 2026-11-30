@@ -56,6 +56,12 @@ def _broyden_like(mixer):
     from .anderson import AndersonMixer
     from .factory import make_mixer
 
+    transparent = getattr(type(mixer), "transparent_inner", None)
+    if transparent is not None:
+        # the class rule of a 3-D cell (Mixer/metal_class.py): its plain mixer while it keeps no filter
+        mixer = transparent(mixer)
+        if mixer is None:
+            return None
     settings = getattr(mixer, "settings", None)
     if settings is None or getattr(settings, "method", None) != "anderson":
         return None
@@ -120,8 +126,17 @@ class StallBroydenMixer:
                     self._since += 1
                 if self._since >= STALL_WINDOW:
                     self.broyden = _broyden_like(self.inner)
+                    transparent = getattr(type(self.inner), "transparent_inner", None)
                     if self.broyden is None:
                         self._unsupported = True
+                        if transparent is not None and transparent(self.inner) is None:
+                            # the class rule of a bulk cell keeps Kerker's filter (Mixer/metal_class.py)
+                            self._note = (
+                                f" NOTE: from iteration {int(iteration)} on the loop stalls ({STALL_WINDOW} iterations"
+                                " without halving the residual), but the generalized Broyden mixer does not take the"
+                                " steps while the class rule of the bulk cell filters the residual by Kerker's form"
+                                f" ({STALL_SWITCH}={VALUE})",
+                            )
                     else:
                         self.switched_at = int(iteration)
                         self._offset = int(iteration) - 1
@@ -129,6 +144,11 @@ class StallBroydenMixer:
                             f" NOTE: from iteration {self.switched_at} on the generalized Broyden mixer takes the steps"
                             f" ({STALL_WINDOW} iterations without halving the residual; {STALL_SWITCH}={VALUE})",
                         )
+                        retire = getattr(type(self.inner), "retire", None)
+                        if retire is not None:
+                            # the class checks of the mixer it replaces end
+                            retire(self.inner, "the generalized Broyden mixer takes the steps "
+                                               f"({STALL_SWITCH}={VALUE})")
             if self.switched_at is None:
                 return self.inner.mix(input_potential, output_potential, iteration=iteration)
         return self.broyden.mix(input_potential, output_potential, iteration=int(iteration) - self._offset)

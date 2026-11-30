@@ -39,6 +39,10 @@ class MPISCFError(RuntimeError):
     """A worker failed; the outer launcher must abort the MPI job."""
 
 
+# The commands of LDA+U whose arrays every rank forms for its sectors and the context sums (SCF/hubbard_mpi.py).
+_HUBBARD_SUMS = ('hubbard_occupations', 'hubbard_forces')
+
+
 def sector_rank_groups(representations, size):
     """The ranks of each sector: balanced groups of consecutive ranks where there are more ranks than sectors.
 
@@ -630,6 +634,11 @@ class MPISectorContext:
     those labels (:func:`force_term_signature`): a difference fails the
     command on every rank instead of summing other projectors or leaving the
     sum waiting.  After the sum ``command_observer`` is called on every rank.
+
+    The commands ``hubbard_*`` (LDA+U, ``PARSEC_MPI_LDAU``) go to the rank's ``hubbard_service``
+    (``SCF/hubbard_mpi.py``): ``hubbard_bind`` writes the potential matrices into the operators of its sectors,
+    ``hubbard_occupations`` and ``hubbard_forces`` sum the products of the sector bases of every rank, after the
+    ranks compared the shapes of their arrays.
     """
     def __init__(self, comm, *, exchange=False):
         self.comm = comm
@@ -677,6 +686,9 @@ class MPISectorContext:
         self.exchange = bool(exchange)
         self.retain_orbitals = bool(exchange)
         self.exchange_service = None
+        # The LDA+U term of this rank (SCF/hubbard_mpi.HubbardService, set by the driver's preparation where the input
+        # has LDA+U): the commands hubbard_* go to it.
+        self.hubbard_service = None
         # Called on every rank after each forces or spin_forces command with the command and how many of it this
         # rank has served (the full-SCF runner records the memory of its devices there); None calls nothing.
         self.command_observer = None
@@ -1062,6 +1074,12 @@ class MPISectorContext:
                     raise ValueError('local force terms must be finite, three per projector')
                 # What the rows of this rank belong to, compared below before they are summed.
                 signature = force_term_signature(value, getattr(solver, 'projector_force_labels', None))
+            elif command in _HUBBARD_SUMS:
+                # The LDA+U products of the sectors of this rank (SCF/hubbard_mpi.py), summed below.
+                value = np.ascontiguousarray(value, dtype=np.float64)
+                if not np.all(np.isfinite(value)):
+                    raise ValueError('local LDA+U products must be finite')
+                signature = tuple(int(item) for item in value.shape)
         except Exception as exc:
             error = f'{type(exc).__name__}: {exc}'
             # The error text alone travels to the other ranks: where it was raised is printed here, by the rank
@@ -1077,6 +1095,12 @@ class MPISectorContext:
             # summed as if they were the same, and rows of another count would leave the sum waiting: every rank
             # finds the same difference here and stops before the sum.
             errors = force_signature_mismatches([record[1] for record in records])
+        if command in _HUBBARD_SUMS and not any(item is not None for item in errors):
+            # Arrays of another shape would leave the sum waiting: every rank stops alike before it.
+            shapes = [record[1] for record in records]
+            if len(set(shapes)) != 1:
+                errors = [f'LDA+U products of the shapes {shapes} across the ranks' if rank == 0 else None
+                          for rank in range(len(records))]
         if any(item is not None for item in errors):
             self.failed = True
             details = '; '.join(f'rank {rank}: {item}' for rank, item in enumerate(errors) if item)
@@ -1133,6 +1157,11 @@ class MPISectorContext:
             total = np.empty_like(value)
             self.comm.Allreduce(value, total)
             self._observe(command)
+            return total
+        if command in _HUBBARD_SUMS:
+            # The occupation matrices (and slopes) of LDA+U over the sectors of every rank (checked above).
+            total = np.empty_like(value)
+            self.comm.Allreduce(value, total)
             return total
         return value
 
@@ -1210,6 +1239,11 @@ class MPISectorContext:
             if self.exchange_service is None:
                 raise RuntimeError(f'rank {self.rank} has no exchange service for {command}')
             return self.exchange_service.handle(command, payload)
+        if command.startswith('hubbard_'):
+            # The LDA+U term of the sectors of this rank (SCF/hubbard_mpi.py).
+            if self.hubbard_service is None:
+                raise RuntimeError(f'rank {self.rank} has no LDA+U service for {command}')
+            return self.hubbard_service.handle(command, payload, solver, self)
         if command == 'reset':
             solver._reset_local()
             solver._mpi_latest_results = {}

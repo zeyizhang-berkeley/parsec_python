@@ -14,7 +14,7 @@ from ..backends.cupy import device_stage, require_cupy
 from .chebyshev import chebff_filter
 from .handover import first_cycle_condition_limit
 from .irrep_projection import orthonormal_in_unit
-from .lapack_random import LapackRandom
+from .lapack_random import LapackRandom, device_random_requested
 from .orthogonalize import orthonormalize_complete_subspace
 from .rayleigh_ritz import (
     DeviceRayleighRitzResult,
@@ -135,6 +135,11 @@ def _updated_filter_bounds(
     return float(new_lower), float(upper)
 
 
+class NoAtomicStart(RuntimeError):
+    """A first solve of ``run_chebff(..., atomic_only=True)`` that the pseudo-atomic start does not fill: the caller
+    runs its CHEBDAV instead (``PARSEC_DEFAULT_FIRST_SOLVE=auto``).  Raised before any random column is drawn."""
+
+
 def run_chebff(
     operator: Any,
     wanted_states: int,
@@ -144,6 +149,7 @@ def run_chebff(
     handover: str = "rotation",
     start_columns: SavedColumns | None = None,
     atomic_start: bool = True,
+    atomic_only: bool = False,
 ) -> DeviceChebFFResult:
     """Build the initial buffered eigensubspace without host round trips.
 
@@ -166,6 +172,10 @@ def run_chebff(
     A start that :func:`atomic_start_worse` finds clearly worse (before the
     first cycle and after the last) is dropped, and the solve runs again from
     the random vectors of ``atomic_start=False``, bit for bit.
+
+    ``atomic_only``: a solve that the atomic start does not fill (no start, a start
+    refused, one dropped as worse) raises :class:`NoAtomicStart` instead of starting
+    from random vectors (``PARSEC_DEFAULT_FIRST_SOLVE=auto``: CHEBDAV then).
     """
 
     from parsec_python.Eigensolvers.atomic_start import AtomicStartWorse
@@ -174,12 +184,14 @@ def run_chebff(
     try:
         return _run_chebff(
             operator, wanted_states, settings=settings, spectral_bound=spectral_bound, handover=handover,
-            start_columns=start_columns, atomic_start=atomic_start,
+            start_columns=start_columns, atomic_start=atomic_start, atomic_only=atomic_only,
         )
     except AtomicStartWorse as error:
         reason = str(error)
     # (outside the handler: its traceback would keep the arrays of the refused start)
     atomic_fallback(operator, reason)
+    if atomic_only:
+        raise NoAtomicStart(reason)
     return _run_chebff(
         operator, wanted_states, settings=settings, spectral_bound=spectral_bound, handover=handover,
         start_columns=start_columns, atomic_start=False,
@@ -195,6 +207,7 @@ def _run_chebff(
     handover: str,
     start_columns: SavedColumns | None,
     atomic_start: bool,
+    atomic_only: bool = False,
 ) -> DeviceChebFFResult:
     cp, _ = require_cupy()
     dimension = int(operator.shape[0])
@@ -217,6 +230,12 @@ def _run_chebff(
         atomic = operator_atomic_start(operator, wanted_states)
     if regrow and atomic is None and start_columns is None:
         atomic_growth_random(operator)
+    if atomic_only and (atomic is None or getattr(atomic, "partial", False)):
+        # (no start fills this first solve, or one fills only part of it beside random columns: CHEBDAV in its place,
+        # PARSEC_DEFAULT_FIRST_SOLVE=auto)
+        if atomic is not None:
+            atomic.release()
+        raise NoAtomicStart("no pseudo-atomic start" if atomic is None else "a start of part of the basis")
     # (a start of fewer columns than the basis: they lead the random columns, and the solve runs as from random)
     partial = atomic if atomic is not None and getattr(atomic, "partial", False) else None
     if partial is not None:
@@ -230,7 +249,7 @@ def _run_chebff(
         atomic.write_into(vectors, 0, settings.random_seed)
         # (the start's arrays and the chunks of its columns back to the device before the filter allocates)
         atomic.release()
-    elif os.environ.get("PARSEC_CUPY_DEVICE_RANDOM", "0").lower() in {"1", "true", "on"}:
+    elif device_random_requested():
         vectors = basis_generator.device_uniform_minus_1_1(
             (dimension, wanted_states), column_major=True
         )

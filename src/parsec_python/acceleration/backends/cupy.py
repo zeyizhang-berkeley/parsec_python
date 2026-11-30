@@ -210,6 +210,11 @@ class CuPyTimingStats:
     atomic_start_growth_random: int = 0
     # the first solves whose start filled only the leading columns of the basis (random columns for the rest)
     atomic_start_partial: int = 0
+    # the CHEBDAV first solves probed for members of degenerate levels and the levels they added
+    # (PARSEC_CHEBDAV_COMPLETION, parsec_python.Eigensolvers.chebdav_completion)
+    chebdav_completion_probes: int = 0
+    chebdav_completion_levels: int = 0
+    chebdav_completion_injections: int = 0
     # why PARSEC_ATOMIC_START=auto kept the random start of an open shell (empty: it did not; not a counter, so
     # outside as_dict and the sums of the sectors)
     _atomic_start_refusal: str = ""

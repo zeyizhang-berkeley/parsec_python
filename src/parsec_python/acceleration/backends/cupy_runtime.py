@@ -697,6 +697,9 @@ class CuPyHamiltonianBackend(HamiltonianBackend):
         self.statistics.atomic_start_fallbacks = getattr(self.timing_stats, "atomic_start_fallbacks", 0)
         self.statistics.atomic_start_growth_random = getattr(self.timing_stats, "atomic_start_growth_random", 0)
         self.statistics.atomic_start_partial = getattr(self.timing_stats, "atomic_start_partial", 0)
+        self.statistics.chebdav_completion_probes = getattr(self.timing_stats, "chebdav_completion_probes", 0)
+        self.statistics.chebdav_completion_levels = getattr(self.timing_stats, "chebdav_completion_levels", 0)
+        self.statistics.chebdav_completion_injections = getattr(self.timing_stats, "chebdav_completion_injections", 0)
         self.statistics.atomic_start_refusal = getattr(self.timing_stats, "_atomic_start_refusal", "")
         self.statistics.eigensolver_bound_prepare_wall_seconds = (
             self.timing_stats.eigensolver_bound_prepare_wall_seconds

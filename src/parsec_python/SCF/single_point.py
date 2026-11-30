@@ -69,6 +69,7 @@ from ..Hartree.variational import electrostatic_hartree, tail_charges, variation
 from ..Laplacian import build_negative_laplacian
 from ..Mixer import make_mixer, potential_residual_metrics, preconditioned_mixer
 from ..Mixer.ldos_preconditioner import refresh_ldos
+from ..Mixer.schemes import mixer_note
 from .state_extension import MultipletCloser, working_levels
 from ..Occupations import (
     check_fixed_occupations,
@@ -86,6 +87,7 @@ from ..V_ion import (
     build_nonlocal_projectors,
     center_cluster_geometry,
     check_core_density,
+    filtered_cores,
     cluster_centering_shift,
     ion_ion_energy,
     ionic_charge,
@@ -1513,7 +1515,7 @@ def _density_and_energy_stages(
         core=True,
     )
     # corecd.f90: small negative values are set to zero, large ones stop.
-    core_density = check_core_density(core_density)
+    core_density = check_core_density(core_density, clip=not filtered_cores(pseudopotentials))
     core_density_seconds = time.perf_counter() - stage_start
 
     # 5. Geometry-only ion--ion contribution to the total energy.
@@ -2932,8 +2934,8 @@ def run_scf(
         iteration_seconds = time.perf_counter() - iteration_start
         diagnostic = SCFIteration(
             iteration=iteration,
-            # PARSEC_FILTER_DEGREE_STALL: the NOTE of a restoration (once)
-            filter_degree_note=degree_schedule.take_note(),
+            # PARSEC_FILTER_DEGREE_STALL: the NOTE of a restoration (once); the class checks of the mixer
+            filter_degree_note=degree_schedule.take_note() + mixer_note(mixer),
             weighted_residual=metrics.weighted,
             plain_residual=metrics.plain,
             eigen_residual_max=eigen_residual_max,

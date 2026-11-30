@@ -40,8 +40,16 @@ A loop that symmetrizes its channel densities over the group (``Symmetrize_Charg
 mesh) is tested with steps that symmetrize them alike, so its response and continuation hold the perturbations that
 keep the group (an order of the moments the labels allow among them, the collapse of an order).  Not tested (a NOTE at
 the first structure under ``auto``): a later structure of a relaxation or dynamics run, a hybrid's Fock loop, a
-meta-GGA, ``occup.in``, ``Van_Der_Waals`` and the MPI k-point pools (their Ritz states stay on the ranks:
-``MPIPoolKPointSolver.export_states``).  ``off``: no test on the k-point loops, bit for bit as before.
+meta-GGA, ``occup.in`` and ``Van_Der_Waals``.  ``off``: no test on the k-point loops, bit for bit as before.
+
+Under ``--mpi`` (``PARSEC_SPIN_STABILITY_MPI=auto``, since 2026-11-29; ``off`` declines with a NOTE, as before) the
+loops of the MPI k-point pools with one task per k-point and channel are tested on every rank alike (the SCF driver is
+replicated there): each rank hands its column shares of the Ritz states of its tasks, with the plan of the pools
+(``kpoint_pools.RankStates``), to the solver of the test and to that of the continuation, whose pools the same job
+forms alike (where they do not, the test or the continuation declines on every rank); the steps of the test are the
+collective solves and density sums of the pools.  A loop in the sectors of its k-points under ``--mpi`` (whose
+orbitals on the whole grid the pools do not gather) and the row-distributed spinor solver decline at the end of the
+loop.
 
 Units Ry, bohr.  Nothing here prints or opens files.
 """
@@ -72,6 +80,26 @@ def spin_stability_kpoints_setting() -> str:
     text = os.environ.get(SWITCH, DEFAULT).strip().lower() or DEFAULT
     if text not in _SETTINGS:
         raise ValueError(f"{SWITCH} must be auto or off, not {text!r}")
+    spin_stability_mpi_setting()
+    return text
+
+
+MPI_SWITCH = "PARSEC_SPIN_STABILITY_MPI"
+#: The value of :data:`MPI_SWITCH` where none is named.
+MPI_DEFAULT = "auto"
+
+
+def spin_stability_mpi_setting() -> str:
+    """``PARSEC_SPIN_STABILITY_MPI``: ``auto`` (the default since 2026-11-29; it acts only where an opt-in spin
+    stability test is ``auto``) gives those tests the runs of ``--mpi``: the collinear spin k-point loops of the MPI
+    k-point pools with one task per k-point and channel, every rank testing with the column shares of its tasks
+    (``kpoint_pools.RankStates``), and the full grid of a cluster that every rank of ``--mpi`` solves alike
+    (:mod:`.full_grid_stability`); ``off`` declines them with a NOTE, as before.  The MPI full-SCF runner declines
+    either way.  Another value is an error before the SCF."""
+
+    text = os.environ.get(MPI_SWITCH, MPI_DEFAULT).strip().lower() or MPI_DEFAULT
+    if text not in _SETTINGS:
+        raise ValueError(f"{MPI_SWITCH} must be auto or off, not {text!r}")
     return text
 
 
@@ -102,7 +130,11 @@ def refusal(system, arguments: dict) -> str | None:
         (scf.fixed_occupations is not None, "the occupations of occup.in"),
         (getattr(scf, "van_der_waals", False), "Van_Der_Waals"),
         (getattr(system, "hubbard", None) is not None and _ldau_setting() != "auto", "LDA+U"),
-        (mpi.context() is not None, "the MPI k-point pools (their Ritz states stay on the ranks)"),
+        # (under PARSEC_SPIN_STABILITY_MPI=auto the pools test with the column shares of every rank; a loop whose
+        # solver exports none, the sectors of its k-points or the rows of spinors, declines at its end; off: the NOTE of
+        # before)
+        (mpi.context() is not None and spin_stability_mpi_setting() == "off",
+         "the MPI k-point pools (their Ritz states stay on the ranks)"),
         (system.input.eigensolver.method not in ("chebff", "chebdav"),
          f"Eigensolver: {system.input.eigensolver.method}"),
         (not float(scf.fermi_temperature_kelvin) > 0.0, "a Fermi temperature of zero"),
@@ -150,11 +182,26 @@ def result_free_energy(result, temperature: float) -> float:
     return kpoint_free_energy(result.energies.total, np.concatenate(channels), weights, None, temperature)
 
 
+def _empty_like(states: dict) -> dict:
+    """An empty mapping of the kind of ``states``: the rank states of the MPI k-point pools keep their plan."""
+
+    empty = getattr(states, "empty", None)
+    return empty() if callable(empty) else {}
+
+
+def _export(solver) -> dict:
+    """The Ritz states of ``solver``: those of the tasks of this rank where it is a solver of the MPI k-point pools
+    (``export_rank_states``, with the plan of its pools), else every exported state."""
+
+    by_rank = getattr(solver, "export_rank_states", None)
+    return by_rank() if callable(by_rank) else solver.export_states()
+
+
 def _host_copies(states: dict, solver) -> dict:
     """Host copies of exported Ritz states (those a host solver keeps are its own objects: copied)."""
 
     own = getattr(solver, "states", None)
-    found = {}
+    found = _empty_like(states)
     for task, state in states.items():
         vectors = getattr(state, "vectors", None)
         if vectors is None:
@@ -174,9 +221,12 @@ def _imported(states: dict, solver) -> dict:
 
     from parsec_python.SCF.kpoint_solver import SerialKPointSolver
 
+    found = _empty_like(states)
     if isinstance(solver, SerialKPointSolver):
-        return {task: replace(state, vectors=np.array(state.vectors, copy=True)) for task, state in states.items()}
-    return {task: replace(state) for task, state in states.items()}
+        found.update({task: replace(state, vectors=np.array(state.vectors, copy=True)) for task, state in states.items()})
+        return found
+    found.update({task: replace(state) for task, state in states.items()})
+    return found
 
 
 def whole_states(solver, loop) -> dict:
@@ -187,7 +237,7 @@ def whole_states(solver, loop) -> dict:
     task (their levels the highest kept one)."""
 
     if not callable(getattr(solver, "guarded_tasks", None)):
-        return _host_copies(solver.export_states(), solver)
+        return _host_copies(_export(solver), solver)
     from ..Eigensolvers.chebff_spinor import SpinorEigvalState
 
     rng = np.random.default_rng(SEED)
@@ -265,13 +315,13 @@ class KPointSpinStep:
         self._whole = None
 
     def keep_centre(self) -> None:
-        self._centre = _host_copies(self.solver.export_states(), self.solver)
+        self._centre = _host_copies(_export(self.solver), self.solver)
 
     def restore(self) -> None:
         self.solver.import_states(_imported(self._centre, self.solver))
 
     def states_now(self) -> dict:
-        return _host_copies(self.solver.export_states(), self.solver)
+        return _host_copies(_export(self.solver), self.solver)
 
     def adopt(self, states):
         return states
@@ -466,6 +516,8 @@ class KPointStability:
         runs the loop with one task per k-point from the warm start ``start``."""
 
         from parsec_python.SCF.kpoint_solver import make_kpoint_solver, start_kpoint_setup_notes, stop_kpoint_setup_notes
+
+        from .kpoint_pools import RankStatesMismatch
         from parsec_python.SCF.single_point import SCFWarmStart
 
         from . import full_grid_stability as fgs
@@ -674,7 +726,11 @@ class KPointStability:
         start = SCFWarmStart(
             input_potential=outcome.start,
             hartree_potential=np.asarray(loop.hartree_potential, dtype=np.float64),
-            eigensolver_state=dict(outcome.states) if outcome.states is not None else None,
+            # (a copy of the mapping: the rank states of the MPI k-point pools keep their plan)
+            eigensolver_state=(
+                None if outcome.states is None
+                else outcome.states.copy() if isinstance(outcome.states, dict) else dict(outcome.states)
+            ),
             hubbard_occupations=outcome.hubbard_start,
         )
         outcome.states = outcome.start = outcome.hubbard_start = None
@@ -687,6 +743,11 @@ class KPointStability:
         except MemoryError as error:
             return finish(f"the state of the loop is kept: the continuation ran out of memory ({type(error).__name__})",
                           route=route_moved)
+        except RankStatesMismatch as error:
+            # (the pools of the continuation's solver laid out otherwise than those of the step, under --mpi: every
+            # rank alike, before its first solve; any other error of the continuation is raised, as before)
+            return finish(f"the state of the loop is kept: the continuation could not take the states of the step "
+                          f"({error})", route=route_moved)
         del start
         free_continued = None
         if continued is not None:
@@ -794,11 +855,14 @@ __all__ = [
     "DEFAULT",
     "KPointSpinStep",
     "KPointStability",
+    "MPI_DEFAULT",
+    "MPI_SWITCH",
     "SWITCH",
     "collinear_kpoint_route",
     "kpoint_free_energy",
     "refusal",
     "result_free_energy",
     "spin_stability_kpoints_setting",
+    "spin_stability_mpi_setting",
     "whole_states",
 ]

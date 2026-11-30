@@ -20,7 +20,7 @@ from ..backends.cupy import (
     synchronized_call,
 )
 from .chebdav import DeviceChebDavResult, run_chebdav
-from .chebff import DeviceChebFFResult, run_chebff
+from .chebff import DeviceChebFFResult, NoAtomicStart, run_chebff
 from .distributed_state import (
     DistributedBasis,
     run_distributed_chebff,
@@ -157,6 +157,16 @@ class CuPyEigvalSolver:
         handover_capable: bool = False,
     ) -> None:
         _reject_unsupported_settings(settings)
+        # (where the random trial basis is drawn, PARSEC_CUPY_DEVICE_RANDOM, whether filters record graphs,
+        # PARSEC_CUPY_FILTER_GRAPHS, and the placement of the sectors of one process, PARSEC_CUPY_SECTOR_POOL_MIN_GAIN,
+        # read wherever a GPU solver is made: a wrong value stops the run here, before the SCF)
+        from .filter_graph import filter_graphs_setting
+        from .lapack_random import device_random_requested
+        from .process_pool import process_pool_min_gain
+
+        device_random_requested()
+        filter_graphs_setting()
+        process_pool_min_gain()
         self.settings = settings
         self.retain_vectors_on_device = bool(retain_vectors_on_device)
         self.compute_subspace_residuals = bool(compute_subspace_residuals)
@@ -848,13 +858,46 @@ class CuPyEigvalSolver:
                 first_options["spectral_bound"] = spectral_bound
             if handover != "rotation" and first_solver is not run_chebdav:
                 first_options["handover"] = handover
+            first = None
+            if (
+                first_solver is run_chebdav
+                and "start_columns" not in first_options
+                and getattr(self.operator, "atomic_chebff", False)
+                and not getattr(self, "_atomic_start_spent", False)
+            ):
+                # PARSEC_DEFAULT_FIRST_SOLVE=auto (an input without Eigensolver): CHEBFF from the pseudo-atomic start
+                # in place of CHEBDAV where the start fills this first solve (its gate, PARSEC_ATOMIC_START), with the
+                # FF_MaxIter of PARSEC 1.5; any other first solve is the CHEBDAV below, bit for bit
+                from parsec_python.Input.first_solve_default import ATOMIC_FIRST_SOLVE_CYCLES
+
+                try:
+                    self.operator.atomic_start_blocked = False
+                except AttributeError:
+                    pass
+                self._atomic_start_spent = True
+                atomic_options = {
+                    "settings": replace(self.settings.chebff, filter_cycles=ATOMIC_FIRST_SOLVE_CYCLES),
+                    "atomic_only": True,
+                }
+                if spectral_bound is not None:
+                    atomic_options["spectral_bound"] = spectral_bound
+                if handover != "rotation":
+                    atomic_options["handover"] = handover
+                try:
+                    first, solve_seconds = synchronized_call(
+                        run_chebff, self.operator, working_states, **atomic_options
+                    )
+                    first_solver = run_chebff
+                except NoAtomicStart:
+                    first = None
             try:
-                first, solve_seconds = synchronized_call(
-                    first_solver,
-                    self.operator,
-                    working_states,
-                    **first_options,
-                )
+                if first is None:
+                    first, solve_seconds = synchronized_call(
+                        first_solver,
+                        self.operator,
+                        working_states,
+                        **first_options,
+                    )
             except np.linalg.LinAlgError as error:
                 fallback = os.environ.get(
                     "PARSEC_CUPY_CHEBDAV_FAILURE_FALLBACK", "off"

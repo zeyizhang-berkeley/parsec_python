@@ -1249,6 +1249,11 @@ class DeviceBlochConverter:
                 )
             operator.kinetic = self._kinetic_parts(*term)
             operator.spectral_margin = _host_kinetic_margin(host_scalar)
+            from ..Eigensolvers.spectral_bounds import filter_bound_policy
+
+            if filter_bound_policy() == "targeted":
+                # the start of the targeted Lanczos bound: the Gershgorin row sums of the host term
+                operator.spectral_start_vector = getattr(host_scalar, "spectral_start_vector", None)
         sector_term = getattr(host_scalar, "sector_kinetic", None)
         if sector_term is not None:
             # the orbital term of a meta-GGA reduced to a sector of a k-point (.sector_bloch_meta_gga): the device term

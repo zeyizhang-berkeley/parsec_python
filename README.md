@@ -168,7 +168,9 @@ solver on a CPU run with the native extension); the BLAS of NumPy keeps its
 own variables (`OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`). A CPU run solves
 the orbitals of a cluster or of a cell at the Gamma point in the symmetry
 sectors of its point group, as a GPU run does (`PARSEC_CPU_SECTORS`, in the
-switch table of `src/parsec_python/acceleration/README.md`); while it solves
+switch table of `src/parsec_python/acceleration/README.md`), with LDA+U or a
+meta-GGA (not the two together) and the hybrids of clusters only (which run on
+the accelerated driver, `PARSEC_CPU_HYBRID_SECTORS`); while it solves
 them the BLAS takes one thread unless a sector is large
 (`PARSEC_CPU_SECTOR_BLAS_THREADS`), and its count is put back afterwards.
 
@@ -723,7 +725,9 @@ mRy/atom high).  PARSEC 1.5's smart bound gives 8, 10, 16 and 17 iterations for 
 0.002 mRy/atom of the converged energy (see
 [the package README](src/parsec_python/README.md#bulk-cells-the-subspace-lower-bound)).  Preconditioners of the
 mixing, Kerker's filter and the LDOS step of Herbst and Levitt (`Mixing_Preconditioner: kerker` or `ldos`, opt-in),
-are available for cells, slabs, wires and clusters; see
+are available for cells, slabs, wires and clusters; by default a 3-D cell whose state screens as a metal at its
+longest wavelengths (large and long metal cells, measured by the run from its levels) takes Kerker's filter at its
+own Thomas-Fermi wavevector, and every other cell mixes without one; see
 [the package README](src/parsec_python/README.md#preconditioners-of-the-mixing-kerker-ldos).
 
 ## Parallel k-points, band paths and GPUs (periodic systems)
@@ -1334,10 +1338,27 @@ relaxation keeps the group; the atoms `Move_Flag` fixes are kept apart from the 
 and on the Fortran-derived routines a group that exchanges them, or a density average they refuse, keeps the whole
 grid. Primitive Si with an atom moved along (1, 1, 1) runs 10 points instead of 32 pairs with the same total and
 forces within 1e-12 Ry/bohr; the forces of the wedge match the slope of the free energy (6e-9 Ry/bohr after
-Richardson extrapolation of steps of 1e-3 and 2e-3 bohr). Molecular dynamics and `manual` movements, spinors, slabs
-and wires, `Create_DOS` and `Output_GW` run every point of the grid (forces of the default routines under
-`PARSEC_GENERALIZED_FORCE_WEDGE=off` as its time-reversal pairs). A hybrid functional is refused: its exchange needs a
-Monkhorst-Pack mesh. The
+Richardson extrapolation of steps of 1e-3 and 2e-3 bohr). Since 2026-11-29 a single point of a slab or wire
+(Fortran-derived routines, scalar or collinear-spin orbitals, a native LDA or GGA) runs the wedge of its grid under the
+operations `PARSEC_SLAB_MESH_SYMMETRY` gives a slab's Monkhorst-Pack mesh, with the density averaged over them, where
+every point of the whole grid is an exact image of its representative, else its time-reversal pairs (a wire always:
+its operations act on its k-points as k -> +-k), on the grid it took before (`PARSEC_GENERALIZED_CONFINED_WEDGE=auto`;
+at 1e-10 Ry the free energy of the whole grid within 4e-11 Ry, h-BN on a 5 x 5 grid through the zone edges 8.7e-10
+Ry: graphene 6 x 6 13 instead of 36 points, the SCF 6.8 instead of 14.4 s, a square Al sheet 15 instead of 64, a
+carbon chain 5 instead of 9). A hybrid functional runs
+the grid of the fewest time-reversal pairs: its exact exchange sums over every point of the grid with the Coulomb
+singularity treated on the Born-von Karman cell of the superlattice (`Hartree/exchange_kernel.py`: the q differences
+on the lattice `H^-T Z^3`, the double grid of its half, the closed forms of the element on the cell `H^T A`, which are
+those of the Monkhorst-Pack mesh of its Smith normal form and of the supercell at the Gamma point), and a single point
+of a bulk cell runs the wedge of that grid under `PARSEC_HYBRID_KPOINT_WEDGE=on` (the default), its exchange reaching
+the other points through the images of the wedge (diamond HSE06 on a 108-point grid 16 instead of 56 points, 26.6
+instead of 52.4 s, 7.3e-9 Ry from the pairs, which two points of the zone boundary with several shortest images make;
+primitive Si PBE0 on the default routines 6 instead of 14 points within 5.2e-11 Ry, on the Fortran-derived ones within
+2e-15 Ry). The exchange converges with the grid as on a mesh: diamond HSE06 on that 108-point grid lies 8.4e-4 Ry
+above its 8x8x8 mesh, against 2.3e-3 Ry for 5x5x5 (125 points) and 5.6e-4 Ry for 6x6x6 (216), as PBE on the same
+grids (1.0e-3, 2.5e-3, 6.1e-4 Ry). Molecular dynamics and `manual` movements, spinors,
+the other slabs and wires, `Create_DOS` and `Output_GW` run every point of the grid (forces of the default routines
+under `PARSEC_GENERALIZED_FORCE_WEDGE=off` as its time-reversal pairs). The
 wedge gives the energy of the same grid written out as a `Kpoint_List` within 1e-10 Ry where the operations keep the
 grid's operators (primitive Si and fcc Cu on the default routines, the 8-atom Si cube and the 4-atom Al cube on the
 Fortran-derived ones; Si 10 against 64 k-points, 11.5 against 29.4 s), spin-polarized bcc Fe on the default routines
@@ -1364,10 +1385,10 @@ against 7.3e-5 Ry for the move on one grid. `begin Kpoint_Superlattice` (three r
 lattice coordinates) and `begin Kpoint_Superlattice_Shift` (0 or 0.5 of each generating vector of the k lattice, the
 dual basis of those rows) with `Kpoint_Method: generalized`, the lines parsec.out prints, take a grid as it is, reduced
 by the operations of the run that keep it: displaced structures and restarts then share one grid. The routes that run
-the whole grid (molecular dynamics and manual movements, spinors, slabs, wires, `Create_DOS`, `Output_GW`, forces
-under `PARSEC_GENERALIZED_FORCE_WEDGE=off` or where the wedge is not taken) take the grid of the
-fewest points (of the fewest time-reversal pairs for the forces of the default routines) instead of the fewest
-irreducible points: the moved hcp Mg 84 points instead of 120, the moved 8-atom Si cube 16 instead of 32. On an oblique
+the whole grid (molecular dynamics and manual movements, spinors, the slabs and wires outside
+`PARSEC_GENERALIZED_CONFINED_WEDGE`, `Create_DOS`, `Output_GW`, forces under `PARSEC_GENERALIZED_FORCE_WEDGE=off` or
+where the wedge is not taken) take the grid of the fewest points (of the fewest time-reversal pairs for the forces of
+the default routines and for a hybrid, whose wedge reduces that grid) instead of the fewest irreducible points: the moved hcp Mg 84 points instead of 120, the moved 8-atom Si cube 16 instead of 32. On an oblique
 cell of the default routines those points are counted as the run solves them, a point of the zone boundary as each
 of its equally short images (`Grid.generalized_kgrid.solved_points`): primitive Si with an atom moved, at 29 bohr,
 takes the 4x4x4 grid shifted along the first generating vector (32 pairs, 32 solves) instead of the one shifted along

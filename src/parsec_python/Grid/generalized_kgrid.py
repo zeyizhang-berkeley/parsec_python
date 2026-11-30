@@ -268,6 +268,15 @@ def shortest_vector_length(basis_columns: np.ndarray) -> float:
     return math.sqrt(best)
 
 
+def lll_reduced(rows) -> np.ndarray:
+    """The LLL-reduced basis (``delta = 0.99``, rows) of the lattice spanned by the rows of ``rows`` (Cartesian):
+    integer combinations of the rows (a unimodular change of basis), the same lattice with short, nearly orthogonal
+    vectors."""
+
+    vectors = [np.asarray(row, dtype=np.float64) for row in np.atleast_2d(np.asarray(rows, dtype=np.float64))]
+    return np.asarray(_lll(vectors), dtype=np.float64)
+
+
 def _lll(basis: list[np.ndarray], delta: float = 0.99) -> list[np.ndarray]:
     basis = [v.copy() for v in basis]
     count = len(basis)
@@ -722,6 +731,77 @@ def make_grid(lattice_vectors, superlattice, shift, rotations, *, periodic: int 
     )
 
 
+def whole_grid_images(fractional, lattice_vectors) -> np.ndarray:
+    """The image of every point of a grid that its whole grid takes: the shortest, the set closed under ``k -> -k``
+    (:func:`parsec_python.Grid.kpoints.negation_closed_shortest`), reciprocal-lattice coordinates, in the order of
+    ``fractional``."""
+
+    from .kpoints import negation_closed_shortest
+
+    reciprocal = 2.0 * np.pi * np.linalg.inv(np.asarray(lattice_vectors, dtype=np.float64)).T
+    return np.atleast_2d(negation_closed_shortest(np.asarray(fractional, dtype=np.float64), reciprocal))
+
+
+def exact_representatives(superlattice, shift, k_rotations, lattice_vectors, *, reduced=None, exact: bool = True,
+                          strict: bool = True):
+    """For each orbit of the grid under the k-space matrices ``k_rotations`` (``G = M^T``) and time reversal, a point
+    that stands for its orbit exactly, or ``None`` where an orbit has none or an operation moves a point off the grid.
+
+    The whole grid takes one image of each class modulo the reciprocal lattice (:func:`whole_grid_images`); the
+    finite-difference Bloch operator is not invariant under ``k -> k + G``, so a wedge has the levels of the whole grid
+    only at images ``+-G k`` that are those points.  ``strict``: the images of the point under every operation are, up
+    to sign, the points the whole grid takes of their classes, so that the density averaged over the operations is
+    that of the whole grid to round-off.  Otherwise (the test of ``PARSEC_SLAB_MESH_SYMMETRY=auto`` for a mesh) every
+    point of the orbit the whole grid takes is an exact image ``+-G k`` of it, so that the levels of the wedge are those
+    of the whole grid; the average then holds, at a point of the zone boundary with several shortest images, images
+    as short as the whole grid's that differ from it by a reciprocal vector (a difference of second order in the
+    error of the finite differences: the same length, the same kinetic term).  ``exact`` false: the first point of each
+    orbit (only the grid is checked).  Returns ``(representatives, counts, images)``: indices into the grid's points,
+    the points of each orbit, and the whole grid's images."""
+
+    rotations = np.asarray(k_rotations, dtype=np.int64).reshape(-1, 3, 3)
+    if reduced is None:
+        reduced = reduce_grid(superlattice, shift, rotations, time_reversal=True)
+    if reduced is None:
+        return None
+    fractional, representatives, counts, orbit = reduced
+    images = whole_grid_images(fractional, lattice_vectors)
+    n = int(fractional.shape[0])
+    modulus = 2 * n
+    labels = np.mod(np.rint(images * modulus).astype(np.int64), modulus)
+    index = {tuple(int(v) for v in row): position for position, row in enumerate(labels)}
+    if not exact:
+        return np.asarray(representatives, dtype=np.int64), counts, images
+    matrices = rotations.astype(np.float64)
+
+    def stands_for_its_orbit(candidate: int, number: int, members) -> bool:
+        mapped = np.einsum("rij,j->ri", matrices, images[candidate])
+        reached = np.vstack([mapped, -mapped])
+        if strict:
+            for image in mapped:
+                key = tuple(int(v) for v in np.mod(np.rint(image * modulus).astype(np.int64), modulus))
+                member = index.get(key)
+                if member is None or orbit[member] != number:
+                    return False
+                if min(np.max(np.abs(images[member] - image)), np.max(np.abs(images[member] + image))) > 1.0e-9:
+                    return False
+            return True
+        # every point of the orbit the whole grid takes is reached exactly
+        distance = np.max(np.abs(images[members][:, None, :] - reached[None, :, :]), axis=2)
+        return bool(np.all(np.min(distance, axis=1) <= 1.0e-9))
+
+    chosen = []
+    for number, first in enumerate(representatives):
+        # the first point of the orbit, else another (a point of the zone boundary with several shortest images is
+        # one image in the whole grid, which the operations reach from some members only)
+        members = [int(first)] + [int(m) for m in np.flatnonzero(orbit == number) if m != first]
+        found = next((member for member in members if stands_for_its_orbit(member, number, members)), None)
+        if found is None:
+            return None
+        chosen.append(found)
+    return np.asarray(chosen, dtype=np.int64), counts, images
+
+
 def _time_reversal_pairs(superlattice, shift) -> int:
     """The classes ``{k, -k}`` of the grid: ``(n + fixed) / 2``, ``fixed`` the points with ``2 k`` in ``Z^3``."""
 
@@ -887,10 +967,13 @@ __all__ = [
     "GeneralizedGrid",
     "OBJECTIVES",
     "hermite_normal_form",
+    "lll_reduced",
     "make_grid",
     "preserves_grid",
     "solved_points",
     "effective_distance",
+    "exact_representatives",
+    "whole_grid_images",
     "INCLUDE_GAMMA_VALUES",
     "MAXIMUM_POINTS",
     "grid_labels",

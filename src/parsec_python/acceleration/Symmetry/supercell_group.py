@@ -23,14 +23,16 @@ of order four, a0 Z^3; the face centrings of order eight are left out, and with 
 ``PARSEC_PERIODIC_SUPERCELL_GROUP`` (:func:`supercell_group_setting`) chooses it: ``on`` (opt-in) takes the larger
 group where its plan solves fewer rows times states (plus :data:`SECTOR_ENTRIES` per solved sector) than that of
 before, for the inputs of :func:`supercell_group_wanted`; ``off`` (the default) keeps the group of before, bit for
-bit.  The weighted levels are those of the full grid, but on A100 the fewer rows times states did not make the runs
-faster: one GPU, first runs, the default criterion, diamond of 512 atoms SCF 6.40 -> 6.20 s (wall 14.25 -> 14.60 s),
-of 1728 atoms 11.26 -> 10.49 s (18.43 -> 18.04 s, 7 -> 6 steps), Si512 7.12 -> 6.63 s (14.44 -> 15.32 s), NaCl64 on the
-Fortran-derived routines 7.06 -> 8.35 s: the first solve gains 5 to 20 %, the later steps of more and smaller sectors
-none or lose, and the detection of the larger group costs 0.6 to 1.4 s on the host.  Larger cells gain (4096 atoms
-SCF 55.6 -> 20.8 s, 8000 atoms 119.9 -> 68.3 s), but their first steps in the larger group missed levels of a
-sector until the solver found them (more SCF steps, and 8000 atoms stopped 1.2e-2 Ry above the route of before at the
-default criterion), which keeps it opt-in.
+bit.  The weighted levels are those of the full grid (the totals at 1e-9 Ry within 1.3e-10 Ry of the group of before
+for diamond of 512 to 4096 atoms, Si and SiC of 512 and 1728).  The first steps of diamond of 4096 and 8000 atoms in
+the larger group missed members of degenerate levels of a sector (the CHEBDAV first solve holds at most as many
+members of a level as random vectors reached it), which ``PARSEC_CHEBDAV_COMPLETION=auto`` adds in one process (on
+the ranks of the MPI runner, whose first counts are the even share, the first step of 4096 atoms held all members,
+one level of a sector unconverged); with it the larger group took diamond of 4096 atoms from 51.6 to 16.3 s of SCF and
+of 8000 atoms from 119.0 to 61.7 s (one A100, first runs), and the cells of 512
+atoms gain 10 to 20 % of the SCF but lose that to the detection (0.6 to 1.5 s on the host).  It stays opt-in: Si4096
+in the larger group kept two members of levels at the top of the valence band of one sector out of its first solve,
+beyond the reach of the completion, and converged 2.08 Ry above the group of before.
 """
 
 from __future__ import annotations
@@ -63,14 +65,15 @@ def supercell_group_setting() -> str:
 
 def supercell_group_wanted(problem, spin_polarized: bool, mpi_context) -> bool:
     """Whether the weighted sectors of ``problem`` may take the larger group (``PARSEC_PERIODIC_SUPERCELL_GROUP=on``):
-    the unpolarized semilocal orbitals of a bulk cell in one process (LDA, GGA, a libxc LDA or GGA, smearing,
-    forces).  Spin, exact exchange, meta-GGA, LDA+U, ``occup.in`` and ``Fix_Number_Eigenvalues`` read the partners
-    of the weighted states in ways not validated with translations of complex characters, and the ranks of an MPI
-    run divide the sectors of the plan of before; they keep the group of before."""
+    the unpolarized semilocal orbitals of a bulk cell (LDA, GGA, a libxc LDA or GGA, smearing, forces), in one
+    process or on the ranks of an MPI run (``mpi_context``), whose ranks take the group of before where they cannot
+    divide the sectors of the larger one (``driver._ranks_divide_sectors``).  Spin, exact exchange, meta-GGA,
+    LDA+U, ``occup.in`` and ``Fix_Number_Eigenvalues`` read the partners of the weighted states in ways not
+    validated with translations of complex characters; they keep the group of before."""
 
     if supercell_group_setting() != "on":
         return False
-    if mpi_context is not None or spin_polarized:
+    if spin_polarized:
         return False
     if getattr(problem, "periodic_cell", None) is None:
         return False

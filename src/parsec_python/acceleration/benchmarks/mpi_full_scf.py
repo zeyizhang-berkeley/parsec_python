@@ -39,6 +39,9 @@ atoms on one sector of the identity, which one rank, the ranks of
 PARSEC_PERIODIC_SECTOR_FORCES=off (the rule of main.py); those of a spin-polarized cell or cluster on that
 sector with both channels (since 2026-11-21, _spin_moves_without_group). The other periodic
 calculations are refused by name (_refuse_unsupported_periodic).
+LDA+U (J = 0) of a cluster and of a bulk orthorhombic cell at the Gamma point runs in the sectors of the ranks
+since 2026-11-29 (PARSEC_MPI_LDAU=auto, SCF/hubbard_mpi.py: the potential matrices written into the sector operators
+of every rank, the occupation matrices and the LDA+U forces summed over them; off refuses it, as before).
 """
 from __future__ import annotations
 
@@ -1319,10 +1322,11 @@ def _input_first_solve_is_chebff(path) -> bool:
     here says no.
     """
     try:
+        from parsec_python.Input.first_solve_default import raw_input_eigensolver
         from parsec_python.Input.parsec_input import _read_items
 
-        values = [item.value for item in _read_items(Path(path)) if item.key == 'eigensolver']
-        return bool(values) and str(values[-1]).split()[0].strip().lower() == 'chebff'
+        # (an input without the line: the first solve PARSEC_DEFAULT_FIRST_SOLVE gives it, as the parse of every rank)
+        return raw_input_eigensolver(_read_items(Path(path))) == 'chebff'
     except Exception:
         return False
 
@@ -1665,6 +1669,12 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
                   'density builder gives one density per solve); run it in one process, or with k-points under '
                   '--mpi of the command line', file=sys.stderr, flush=True)
         return 2
+    if getattr(translation.problem.mixing, 'class_rule', 'none') != 'none':
+        # The class rule of a bulk cell (Mixer/metal_class.py) builds the LDOS of its checks, which the density command
+        # of this runner does not give: the plain mixer here, as before the rule, and no line of the rule in the output.
+        from dataclasses import replace as _replace
+        _problem = translation.problem
+        translation = _replace(translation, problem=_replace(_problem, mixing=_replace(_problem.mixing, class_rule='none')))
     if args.mlff is not None:
         from parsec_python.MLFF import apply_mlff_option
         translation = apply_mlff_option(translation, args.mlff)
@@ -1881,6 +1891,10 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
     from parsec_python.V_xc.nuclear_gradient import forces_refusal, nuclear_gradient_setting
 
     nuclear_gradient_setting()
+    # PARSEC_GGA_HOLE_WEIGHT (V_xc/hole_weight.py) likewise: every rank weights the same points.
+    from parsec_python.V_xc.hole_weight import hole_weight_setting
+
+    hole_weight_setting()
     # PARSEC_NONCOLLINEAR_GGA_FRAME (V_xc/noncollinear.py) likewise: every rank takes the same frame.
     from parsec_python.V_xc.noncollinear import noncollinear_gga_frame_setting
 

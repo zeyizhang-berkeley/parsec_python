@@ -300,15 +300,20 @@ def _solve_triangular_inverse(xp, lower):
 
 # --------------------------------------------------------------------- primitives
 def _lanczos_upper_bound(
-    cp, operator, dimension: int, steps: int, rng: np.random.Generator, *, with_middle=False, rule: str = "parsec"
+    cp, operator, dimension: int, steps: int, rng: np.random.Generator, *, with_middle=False, rule: str = "parsec",
+    start=None,
 ):
     """Device counterpart of
     :func:`parsec_python.Eigensolvers.spectral_bounds.lanczos_upper_bound`: ``(upper, theta_min)``, with
     ``with_middle`` also the ``middle`` of the bound (the SUBSPACE rules of PARSEC 1.5); ``rule`` the bound of
-    :func:`parsec_python.Eigensolvers.spectral_bounds.lanczos_bound_from_ritz` (``parsec`` or ``lanczos``)."""
+    :func:`parsec_python.Eigensolvers.spectral_bounds.lanczos_bound_from_ritz` (``parsec`` or ``lanczos``).
+    ``start`` (host, the whole grid) replaces the random start vector and leaves out the orbital term's margin
+    (the second recurrence of ``PARSEC_META_GGA_FILTER_BOUND=targeted``)."""
 
     target_steps = lanczos_bound_steps(rule, int(steps), dimension)
-    if _real_arithmetic(operator):
+    if start is not None:
+        host_start = np.asarray(start)
+    elif _real_arithmetic(operator):
         host_start = rng.random(dimension)
     else:
         host_start = rng.random(dimension) + 1j * rng.random(dimension)
@@ -347,8 +352,24 @@ def _lanczos_upper_bound(
     )
     lower_bound = bound.lower_bound
     upper_bound = bound.upper_bound
-    margin = _orbital_term_margin(operator)
+    margin = 0.0 if start is not None else _orbital_term_margin(operator)
+    targeted = None
     if margin > 0.0:
+        from parsec_python.Eigensolvers.spectral_bounds import filter_bound_policy
+
+        if filter_bound_policy() == "targeted":
+            targeted = getattr(_term_holder(operator), "spectral_start_vector", None)
+    if targeted is not None:
+        # PARSEC_META_GGA_FILTER_BOUND=targeted: a second recurrence from the term's Gershgorin row sums with random
+        # signs, which overlap the localized eigenvectors of a spike of vtau (the caller's generator is left as it was)
+        from parsec_python.Eigensolvers.spectral_bounds import targeted_signs
+
+        signs = targeted_signs(int(np.asarray(targeted).shape[0]))
+        second, _ = _lanczos_upper_bound(
+            cp, operator, dimension, steps, rng, rule=rule, start=np.asarray(targeted, dtype=np.float64) * signs
+        )
+        upper_bound = max(upper_bound, second)
+    elif margin > 0.0:
         # A meta-GGA's orbital terms (DeviceBlochOperator.kinetic): the policy of the cluster
         # path (acceleration.Eigensolvers.spectral_bounds.with_orbital_term), max(lanczos,
         # bare + margin), with ``bare`` the Lanczos bound of the same operator without the

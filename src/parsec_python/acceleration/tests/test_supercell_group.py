@@ -179,7 +179,8 @@ class SupercellGroupTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PARSEC_PERIODIC_SUPERCELL_GROUP": "on"}):
             self.assertTrue(supercell_group_wanted(problem(), False, None))
             self.assertFalse(supercell_group_wanted(problem(), True, None))
-            self.assertFalse(supercell_group_wanted(problem(), False, object()))
+            # (the ranks of an MPI run take it too, where they divide its sectors: the driver decides that)
+            self.assertTrue(supercell_group_wanted(problem(), False, object()))
             self.assertFalse(supercell_group_wanted(problem(is_hybrid=True), False, None))
             self.assertFalse(supercell_group_wanted(problem(is_meta_gga=True), False, None))
             self.assertFalse(supercell_group_wanted(problem(fixed_occupations=[1.0]), False, None))

@@ -66,7 +66,15 @@ class RefusalTests(unittest.TestCase):
             from parsec_python.acceleration.Parallel import mpi
 
             with mock.patch.object(mpi, "context", lambda: object()):
+                # (the pools of --mpi test with the column shares of every rank, PARSEC_SPIN_STABILITY_MPI=auto;
+                # off declines as before)
+                os.environ.pop(kss.MPI_SWITCH, None)
+                self.assertIsNone(kss.refusal(_system(), {}))
+                os.environ[kss.MPI_SWITCH] = "off"
                 self.assertIn("MPI", kss.refusal(_system(), {}))
+                os.environ[kss.MPI_SWITCH] = "on"
+                with self.assertRaises(ValueError):
+                    kss.refusal(_system(), {})
 
     def test_a_declined_loop_says_why(self) -> None:
         notes = []
@@ -401,6 +409,84 @@ class RouteTests(unittest.TestCase):
         self.assertLess(kss.result_free_energy(auto, 500.0), kss.result_free_energy(off, 500.0) - 1.0e-2)
         self.assertEqual(notes[-1].route, "spin_full_grid_continued")
         self.assertTrue(kss._moments(system, auto)[1])
+
+
+class PoolTests(unittest.TestCase):
+    """The test on the MPI k-point pools (ranks as threads, ``pool_check stability``) against one process: the chain
+    above, every rank with the column shares of its tasks (``PARSEC_SPIN_STABILITY_MPI``)."""
+
+    def _report(self, ranks: int, pools: int, switch: str) -> dict:
+        from parsec_python.acceleration.tests.test_kpoint_pools import _check
+
+        return _check("stability", str(ranks), str(pools), switch)
+
+    def test_the_pools_test_and_continue_as_one_process(self) -> None:
+        for ranks, pools in ((2, 1), (4, 2)):
+            with self.subTest(ranks=ranks, pools=pools):
+                report = self._report(ranks, pools, "auto")
+                serial = report["serial"]["test"]
+                self.assertEqual(serial["notes"][-1][0], "spin_full_grid_continued")
+                self.assertLess(serial["free"], report["serial"]["plain"]["free"] - 1.0e-2)
+                for found in report["pooled"]:
+                    test = found["test"]
+                    self.assertTrue(test["converged"])
+                    self.assertAlmostEqual(test["energy"], serial["energy"], delta=1.0e-10)
+                    self.assertEqual(test["iterations"], serial["iterations"])
+                    self.assertEqual(test["probes"], serial["probes"])
+                    self.assertEqual(test["continuation"], serial["continuation"])
+                    self.assertAlmostEqual(test["largest"], serial["largest"], delta=1.0e-8)
+                    self.assertEqual([note[0] for note in test["notes"]], [note[0] for note in serial["notes"]])
+                    self.assertAlmostEqual(found["plain"]["energy"], report["serial"]["plain"]["energy"], delta=1.0e-10)
+                # the replicated drivers agree bit for bit
+                for found in report["pooled"][1:]:
+                    self.assertEqual(found, report["pooled"][0])
+
+    def test_rank_states_go_back_only_to_pools_of_the_same_plan(self) -> None:
+        from parsec_python.acceleration.SCF.kpoint_pools import (
+            MPIPoolKPointSolver, PoolPlan, RankStates, RankStatesMismatch,
+        )
+
+        import dataclasses
+
+        @dataclasses.dataclass
+        class State:
+            vectors: object
+
+        zero, two = State("zero"), State("two")
+        plan = PoolPlan(pools=2, sizes=(1, 1), tasks=4, bytes_per_rank=10, balance=1.0)
+        solver = MPIPoolKPointSolver.__new__(MPIPoolKPointSolver)
+        solver.plan, solver.route, solver.tasks, solver.states, solver._kept = None, None, [], {}, 3
+        states = RankStates({0: zero, 2: two}, plan=plan, route="rows")
+        self.assertTrue(RankStates((), plan=plan, route="rows"))
+        copied = kss._imported(states, solver)
+        self.assertIsInstance(copied, RankStates)
+        self.assertIs(copied.plan, plan)
+        # before the pools are formed: kept until the first solve forms them
+        solver.import_states(states)
+        self.assertIs(solver._pending_states, states)
+        solver.plan, solver.route, solver.tasks = plan, "rows", [0, 2]
+        solver._install_rank_states(states)
+        self.assertEqual(solver.states, {0: zero, 2: two})
+        self.assertIsNone(solver._kept)
+        self.assertEqual(dict(solver.export_rank_states()), solver.states)
+        other = PoolPlan(pools=1, sizes=(2,), tasks=4, bytes_per_rank=20, balance=1.0)
+        with self.assertRaises(RankStatesMismatch):
+            solver.import_states(RankStates({0: "zero", 2: "two"}, plan=other, route="rows"))
+        with self.assertRaises(RankStatesMismatch):
+            solver.import_states(RankStates({0: "zero"}, plan=plan, route="rows"))
+        with self.assertRaises(NotImplementedError):
+            solver.import_states({0: "zero", 2: "two"})
+
+    def test_off_declines_on_the_pools(self) -> None:
+        report = self._report(2, 2, "off")
+        for found in report["pooled"]:
+            self.assertEqual(found["test"]["notes"][0][0], "spin_stability_skipped")
+            # (the NOTE of before, word for word)
+            self.assertTrue(found["test"]["notes"][0][1].endswith(
+                "not applied to this k-point loop: the MPI k-point pools (their Ritz states stay on the ranks)"))
+            # the loop of off, bit for bit
+            self.assertEqual(found["test"]["energy"], found["plain"]["energy"])
+            self.assertEqual(found["test"]["iterations"], found["plain"]["iterations"])
 
 
 if __name__ == "__main__":

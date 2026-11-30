@@ -93,6 +93,7 @@ def hash_pseudopotential_setup(digest, specification: SpeciesPotential) -> None:
 
     from parsec_python.Pseudopotential.local_filter import (
         LOCAL_FILTER_MASK_DEFAULT,
+        core_filter_setting,
         local_filter_mask_setting,
         local_filter_setting,
     )
@@ -106,6 +107,9 @@ def hash_pseudopotential_setup(digest, specification: SpeciesPotential) -> None:
         if local_filter_mask_setting() != LOCAL_FILTER_MASK_DEFAULT:
             # PARSEC_LOCAL_FILTER_MASK; the default keeps the key of before
             digest.update(f"local-filter-mask-{local_filter_mask_setting()}".encode("utf-8"))
+        if core_filter_setting() != "off":
+            # PARSEC_CORE_DENSITY_FILTER auto (the default) and on; off keeps the key of before
+            digest.update(f"core-density-filter-{core_filter_setting()}".encode("utf-8"))
     if getattr(specification, "old_interpolation", False):
         digest.update(b"old-interpolation")
     if getattr(specification, "has_fourier_filter", False):

@@ -157,7 +157,7 @@ def component_mask(weights) -> int:
 def evaluator_kernel_names(*, spin_polarized: bool) -> tuple[str, ...]:
     """The kernels the unpolarized or the spin evaluator launches."""
 
-    return ("xc_gradient", "xc_adjoint", "hybrid_spin_gga" if spin_polarized else "hybrid_gga")
+    return ("xc_gradient", "xc_adjoint", "hybrid_spin_gga" if spin_polarized else "hybrid_gga") + device_xc.HOLE_KERNEL_NAMES
 
 
 def _hybrid_kernels(
@@ -274,7 +274,10 @@ class _HybridEvaluatorBase(_DeviceEvaluatorBase):
         weights = 0 if self._multiplicities is None else int(self._multiplicities.nbytes)
         core = 8 * self.size if self._core_source() is not None else 0
         fields = (19 if self.spin_polarized else 11) + (1 if self.spin_polarized and core else 0)
-        return geometry + weights + core + 8 * self.size * fields
+        return geometry + weights + core + 8 * self.size * fields + self._hole_bytes()
+
+    def _weighs_holes(self) -> bool:
+        return True
 
 
 class DeviceHybridXCEvaluator(_HybridEvaluatorBase):
@@ -300,6 +303,10 @@ class DeviceHybridXCEvaluator(_HybridEvaluatorBase):
             nuclear = self._nuclear()
             if nuclear is not None:
                 gradient += nuclear
+            # PARSEC_GGA_HOLE_WEIGHT (device_xc._DeviceEvaluatorBase._hole): sigma becomes w sigma
+            hole = self._hole(density, gradient)
+            if hole is not None:
+                self._hole_scale(hole, gradient)
             energy_density = cp.empty(count, dtype=np.float64)
             epsilon = cp.empty(count, dtype=np.float64)
             f_n = cp.empty(count, dtype=np.float64)
@@ -316,6 +323,9 @@ class DeviceHybridXCEvaluator(_HybridEvaluatorBase):
                 flux,
                 epsilon,
             )
+            if hole is not None:
+                coefficient = self._hole_flux(hole, (gradient,), (flux,))
+                f_n += self._hole_potential(hole, coefficient)
             del gradient
             potential = self.geometry.adjoint(cp, kernels, flux, f_n, 2.0)
             total_energy = self._integral(energy_density)
@@ -363,6 +373,10 @@ class DeviceSpinHybridXCEvaluator(_HybridEvaluatorBase):
                 w_up, w_down = spin_shares(up, down, cp)
                 gradient_up += w_up * nuclear
                 gradient_down += w_down * nuclear
+            # PARSEC_GGA_HOLE_WEIGHT: the hole weight of the total density on every sigma
+            hole = self._hole(up + down, gradient_up, gradient_down)
+            if hole is not None:
+                self._hole_scale(hole, gradient_up, gradient_down)
             energy_density = cp.empty(count, dtype=np.float64)
             f_up = cp.empty(count, dtype=np.float64)
             f_down = cp.empty(count, dtype=np.float64)
@@ -383,6 +397,11 @@ class DeviceSpinHybridXCEvaluator(_HybridEvaluatorBase):
                 flux_up,
                 flux_down,
             )
+            if hole is not None:
+                coefficient = self._hole_flux(hole, (gradient_up, gradient_down), (flux_up, flux_down))
+                extra = self._hole_potential(hole, coefficient)
+                f_up += extra
+                f_down += extra
             del gradient_up, gradient_down
             if nuclear is not None:
                 extra_up, extra_down = share_potentials(up, down, nuclear, flux_up, flux_down, cp)

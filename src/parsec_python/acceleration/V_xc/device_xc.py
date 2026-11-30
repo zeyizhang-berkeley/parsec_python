@@ -171,6 +171,8 @@ _KERNEL_NAMES = (
     "lb_unpolarized",
     "lb_spin",
 )
+#: The kernels of PARSEC_GGA_HOLE_WEIGHT (V_xc/hole_weight.py), compiled with every GGA module (a few small kernels).
+HOLE_KERNEL_NAMES = ("hole_weights", "hole_scale", "hole_flux", "hole_spread", "hole_gather")
 _THREADS = 256
 # The readable functionals refuse a density below this (round-off above it
 # is evaluated as it stands).
@@ -416,7 +418,7 @@ def kernel_names(functional: str, *, spin_polarized: bool) -> tuple[str, ...]:
 
     if functional in _GGA_FUNCTIONALS:
         prefix = "spin_gga_" if spin_polarized else "gga_"
-        return ("xc_gradient", "xc_adjoint", prefix + functional)
+        return ("xc_gradient", "xc_adjoint", prefix + functional) + HOLE_KERNEL_NAMES
     if functional in _GRADIENT_FUNCTIONALS:
         return ("xc_gradient", "lb_spin" if spin_polarized else "lb_unpolarized")
     return (_SPIN_LDA_KERNELS[functional],) if spin_polarized else (_LDA_KERNELS[functional],)
@@ -708,6 +710,56 @@ class _StencilGeometry:
         )
         return gradient
 
+    def hole_weights(self, cp, kernels, density, gradient_a, gradient_b=None):
+        """``PARSEC_GGA_HOLE_WEIGHT``: ``[weight, dw/dq, dw/ds, mean, s]`` of ``density`` and the gradient of the
+        total density (``gradient_a + gradient_b``) at every value (:mod:`parsec_python.V_xc.hole_weight`; the six axis
+        neighbours of the box, wraparound in a periodic cell, zero outside a cluster's points, on orbits the
+        neighbours' orbit values), or ``None`` where every weight is 1.  A first pass of the kernel writes the flag
+        alone, so that no field is taken without a weighted point."""
+
+        from parsec_python.V_xc import hole_weight as hw
+
+        flag = cp.zeros(1, dtype=np.int32)
+        n0, n1, n2 = self.shape
+        arguments = (
+            density,
+            gradient_a,
+            np.uint64(0) if gradient_b is None else gradient_b,
+            self.value_of_box,
+            self.positions,
+            np.int32(n0),
+            np.int32(n1),
+            np.int32(n2),
+            np.int32(1 if self.periodic else 0),
+            np.float64(hw.Q_ZERO),
+            np.float64(hw.Q_ONE),
+            np.float64(hw.DENSITY_SCALE),
+            *(np.float64(limit) for limit in hw.resolved_limits()),
+        )
+        _launch(kernels["hole_weights"], self.count, *arguments, *([np.uint64(0)] * 5), flag)
+        if not int(flag.get()[0]):
+            return None
+        fields = [cp.empty(self.count, dtype=np.float64) for _ in range(5)]
+        _launch(kernels["hole_weights"], self.count, *arguments, *fields, flag)
+        return fields
+
+    def hole_extra(self, cp, kernels, coefficient, dw_dq, density, mean, local_in, buffer):
+        """``sum_i c_i dw_i/dn_j`` (:meth:`parsec_python.V_xc.hole_weight.HoleWeight.extra_potential` and the local
+        terms of ``s``)."""
+
+        from parsec_python.V_xc import hole_weight as hw
+
+        # (the fields of the weight are reused: local into ``buffer``, spread into ``mean``, the result into
+        # ``buffer``; each thread of a kernel reads its own entries before it writes them)
+        local = buffer
+        spread = mean
+        _launch(kernels["hole_spread"], self.count, coefficient, dw_dq, density, mean,
+                np.float64(hw.DENSITY_SCALE), local_in, local, spread)
+        n0, n1, n2 = self.shape
+        _launch(kernels["hole_gather"], self.count, local, spread, self.value_of_box, self.positions, np.int32(n0),
+                np.int32(n1), np.int32(n2), np.int32(1 if self.periodic else 0), local)
+        return local
+
     def adjoint(self, cp, kernels, flux, base, scale: float):
         """``scale * (base + sum_a D_a.T flux_a)`` (pbe.py ``discrete_gga``)."""
 
@@ -831,6 +883,73 @@ class _DeviceEvaluatorBase:
         values = correction.device_values(self._cp, rows, self.device_id)
         return values if scale == 1.0 else scale * values
 
+    def _hole_kernels(self):
+        """The kernels of the hole weight: those of the evaluator's module (its GGA kernels compile them alongside,
+        :data:`HOLE_KERNEL_NAMES`), else a module of their own."""
+
+        kernels = getattr(self, "_kernels", None) or {}
+        if all(name in kernels for name in HOLE_KERNEL_NAMES):
+            return kernels
+        return _kernels(self._cp, self.device_id, HOLE_KERNEL_NAMES)
+
+    def _hole(self, density, gradient_a, gradient_b=None):
+        """``PARSEC_GGA_HOLE_WEIGHT`` ``on`` and ``full``: the weight of the total density ``density`` and its
+        gradient at the evaluator's points (:mod:`parsec_python.V_xc.hole_weight`) as ``(w, dw/dq, dw/ds, m, s,
+        density)``, or ``None`` where the switch is off or every weight is 1 (the functional is then evaluated as before,
+        bit for bit)."""
+
+        from parsec_python.V_xc import hole_weight as hw
+
+        if hw.hole_weight_setting() == "off" or self.geometry is None:
+            return None
+        fields = self.geometry.hole_weights(self._cp, self._hole_kernels(), density, gradient_a, gradient_b)
+        if fields is None:
+            return None
+        self._hole_seen = True
+        # the five fields and, for the spin forms, the total density the caller formed for the weight
+        self._hole_fields = 5 if gradient_b is None else 6
+        return (*fields, density)
+
+    def _hole_scale(self, hole, *gradients) -> None:
+        """The gradients (3 x count) times ``sqrt(w)`` in place: the kernels then see ``w sigma``."""
+
+        kernels = self._hole_kernels()
+        for gradient in gradients:
+            _launch(kernels["hole_scale"], self.size, hole[0], gradient)
+
+    def _hole_flux(self, hole, gradients, fluxes):
+        """Under a hole weight: the fluxes of the scaled gradients ``sqrt(w) D n`` made those of the weighted
+        energy in place, and ``(c, local)``: ``c = sum_sigma df/dsigma sigma`` at the unweighted variables and the
+        local term of the derivative of ``w`` in ``s``."""
+
+        weight, dw_dq, dw_ds, mean, reduced, density = hole
+        # (c into the field of s, the local term into that of dw/ds: no field beyond the five of the weight)
+        coefficient = reduced
+        local = dw_ds
+        second = len(fluxes) > 1
+        _launch(
+            self._hole_kernels()["hole_flux"],
+            self.size,
+            weight,
+            dw_ds,
+            reduced,
+            density,
+            fluxes[0],
+            gradients[0],
+            fluxes[1] if second else np.uint64(0),
+            gradients[1] if second else np.uint64(0),
+            coefficient,
+            local,
+        )
+        return coefficient, local
+
+    def _hole_potential(self, hole, flux_terms):
+        """``sum_i c_i dw_i/dn_j`` (Hartree): the terms of ``q`` through the neighbours and the local ones."""
+
+        weight, dw_dq, dw_ds, mean, reduced, total = hole
+        coefficient, local = flux_terms
+        return self.geometry.hole_extra(self._cp, self._hole_kernels(), coefficient, dw_dq, total, mean, local, weight)
+
     def _nuclear_bytes(self) -> int:
         from parsec_python.V_xc.nuclear_gradient import nuclear_gradient_setting
 
@@ -865,7 +984,28 @@ class _DeviceEvaluatorBase:
         fields = evaluation_fields(
             self.functional, spin_polarized=self.spin_polarized, core=core > 0
         )
-        return geometry + weights + core + 8 * self.size * fields + self._nuclear_bytes()
+        return geometry + weights + core + 8 * self.size * fields + self._nuclear_bytes() + self._hole_bytes()
+
+    def _hole_bytes(self) -> int:
+        """``PARSEC_GGA_HOLE_WEIGHT`` ``on`` and ``full``: the five fields of the weight that the evaluation of a
+        gradient functional holds while a point is weighted (``w``, ``dw/dq``, ``dw/ds``, the neighbour mean and ``s``;
+        the later terms reuse them) and, for the spin forms, the total density, counted alike by the GGA evaluators of
+        :mod:`.device_libxc` and :mod:`.device_hybrid_xc` once an evaluation has found such a point.  Without one the
+        test of the weight writes a flag alone and takes no field, so that the peak is that of ``off``."""
+
+        from parsec_python.V_xc.hole_weight import hole_weight_setting
+
+        if getattr(self, "geometry", None) is None or not self._weighs_holes() or hole_weight_setting() == "off":
+            return 0
+        if not getattr(self, "_hole_seen", False):
+            return 0
+        return getattr(self, "_hole_fields", 5) * 8 * int(self.size)
+
+    def _weighs_holes(self) -> bool:
+        """Whether the evaluator applies the hole weight (a GGA of this module; the libxc and hybrid evaluators say
+        so themselves)."""
+
+        return self.functional in _GGA_FUNCTIONALS
 
     def _values(self, field) -> np.ndarray:
         if self.reducer is not None:
@@ -946,6 +1086,10 @@ class DeviceXCEvaluator(_DeviceEvaluatorBase):
                 nuclear = self._nuclear()
                 if nuclear is not None:
                     gradient += nuclear
+                # PARSEC_GGA_HOLE_WEIGHT: the kernel sees sqrt(w) D n, so sigma becomes w sigma
+                hole = self._hole(density, gradient)
+                if hole is not None:
+                    self._hole_scale(hole, gradient)
                 f_n = cp.empty(count, dtype=np.float64)
                 flux = cp.empty((3, count), dtype=np.float64)
                 _launch(
@@ -958,6 +1102,9 @@ class DeviceXCEvaluator(_DeviceEvaluatorBase):
                     flux,
                     epsilon,
                 )
+                if hole is not None:
+                    coefficient = self._hole_flux(hole, (gradient,), (flux,))
+                    f_n += self._hole_potential(hole, coefficient)
                 del gradient
                 # Hartree -> Rydberg at the public boundary, as pbe.py does.
                 potential = self.geometry.adjoint(cp, kernels, flux, f_n, 2.0)
@@ -1068,6 +1215,10 @@ class DeviceSpinXCEvaluator(_DeviceEvaluatorBase):
                     w_up, w_down = spin_shares(up, down, cp)
                     gradient_up += w_up * nuclear
                     gradient_down += w_down * nuclear
+                # PARSEC_GGA_HOLE_WEIGHT: the hole weight of the total density on every sigma
+                hole = self._hole(up + down, gradient_up, gradient_down)
+                if hole is not None:
+                    self._hole_scale(hole, gradient_up, gradient_down)
                 f_up = cp.empty(count, dtype=np.float64)
                 f_down = cp.empty(count, dtype=np.float64)
                 flux_up = cp.empty((3, count), dtype=np.float64)
@@ -1085,6 +1236,11 @@ class DeviceSpinXCEvaluator(_DeviceEvaluatorBase):
                     flux_up,
                     flux_down,
                 )
+                if hole is not None:
+                    coefficient = self._hole_flux(hole, (gradient_up, gradient_down), (flux_up, flux_down))
+                    extra = self._hole_potential(hole, coefficient)
+                    f_up += extra
+                    f_down += extra
                 del gradient_up, gradient_down
                 if nuclear is not None:
                     extra_up, extra_down = share_potentials(up, down, nuclear, flux_up, flux_down, cp)
@@ -1157,6 +1313,10 @@ class DeviceSpinXCEvaluator(_DeviceEvaluatorBase):
                 w_up, w_down = spin_shares(up, down, cp)
                 gradient_up += w_up * nuclear
                 gradient_down += w_down * nuclear
+            # PARSEC_GGA_HOLE_WEIGHT: the hole weight of the total density on every s_ab
+            hole = self._hole(up + down, gradient_up, gradient_down)
+            if hole is not None:
+                self._hole_scale(hole, gradient_up, gradient_down)
             s_uu = gradient_up[0] * gradient_up[0] + gradient_up[1] * gradient_up[1] + gradient_up[2] * gradient_up[2]
             s_dd = (
                 gradient_down[0] * gradient_down[0]
@@ -1201,6 +1361,11 @@ class DeviceSpinXCEvaluator(_DeviceEvaluatorBase):
             del s_uu, s_ud, s_dd
             flux_up = 2.0 * f_uu * gradient_up + f_ud * gradient_down
             flux_down = 2.0 * f_dd * gradient_down + f_ud * gradient_up
+            if hole is not None:
+                coefficient = self._hole_flux(hole, (gradient_up, gradient_down), (flux_up, flux_down))
+                extra = self._hole_potential(hole, coefficient)
+                f_up += extra
+                f_down += extra
             del gradient_up, gradient_down
             if nuclear is not None:
                 extra_up, extra_down = share_potentials(up, down, nuclear, flux_up, flux_down, cp)

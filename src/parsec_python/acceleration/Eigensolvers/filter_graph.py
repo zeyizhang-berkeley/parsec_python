@@ -25,6 +25,33 @@ from ..backends.cupy_capture import capture_graph, collector_paused
 from ..backends.cupy_stencil_major import CuPyStencilMajorFiniteDifference
 
 
+FILTER_GRAPHS_SWITCH = "PARSEC_CUPY_FILTER_GRAPHS"
+
+
+def filter_graphs_setting() -> str:
+    """``PARSEC_CUPY_FILTER_GRAPHS``: ``auto`` (the default since 2026-11-29), ``on`` or ``off``.
+
+    ``on`` (``1``, ``true``): every FP64 block filter that :func:`graph_filter` can record replays its recurrence
+    through CUDA graphs, as the launch settings of ``scripts/run_multi_gpu_scf.sh`` have it; ``off`` (``0``,
+    ``false``): no graphs, the default before.  ``auto``: graphs for the operators of symmetry sectors that one
+    process filters on several GPUs at once (``Eigensolvers/symmetry.py``, the scheduler ``multi-gpu``:
+    ``operator.concurrent_sector_filter``), where every GPU is driven by a thread of its own and the launches of
+    the threads wait for the interpreter lock in turn: k06 of the nanodiamonds on four A100 with disjoint groups,
+    a later eigensolve 0.27 -> 0.15 s per SCF step (without graphs on one A100: 0.33 s either way); no graphs
+    elsewhere, as before.  The graphs launch the same kernels with the same coefficients in the same order, so the
+    filtered columns are the same to the last bit (``tests/test_filter_graph.py``).  Another value is an error.
+    """
+
+    value = os.environ.get(FILTER_GRAPHS_SWITCH, "auto").strip().lower() or "auto"
+    if value in {"1", "on", "true"}:
+        return "on"
+    if value in {"0", "off", "false"}:
+        return "off"
+    if value == "auto":
+        return "auto"
+    raise ValueError(f"{FILTER_GRAPHS_SWITCH} must be auto, on (1) or off (0), not {value!r}")
+
+
 def graph_reuse_requested() -> bool:
     """Whether the blocks of one width and degree share one recorded graph.
 
@@ -63,11 +90,8 @@ def graph_filter(operator, matrix, blocks, lower, upper, reference, reset, out=N
 
     ``out`` may be the input itself; see :meth:`BlockFilterGraphs.apply`.
     """
-    if os.environ.get("PARSEC_CUPY_FILTER_GRAPHS", "0").lower() not in {
-        "1",
-        "on",
-        "true",
-    }:
+    setting = filter_graphs_setting()
+    if setting == "off" or (setting == "auto" and not getattr(operator, "concurrent_sector_filter", False)):
         return None
     stencil = getattr(operator, "compact_finite_difference", None)
     if not isinstance(stencil, CuPyStencilMajorFiniteDifference):

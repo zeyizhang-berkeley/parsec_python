@@ -386,5 +386,65 @@ class EnergyTests(_Folder):
         self.assertGreater(abs(stale - reference), 1.0e-4)
 
 
+def _write_primitive(directory: Path, moved: float, *, functional: str = "pbe0", fortran: bool = False) -> Path:
+    """Primitive Si on a generalized grid of 15 bohr (the second atom moved along x by ``moved`` bohr)."""
+
+    half = SIDE / 2.0
+    lines = [
+        "Periodic_System: .true.", "Boundary_Conditions: bulk", "begin Cell_Shape", f" 0 {half} {half}",
+        f" {half} 0 {half}", f" {half} {half} 0", "end Cell_Shape", "Lattice_Vector_Scale: 1.0 bohr",
+        "Coordinate_Unit: Cartesian_Bohr", "Grid_Spacing: 0.45", "Expansion_Order: 8", "States_Num: 8",
+        "Fermi_Temp: 300.0", f"Correlation_Type: {functional}", "Kpoint_Method: generalized",
+        "Kpoint_Min_Distance: 15 bohr", f"Use_Fortran_Routines: {'.true.' if fortran else '.false.'}",
+        "Atom_Types_Num: 1", "Atom_Type: Si", "Local_Component: p", "begin Atom_Coord", " 0.0 0.0 0.0",
+        f" {SIDE / 4 + moved!r} {SIDE / 4!r} {SIDE / 4!r}", "end Atom_Coord", "",
+    ]
+    directory.mkdir(parents=True, exist_ok=True)
+    shutil.copy(DATA / "Si_POTRE.DAT", directory / "Si_POTRE.DAT")
+    path = directory / "parsec.in"
+    path.write_text("\n".join(lines), encoding="utf-8")
+    return path
+
+
+class GeneralizedGridTests(_Folder):
+    """A hybrid's wedge of a generalized grid (``SinglePointInput.kpoint_superlattice``) goes with the k-points the
+    restarted atoms take (before, the record of the input's grid stayed with the k-points of another grid, and the
+    exchange of the wedge found none of its points: 0 of 16 reached)."""
+
+    def test_the_grid_of_the_wedge_follows_the_restarted_atoms(self) -> None:
+        from parsec_python.Grid.generalized_kgrid import grid_labels
+        from parsec_python.Relaxation.run import restart_structure
+
+        ideal = np.array([[0.0, 0.0, 0.0], [SIDE / 4] * 3])
+        for fortran in (False, True):
+            for moved, target in ((0.07, 0.0), (0.0, 0.07)):
+                with self.subTest(fortran=fortran, moved=moved):
+                    folder = self.folder / f"f{int(fortran)}_{moved}"
+                    translation = _parse(_write_primitive(folder, moved, fortran=fortran))
+                    positions = ideal.copy()
+                    positions[1, 0] += target
+                    restarted, _, _ = restart_structure(
+                        translation, folder, _write_xyz(folder / "restart.xyz", positions)
+                    )
+                    reference = _parse(_write_primitive(folder / "reference", target, fortran=fortran))
+                    self.assert_as_input(restarted, reference)
+                    problem = restarted.problem
+                    self.assertEqual(problem.hybrid_kpoint_wedge, reference.problem.hybrid_kpoint_wedge)
+                    self.assertEqual(problem.kpoint_superlattice, reference.problem.kpoint_superlattice)
+                    if not fortran:
+                        # (the wedges of the two structures lie on different grids, so the record must follow; the
+                        # Fortran-derived routines refuse the average of the moved structure: its pairs)
+                        self.assertTrue(reference.problem.hybrid_kpoint_wedge)
+                        self.assertNotEqual(problem.kpoint_superlattice, translation.problem.kpoint_superlattice)
+                    if problem.kpoint_superlattice is None:
+                        continue
+                    superlattice, bits = problem.kpoint_superlattice
+                    labels = {tuple(row) for row in grid_labels(np.asarray(superlattice), bits)}
+                    n = len(labels)
+                    lattice = np.asarray(problem.periodic_cell.lattice_vectors)
+                    for point in np.asarray(problem.kpoints) @ lattice.T / (2.0 * np.pi):
+                        self.assertIn(tuple(int(v) for v in np.mod(np.rint(point * 2 * n), 2 * n)), labels)
+
+
 if __name__ == "__main__":
     unittest.main()

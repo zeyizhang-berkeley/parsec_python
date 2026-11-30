@@ -48,7 +48,9 @@ whose input filters its projectors (``Alpha_Filter`` of a periodic system, ``fou
 ``Double_Grid_Order`` above 1 (which treats the projectors its own way) only the local potential is filtered; a species
 whose table ends within the support of the filtered projectors (a test table of six radii) keeps both tables of its
 file.  The spin-orbit projectors are not filtered (they are evaluated on the larger sphere, zero beyond ``rc``), nor
-are the core-correction and atomic valence densities.
+is the atomic valence density; the core density of the nonlinear core correction is filtered with the mask of the
+local potential where the grid cannot represent it (``PARSEC_CORE_DENSITY_FILTER=auto``, the default: the egg-box
+estimate of the core term of :func:`core_eggbox_estimate` above 1e-4 Ry; :func:`filtered_core_density`).
 
 The mask-function projectors change components at and below ``q0`` on coarse grids (up to 1.6e-3 relative at
 ``0.75 q0`` for the d projector of the C POTRE table at ``h = 0.45``; about 1e-7 at ``h = 0.16``).  Where a grid is far
@@ -120,6 +122,21 @@ LOCAL_FILTER_MASK_DEFAULT = "wide"
 #: ``PARSEC_LOCAL_FILTER_MASK`` (:func:`local_filter_mask_setting`); the projectors take ``wide`` under both.
 LOCAL_MASKS = {"wide": (MASK_CENTRE, MASK_WIDTH), "narrow": (1.2, 0.1)}
 
+CORE_FILTER_ENV = "PARSEC_CORE_DENSITY_FILTER"
+CORE_FILTER_DEFAULT = "auto"
+CORE_FILTER_VALUES = ("auto", "on", "off")
+#: ``PARSEC_CORE_DENSITY_FILTER=auto`` filters the core density of a species whose egg-box estimate
+#: (:func:`core_eggbox_estimate`) on the grid exceeds this (Ry).
+CORE_EGGBOX_LIMIT = 1.0e-4
+#: The Slater exchange energy density ``-(3/4)(3/pi)^(1/3) rho^(4/3)`` in Ry (:func:`core_eggbox_estimate`).
+_SLATER_RY = -1.5 * (3.0 / np.pi) ** (1.0 / 3.0)
+#: The filtered core density is zero from the first radius beyond the last one where it exceeds this fraction of its
+#: largest value (:func:`filtered_core_density`).
+CORE_TAIL_TOLERANCE = 1.0e-14
+#: A species whose filtered core density falls below ``-CORE_NEGATIVE_FRACTION`` times the largest value of the file's
+#: core density somewhere keeps the core density of its file (:func:`filtered_core_density`).
+CORE_NEGATIVE_FRACTION = 1.0e-4
+
 _TABLES: OrderedDict = OrderedDict()
 _TABLES_LOCK = Lock()
 _TABLES_SIZE = 64
@@ -154,6 +171,22 @@ def local_filter_mask_setting() -> str:
         raise ValueError(
             f"{LOCAL_FILTER_MASK_ENV} must be one of {', '.join(LOCAL_MASKS)}, not {value!r}"
         )
+    return value
+
+
+def core_filter_setting() -> str:
+    """``PARSEC_CORE_DENSITY_FILTER``: the core density of the nonlinear core correction filtered with the mask of the
+    local potential (:func:`filtered_core_density`) where ``PARSEC_LOCAL_FILTER`` filters that (``on`` or ``all``).
+    ``auto`` (the default): for a species whose core term the grid cannot represent, its egg-box estimate
+    (:func:`core_eggbox_estimate`) above :data:`CORE_EGGBOX_LIMIT`; ``on``: for every core-corrected species; ``off``:
+    the file's core density everywhere, the bits of before (also under ``PARSEC_FORTRAN_NUMERICS=on``).  An unknown
+    value is an error."""
+
+    from ..fortran_numerics import switch_value
+
+    value = switch_value(CORE_FILTER_ENV, CORE_FILTER_DEFAULT)
+    if value not in CORE_FILTER_VALUES:
+        raise ValueError(f"{CORE_FILTER_ENV} must be one of {', '.join(CORE_FILTER_VALUES)}, not {value!r}")
     return value
 
 
@@ -251,6 +284,157 @@ def filtered_local_table(
         while len(_TABLES) > _TABLES_SIZE:
             _TABLES.popitem(last=False)
     return table
+
+
+def core_eggbox_estimate(potential: ParsecPseudopotential, step: float, padding: int) -> float:
+    """The egg-box term of the core correction of one atom on a grid of longest step ``step`` (bohr), estimated from the
+    tables before any SCF (Ry): the peak to peak over its placements of the first harmonic of the core part of the
+    sampled exchange energy,
+
+        f(r) = e_x(rho_v(r) + rho_c(r)) - e_x(rho_v(r)),   e_x(rho) = -(3/4)(3/pi)^(1/3) rho^(4/3)   (Slater, Ry x 2)
+        estimate = 12 |f(q = 2 q0)|,   f(q) = 4 pi integral r^2 f(r) j0(q r) dr,
+
+    ``rho_v`` the atomic valence density of the table and ``rho_c`` its core density (cubic splines with the origin
+    padding ``padding``).  A sum over the grid points of a function of ``r - R`` depends on the position ``R`` of the atom
+    through its components at the reciprocal vectors of the grid, the shortest six of them ``2 q0`` long (``q0 = pi/h``):
+    ``sum_G f(G) exp(iGR)`` swings by ``2 x 6 |f(2 q0)|`` between a nucleus on a grid point and one at the centre of a
+    cell.  The exchange energy density carries the nonlinearity of every functional's dependence on the core; its core
+    part is the term the core correction adds to the egg-box effect.  On the A100 panel of single atoms (1000 K, 14
+    placements; the NCPP library, the Mg and B tables of ``examples/3d_hybrid_functionals``, Li of ``examples/0d_meta_gga``,
+    Ge of the tests) the estimate gives the egg-box of the whole atom where the core term dominates it: Pb at h 0.4
+    1.42e-2 against 1.59e-2 Ry measured, In 0.4 9.9e-3 / 1.10e-2, Ge 0.5 6.6e-3 / 6.6e-3, Na 0.4 1.6e-3 / 1.4e-3, Pb 0.3
+    2.2e-3 / 2.5e-3, In 0.3 1.2e-3 / 1.5e-3.  Like the measured egg-box term it oscillates with ``h`` (the transform
+    of the core part has zeros: Na of the NCPP library 1.8e-4, 1.9e-5 and 1.6e-3 Ry at 0.30, 0.35 and 0.40).  The limit
+    is one of energy: the largest spurious force of the core term is about ``estimate x pi/h``, so a kept core can
+    leave forces of a few 1e-4 Ry/bohr (Na at 0.35: 8.8e-4 kept against 3.3e-4 filtered, the other tables included;
+    no limit on that force separates the cases where filtering helps from those where it does not on that panel)."""
+
+    step = float(step)
+    if not (np.isfinite(step) and step > 0.0):
+        raise ValueError("the grid step of the core egg-box estimate must be positive")
+    radii = np.asarray(potential.radii, dtype=np.float64)
+    core = np.asarray(potential.core_density, dtype=np.float64)
+    largest = float(np.max(np.abs(core))) if core.size else 0.0
+    if not largest > 0.0:
+        return 0.0
+    significant = np.flatnonzero(np.abs(core) > CORE_TAIL_TOLERANCE * largest)
+    reach = min(float(radii[min(int(significant[-1]) + 1, radii.size - 1)]), float(potential.interpolation_cutoff))
+    spacing = min(MESH_STEPS * step, MESH_LARGEST)
+    count = max(int(np.ceil(reach / spacing)), 2)
+    mesh = (reach / count) * np.arange(1, count + 1)
+    weights = np.full(mesh.size, reach / count)
+    weights[-1] *= 0.5
+    core_values = ParsecRadialSpline.from_positive_grid(radii, core, int(padding))(mesh)
+    valence = np.asarray(potential.valence_density, dtype=np.float64)
+    valence_values = (
+        np.maximum(ParsecRadialSpline.from_positive_grid(radii, valence, int(padding))(mesh), 0.0)
+        if np.any(valence != 0.0)
+        else np.zeros_like(mesh)
+    )
+    total = np.maximum(valence_values + core_values, 0.0)
+    energy = _SLATER_RY * (total ** (4.0 / 3.0) - valence_values ** (4.0 / 3.0))
+    q = 2.0 * np.pi / step
+    transform = 4.0 * np.pi * float(np.sum(weights * mesh * mesh * energy * np.sinc(q * mesh / np.pi)))
+    return 12.0 * abs(transform)
+
+
+def filtered_core_density(
+    potential: ParsecPseudopotential, step: float, padding: int
+) -> tuple[np.ndarray | None, str]:
+    """The core density of the nonlinear core correction of ``potential`` filtered for a grid of longest step ``step``
+    (bohr) with the mask of the local potential (:func:`local_mask`), at the radii of the table (electrons/bohr^3), and
+    ``""``; or ``None`` and the reason why the species keeps the core density of its file
+    (``PARSEC_CORE_DENSITY_FILTER`` ``auto`` or ``on``, :func:`core_filter_setting`).
+
+    The exchange-correlation energy samples ``e_xc(rho + rho_c)`` at the grid points, and a core density with
+    components beyond ``q0`` makes that sum depend on where the nucleus sits between the points as the local potential
+    does (the egg-box effect of the module docstring; the core-corrected Na table of the NCPP library at ``h = 0.4``:
+    its sampled core charge moves by 1.2e-3 electrons over the placements).  The core density has no long-range part,
+    so it is filtered whole::
+
+        g(q)     = 4 pi integral r^2 rho_c(r) j0(q r) dr
+        rho_f(r) = 1/(2 pi^2) integral q^2 g(q) F(q) j0(q r) dq
+
+    as the sine transforms of :func:`filtered_local_table` (``r rho_c``, the cubic spline of the table with the origin
+    padding ``padding``, on the uniform mesh of ``h/32``, at most 0.01 bohr).  ``F`` keeps the charge of the table
+    (``F(0) = 1``; to about 1e-8 relative on the radial quadratures) and every component the grid represents.  The
+    ringing of the mask leaves shallow negative lobes beyond the core on coarse grids (Ge of the tests at ``h = 0.575``:
+    -2.1e-6 electrons/bohr^3, 4 to 6 bohr out); the superposition of such cores keeps them
+    (:func:`parsec_python.V_ion.ionic_potential.check_core_density` with ``clip=False``), so that the energy takes the
+    core density whose slopes the forces differentiate.  From the first radius beyond the last one where ``|rho_f|`` exceeds
+    :data:`CORE_TAIL_TOLERANCE` of its largest value the table is zero.  A table whose core density does not vanish
+    before ``rs(ns-1)`` (where the consumers drop it), or whose filtered tail would reach beyond it (a test table of a
+    few radii), keeps the file's core density, and so does one whose filtered density falls below
+    :data:`CORE_NEGATIVE_FRACTION` of the largest value of the file's core: the ringing of the mask around a core the
+    grid cannot hold (the core-corrected tables of PARSEC 1.5's CO test at ``h = 0.3``: O -0.094 electrons/bohr^3,
+    2.9e-3 of its peak, C 1.4e-4 of its peak; accepted: Ge of the tests 3.3e-6 at 0.594 and 4.7e-5 at 0.65, the Fe and
+    Ni tables of PARSEC 1.5's tests at most 8.6e-5 up to 0.65)."""
+
+    step = float(step)
+    if not (np.isfinite(step) and step > 0.0):
+        raise ValueError("the grid step of the core density filter must be positive")
+    radii = np.asarray(potential.radii, dtype=np.float64)
+    values = np.asarray(potential.core_density, dtype=np.float64)
+    centre, width = local_mask()
+    key = ("core", radii.tobytes(), values.tobytes(), step, int(padding), centre, width)
+    with _TABLES_LOCK:
+        cached = _TABLES.get(key)
+    if cached is not None:
+        table, reason = cached
+        return (None if table is None else table.copy()), reason
+
+    def finish(table: np.ndarray | None, reason: str) -> tuple[np.ndarray | None, str]:
+        with _TABLES_LOCK:
+            _TABLES[key] = (None if table is None else table.copy(), reason)
+            while len(_TABLES) > _TABLES_SIZE:
+                _TABLES.popitem(last=False)
+        return table, reason
+
+    cutoff = float(potential.interpolation_cutoff)
+    largest = float(np.max(np.abs(values))) if values.size else 0.0
+    if not largest > 0.0:
+        return finish(None, "the core density of the file is zero")
+    significant = np.flatnonzero(np.abs(values) > CORE_TAIL_TOLERANCE * largest)
+    reach = float(radii[min(int(significant[-1]) + 1, radii.size - 1)])
+    if reach >= cutoff:
+        return finish(None, "the core density of the file: it does not vanish within its table")
+    q0 = np.pi / step
+    length = 2.0 * (reach + 14.0 / (width * q0)) + 1.0
+    spacing = min(MESH_STEPS * step, MESH_LARGEST)
+    count = int(np.ceil(length / spacing))
+    spacing = length / count
+    mesh = spacing * np.arange(1, count)
+    spline = ParsecRadialSpline.from_positive_grid(radii, values, int(padding))
+    inside = mesh < reach
+    weighted = np.zeros_like(mesh)  # r rho_c
+    weighted[inside] = mesh[inside] * spline(mesh[inside])
+    # the sine transform of r rho_c at q_k = k pi/length (trapezoid; r rho_c vanishes at 0 and at length)
+    transform = spacing * dst(weighted, type=1) / 2.0
+    q = (np.pi / length) * np.arange(1, count)
+    mask = filter_mask(q, step, centre, width)
+    kept = mask > MASK_FLOOR
+    weights = (2.0 / length) * transform[kept] * mask[kept]
+    q = q[kept]
+    table = np.zeros_like(radii)
+    within = np.flatnonzero(radii < 0.5 * length)
+    for start in range(0, within.size, 512):
+        rows = within[start : start + 512]
+        table[rows] = (np.sin(np.outer(radii[rows], q)) @ weights) / radii[rows]
+    if not np.all(np.isfinite(table)):
+        raise ValueError(f"the filtered core density of {potential.source} is not finite")
+    significant = np.flatnonzero(np.abs(table) > CORE_TAIL_TOLERANCE * float(np.max(np.abs(table))))
+    last = int(significant[-1])
+    if float(radii[min(last + 1, radii.size - 1)]) >= cutoff:
+        return finish(None, "the core density of the file: its filtered tail reaches beyond the table")
+    table[last + 1 :] = 0.0
+    lowest = float(np.min(table))
+    if lowest < -CORE_NEGATIVE_FRACTION * largest:
+        return finish(
+            None,
+            f"the core density of the file: the grid is coarse for it (filtered to the grid it falls to "
+            f"{lowest:.2e} electrons/bohr^3, {-lowest / largest:.1e} of its peak)",
+        )
+    return finish(table, "")
 
 
 def projector_mask_function(x: np.ndarray) -> np.ndarray:
@@ -404,6 +588,18 @@ def filtered_local_reach(potential: ParsecPseudopotential, local_l: int) -> floa
     return float(coulomb_onset_radius(potential, local_l))
 
 
+def _fortran_core_filter(specification) -> bool:
+    """Whether the input filters the core density of the species itself (``Core_Filter``, by default ``Alpha_Filter``,
+    of a periodic system: :mod:`parsec_python.Pseudopotential.fourier_filter`)."""
+
+    core = getattr(specification, "fourier_filter_core", None)
+    alpha = getattr(specification, "fourier_filter_alpha", 0.0) if core is None else core
+    try:
+        return float(alpha) > 0.0
+    except (TypeError, ValueError):
+        return False
+
+
 def apply_local_filters(
     potentials: Mapping[str, ParsecPseudopotential],
     specifications: Mapping,
@@ -417,6 +613,7 @@ def apply_local_filters(
     setting = local_filter_setting()
     if setting == "off":
         return result
+    core_setting = core_filter_setting()
     step = filter_step(grid)
     padding = int(grid.settings.stencil_half_width)
     double_grid = int(getattr(grid.settings, "double_grid_order", 1) or 1)
@@ -436,13 +633,27 @@ def apply_local_filters(
             continue
         table = filtered_local_table(potential, local_l, step, padding)
         changes = {"filtered_local_potentials": {local_l: table}}
+        notes = []
         departure = core_departure(potential, local_l, table, padding)
         if departure > COARSE_NOTE_LIMIT:
-            changes["local_filter_note"] = (
+            notes.append(
                 f"the grid is coarse for this species: its local potential filtered to the grid departs from the file's "
                 f"by {departure:.3f} Ry inside {float(potential.projector_support_radius):.2f} bohr (r^2-weighted rms); "
                 "its energies on this grid can carry errors that the aliasing of the file's tables partly cancelled"
             )
+        if core_setting != "off" and potential.has_nonlinear_core_correction and not _fortran_core_filter(specification):
+            # PARSEC_CORE_DENSITY_FILTER auto (the cores whose egg-box estimate exceeds CORE_EGGBOX_LIMIT) or on (a
+            # species whose input filters its core density, Core_Filter of a periodic system, keeps that)
+            estimate = core_eggbox_estimate(potential, step, padding)
+            changes["core_eggbox_estimate"] = estimate
+            if core_setting == "on" or estimate > CORE_EGGBOX_LIMIT:
+                core, reason = filtered_core_density(potential, step, padding)
+                if core is None:
+                    notes.append(reason)
+                else:
+                    changes.update(core_density=core, core_density_filtered=True)
+        if notes:
+            changes["local_filter_note"] = "; ".join(notes)
         if filter_projectors:
             # (a species whose input filters its projectors, Alpha_Filter of a periodic system, keeps those; the
             # double grid treats the projectors its own way)
@@ -461,13 +672,17 @@ __all__ = [
     "LOCAL_FILTER_MASK_DEFAULT",
     "LOCAL_FILTER_MASK_ENV",
     "LOCAL_MASKS",
+    "CORE_FILTER_DEFAULT",
+    "CORE_FILTER_ENV",
     "apply_local_filters",
+    "core_filter_setting",
     "core_departure",
     "nonlocal_channels",
     "projector_support_fits",
     "filter_mask",
     "filter_step",
     "filtered_local_reach",
+    "filtered_core_density",
     "filtered_local_table",
     "filtered_projector_tables",
     "projector_mask_function",

@@ -418,7 +418,7 @@ echo "Summary ($summary):"
 if command -v column > /dev/null 2>&1; then column -s, -t < "$summary"; else cat "$summary"; fi
 if [[ $launcher == main && $set_dir == gpu_benchmark ]]; then
     echo "Note: the A100 times of gpu_benchmark/ were measured with the runner. main.py runs with the code's"
-    echo "defaults, without the launch settings of the runner, and is slower (k06 on four A100: 10.0 to 11.1 s"
-    echo "against 4.3 to 5.0 s, 28 November 2026); compare times with the default launcher."
+    echo "defaults, without the launch settings of the runner (k06 on four A100: 4.6 s against 4.4 to 4.6 s, k08"
+    echo "9.5 against 8.7 s, 29 November 2026); compare times with the default launcher."
 fi
 exit $((failures > 0 ? 1 : 0))

@@ -1797,6 +1797,12 @@ def _preconditioner_lines(mixing, scf=None) -> list[str]:
     """
 
     if getattr(mixing, "preconditioner", "none") == "none":
+        if getattr(mixing, "class_rule", "none") == "bulk_metal":
+            # PARSEC_BULK_METAL_PRECONDITIONER=auto (Mixer/metal_class.py)
+            return [
+                " Mixing of the bulk cell by its class: Kerker's filter at the cell's own Thomas-Fermi wavevector"
+                " where its state screens as a metal (checked during the SCF), none otherwise"
+            ]
         return []
     if mixing.preconditioner == "ldos":
         from ..Mixer.ldos_preconditioner import LDOS_KRYLOV_DIMENSION, LDOS_RELATIVE_TOLERANCE, ldos_width
@@ -1814,9 +1820,17 @@ def _preconditioner_lines(mixing, scf=None) -> list[str]:
             width_text = f", LDOS width {width:.4g} Ry"
         else:
             width_text = ""
+        from ..Mixer.stoner import ldos_stoner_setting
+
+        stoner = (
+            "; with two spin channels the rigid-band Stoner term of the moment (PARSEC_LDOS_STONER=on)"
+            if ldos_stoner_setting() == "on"
+            else ""
+        )
         return [
             " LDOS preconditioner of the residual: (1 - v_c chi0_LDOS)^-1 (Herbst-Levitt)"
             f"{width_text}, GMRES to {LDOS_RELATIVE_TOLERANCE:.0e} in at most {LDOS_KRYLOV_DIMENSION} Krylov vectors"
+            f"{stoner}"
         ]
     dielectric = mixing.kerker_dielectric_constant
     return [
@@ -2178,6 +2192,35 @@ def noncollinear_frame_lines(problem) -> tuple[str, ...]:
     return ()
 
 
+def hole_weight_lines(scf, problem=None) -> tuple[str, ...]:
+    """The line of the correlation data under ``PARSEC_GGA_HOLE_WEIGHT`` ``on`` or ``full``
+    (:mod:`parsec_python.V_xc.hole_weight`) for a GGA or the semilocal part of a hybrid; nothing under ``off`` (the
+    output of before), for another functional, or for a non-collinear run in the multicollinear frame (which the
+    weight does not reach)."""
+
+    from ..V_xc.hole_weight import Q_ONE, Q_ZERO, S_HIGH, S_LOW, hole_weight_setting
+    from ..V_xc.nuclear_gradient import takes_correction
+
+    setting = hole_weight_setting()
+    if setting == "off" or getattr(scf, "is_meta_gga", False) or not takes_correction(scf):
+        return ()
+    if problem is not None and getattr(scf, "noncollinear", False):
+        from ..V_xc.noncollinear import FRAME_MULTICOLLINEAR, problem_frame
+
+        if problem_frame(problem).mode == FRAME_MULTICOLLINEAR:
+            return ()
+    if setting == "full":
+        return (
+            f" Gradient term weighted in unresolved density holes: sigma x W(q), q = density / mean of the six axis"
+            f" neighbours (W from 0 at {Q_ZERO:g} to 1 at {Q_ONE:g}) (PARSEC_GGA_HOLE_WEIGHT=full)",
+        )
+    return (
+        f" Gradient term weighted at the bottom of unresolved density holes: sigma x (1 - (1 - W(q)) V(s)), q = density /"
+        f" mean of the six axis neighbours (W from 0 at {Q_ZERO:g} to 1 at {Q_ONE:g}), s the reduced gradient (V from 1 at"
+        f" {S_LOW:g} to 0 at {S_HIGH:g}) (PARSEC_GGA_HOLE_WEIGHT=on)",
+    )
+
+
 def nuclear_gradient_lines(system, symbol: str) -> tuple[str, ...]:
     """The line of the atom data of parsec.out for a species whose density gradient takes the exact gradient of its
     atomic density beside the nucleus (``PARSEC_GGA_NUCLEAR_GRADIENT`` ``auto`` or ``on``,
@@ -2223,6 +2266,17 @@ def local_filter_lines(potential=None) -> tuple[str, ...]:
     if mask != LOCAL_FILTER_MASK_DEFAULT and what != "none":
         # PARSEC_LOCAL_FILTER_MASK; the default keeps the line of before
         what += f" (local potential: the {mask} mask, PARSEC_LOCAL_FILTER_MASK)"
+    estimate = getattr(potential, "core_eggbox_estimate", None)
+    if isinstance(estimate, float):
+        # PARSEC_CORE_DENSITY_FILTER auto and on; off keeps the line of before
+        from ..Pseudopotential.local_filter import CORE_EGGBOX_LIMIT
+
+        if getattr(potential, "core_density_filtered", False) is True:
+            what += (f", core density filtered with the mask of the local potential (egg-box estimate of the core "
+                     f"term {estimate:.1e} Ry; PARSEC_CORE_DENSITY_FILTER)")
+        else:
+            what += (f", core density as the file gives it (egg-box estimate of the core term {estimate:.1e} Ry, "
+                     f"filtered above {CORE_EGGBOX_LIMIT:.0e}; PARSEC_CORE_DENSITY_FILTER)")
     lines = [f"  Fourier filter         : {what} (PARSEC_LOCAL_FILTER=off: the tables)"]
     note = getattr(potential, "local_filter_note", "") if potential is not None else ""
     if note:
@@ -2549,6 +2603,26 @@ class ParsecTextReporter:
                         if eigensolver.method == "chebff"
                         else " Performing Chebyshev-Davidson diagonalization"
                     ),
+                    # an input without an Eigensolver line whose first solve is not CHEBDAV alone (PARSEC 1.5's
+                    # default is CHEBFF; this package took CHEBDAV, the default of the earlier PARSEC, before)
+                    *(
+                        (
+                            (
+                                " (the first solve of an input without Eigensolver: CHEBFF, the one of the "
+                                "spin-orbit loop of a cluster)"
+                                if getattr(scf, "self_consistent_spin_orbit", False) and not self._periodic
+                                else " (the first solve of an input without Eigensolver: CHEBFF, "
+                                "PARSEC_DEFAULT_FIRST_SOLVE=on)"
+                            ),
+                        )
+                        if getattr(self.translation, "default_first_solve", None) == "chebff"
+                        else (
+                            " (and CHEBFF from the pseudo-atomic start where it fills a first solve on the GPU: "
+                            "PARSEC_DEFAULT_FIRST_SOLVE=auto, an input without Eigensolver)",
+                        )
+                        if getattr(eigensolver, "atomic_first_solve", False)
+                        else ()
+                    ),
                     (
                         " Polynomial degree for First-filter is "
                         f"{eigensolver.first_filter_degree:6d}"
@@ -2650,6 +2724,8 @@ class ParsecTextReporter:
             " Correlation data:",
             " -----------------",
             *_correlation_lines(scf, periodic=self.problem.periodic_cell is not None),
+            # PARSEC_GGA_HOLE_WEIGHT on and full only (nothing under off, the output of before).
+            *hole_weight_lines(scf, self.problem),
             # Only where Energy_Refinement asks for it.
             *(
                 ()

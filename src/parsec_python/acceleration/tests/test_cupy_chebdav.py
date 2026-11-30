@@ -572,6 +572,11 @@ class CuPyChebDavRealCudaTests(unittest.TestCase):
             atol=5.0e-8,
         )
 
+    # PARSEC_CHEBDAV_COMPLETION off: the three states of this hydrogen atom solve with a block of one, so that the
+    # first solve of either backend may hold one or two members of its 2p level by its own rounding, which the
+    # completion then adds on that backend alone; the test is of the CHEBDAV adapter, the completion has its own
+    # (test_chebdav_completion_device)
+    @patch.dict("os.environ", {"PARSEC_CHEBDAV_COMPLETION": "off"})
     def test_one_iteration_scf_matches_reference_backend(self):
         problem = parse_parsec_input(SMOKE_INPUT).problem
         problem = replace(

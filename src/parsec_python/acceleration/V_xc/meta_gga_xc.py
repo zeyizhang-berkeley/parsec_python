@@ -300,6 +300,7 @@ class DeviceMetaGGAOnOrbits:
             guard_flat_vsigma,
             tau_floor_options,
             weizsaecker_chain,
+            weizsaecker_edge,
             weizsaecker_floor,
         )
 
@@ -328,7 +329,9 @@ class DeviceMetaGGAOnOrbits:
                 sigma = cp.sum(gradient * gradient, axis=0)
                 floored = _floored(self.evaluator)
                 given, below = (
-                    weizsaecker_floor(cp, density, sigma, kinetic, **tau_floor_options(self.evaluator))
+                    weizsaecker_floor(
+                        cp, density, sigma, kinetic, **tau_floor_options(self.evaluator), edge=weizsaecker_edge(orbital)
+                    )
                     if floored
                     else (kinetic, None)
                 )
@@ -388,7 +391,7 @@ class DeviceMetaGGAOnOrbits:
                 s_ud = cp.sum(grad_up * grad_down, axis=0)
                 s_dd = cp.sum(grad_down * grad_down, axis=0)
                 floored = _floored(self.evaluator)
-                options = tau_floor_options(self.evaluator)
+                options = dict(tau_floor_options(self.evaluator), edge=weizsaecker_edge(orbital))
                 given_up, below_up = (
                     weizsaecker_floor(cp, up, s_uu, kinetic_up, **options) if floored else (kinetic_up, None)
                 )

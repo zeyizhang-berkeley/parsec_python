@@ -474,6 +474,14 @@ class AcceleratedTextReporter:
                 " GPU initial-eigensolver grown sectors without their atomic start (random vectors) = "
                 f"{stats.atomic_start_growth_random:12d}"
             )
+        if getattr(stats, "chebdav_completion_probes", 0) or getattr(stats, "chebdav_completion_injections", 0):
+            # PARSEC_CHEBDAV_COMPLETION: random blocks injected where degenerate groups locked, and first solves
+            # probed for members of degenerate levels
+            lines.append(
+                " GPU initial-eigensolver CHEBDAV completion probes = "
+                f"{stats.chebdav_completion_probes:12d} (levels added {stats.chebdav_completion_levels}), "
+                f"injected blocks = {getattr(stats, 'chebdav_completion_injections', 0)}"
+            )
         if getattr(stats, "atomic_start_refusal", ""):
             # PARSEC_ATOMIC_START=auto kept the random start (an open shell at the Fermi level)
             lines.append(f" GPU initial-eigensolver atomic start not taken: {stats.atomic_start_refusal}")

@@ -303,6 +303,40 @@ the spread of the total over six shifts of the grid at h = 0.3 bohr grows
 for Au2 (4.9e-3 -> 5.2e-3 Ry), Ag2, H2O, CO and CH4 and shrinks for Cu2
 (3.1e-2 -> 2.5e-2 Ry).
 
+The feature comes from the grid point on the nucleus itself, which samples
+the bottom of the hole of the d density (Au at h = 0.31 bohr: 9.6e-4
+e/bohr^3 there and 3.5e-2 one step away; Cu at 0.3 bohr: 1e-3 and 0.26):
+its reduced gradient is zero by the site symmetry, PBE's `df/dsigma`
+vanishes at `sigma = 0` for every density (`mu = beta pi^2 / 3`), and an
+offset of 1e-3 bohr gives that point a reduced gradient of order one.
+`PARSEC_GGA_HOLE_WEIGHT` (`V_xc/hole_weight.py`; `off` restores the
+stencil's gradient) weights the gradient variables of a point whose density
+is far below the mean of its six neighbours (`q < 0.1`, removed at
+`q <= 0.02`, a C4 step between); the potential is the exact derivative of
+the weighted energy under each of its values, and the forces need no term of
+their own. Its default `on` (since 2026-11-29) weights such a point only
+while its reduced gradient is small (removed below `s = 1.5`, kept from
+`s = 6`): that removes the cause of the SCF floors of these structures and
+leaves every structure without a nucleus within a few 1e-3 bohr of a grid
+point bit for bit as before, but not the feature: for Au it lies 2e-3 to
+5e-3 bohr from the grid point instead of at it, so that the slopes over
+2e-3 bohr miss the force there as under `off` (the Au2 cluster at its grid
+point 2.3e-4 Ry/bohr, the cell 6.1e-5, PBE0 of the cell 4.9e-5; over 1e-3
+bohr 2.7e-8, 1.2e-8 and 2.4e-6) while those over 2e-5 and 4e-5 bohr follow
+it (the cluster 2.2e-8 and 2.1e-8, the cell 1.2e-7 and 3.5e-7, the atom 3e-3
+and 4e-3 bohr from its grid point within 1.2e-7, the spin Ag atom 5e-4 bohr
+from a grid point within 1.7e-6). The opt-in `full` weights by `q` alone,
+every point of the hole to about 0.15 bohr from the nucleus, and the energy
+is then smooth at the grid point: the slopes over 1e-3 and 2e-3 bohr against
+the force, Au2 cell 3.1e-8 and 1.2e-8 Ry/bohr, Au2 cluster 2.8e-8 and
+4.6e-8, PBE0 of the cell 1.5e-7 and 3.2e-7, the cluster atom 0.13 and 0.15
+bohr from a grid point (in the transition of the weight) within 1.2e-6, and
+the spin Ag atom 5.1e-7 and 1.0e-6 (A100, `f_*_hole*` of the consistency
+matrix), at the price of moving the totals and forces of atoms near grid
+points (up to 1.6e-5 Ry per atom and 3.8e-3 Ry/bohr for Cu at h 0.31 bohr,
+a few per cent of the error of the grid there). The switch table of
+`acceleration/README.md` has the numbers.
+
 The radial derivatives are the tables of `pseudo.f90`
 (`Pseudopotential/radial_derivatives.py`): an 18th-order central difference
 on the logarithmic grid, the local potential tabulated as `r^2 dV/dr` with
@@ -647,7 +681,15 @@ more on the GPU than on the CPU at the same criterion: moved by +1e-3 and -1e-3 
 CPU takes 28 and 38 and the A100 does not converge in 300 (SRE 1.3e-5 to 4e-5); at 2e-4 Ry both take 8 or 9; at
 1e-11 Ry the CPU takes 54 to 76 iterations, the A100 300 without converging at +-1e-3 bohr (61 and 63 at +-4e-3).
 The two routes agree at the first iteration (the SRE to 5e-8) and part from the first later eigensolve on (levels
-2.5e-8 to 3.6e-7 Ry apart in iteration 2). Why the loop of the device does not converge there is open.
+2.5e-8 to 3.6e-7 Ry apart in iteration 2). The difference is the upper bound of the Chebyshev filter: the device took
+in Gershgorin's bound of the orbital term (`PARSEC_META_GGA_FILTER_BOUND=gershgorin`, the default then), four to five
+times the top of the spectrum, which filters less per pass, while the operators of the CPU backends carried no term to
+the bounds (the Lanczos bound alone). With the Lanczos bound alone the A100 repeats the CPU's loop (28 iterations at
++1e-3 bohr, the residuals of every iteration to four digits); with the default since 29 November 2026 (`targeted`, a
+second Lanczos recurrence from the rows where the term is large) the A100 takes 35 and 37 iterations at +1e-3 and
+-1e-3 bohr (first runs 9.6 and 9.9 s against 11.9 and 15.0 s with `gershgorin`), and the CPU, whose operators carry
+the term to the bound since then, the same 35 and 37 (28 and 35 with the Lanczos bound alone of before; the totals of
+the two routes 4.5e-14 Ry apart; A100 node, 30 November 2026).
 
 ## Periodic cells
 

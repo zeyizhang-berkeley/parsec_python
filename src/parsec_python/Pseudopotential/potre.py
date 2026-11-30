@@ -244,6 +244,12 @@ class ParsecPseudopotential:
     # What ``PARSEC_LOCAL_FILTER`` notes for this species in parsec.out (a table kept as the file gives it, a grid that
     # is coarse for the species); empty otherwise.  It changes no number.
     local_filter_note: str = ""
+    # Whether :attr:`core_density` is the file's core density filtered to the grid (``PARSEC_CORE_DENSITY_FILTER=on``,
+    # :func:`parsec_python.Pseudopotential.local_filter.filtered_core_density`).
+    core_density_filtered: bool = field(default=False, repr=False)
+    # The egg-box estimate of the core term on the grid that ``PARSEC_CORE_DENSITY_FILTER`` decided by (Ry,
+    # :func:`parsec_python.Pseudopotential.local_filter.core_eggbox_estimate`); ``None`` where it was not made.
+    core_eggbox_estimate: float | None = field(default=None, repr=False)
 
     @property
     def radial_offset(self) -> float:

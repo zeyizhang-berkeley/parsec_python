@@ -30,6 +30,8 @@ def _settings():
     """The setting function of every switch of the umbrella."""
 
     from parsec_python.Eigensolvers.atomic_start import atomic_start_setting
+    from parsec_python.Eigensolvers.chebdav_completion import completion_setting
+    from parsec_python.Input.first_solve_default import DEFAULT_FIRST_SOLVE_DEFAULT, default_first_solve_setting
     from parsec_python.Forces.wire_slab import wire_slab_gaussian_force_setting, wire_slab_gaussian_setting
     from parsec_python.Grid.cluster import sphere_ties_setting
     from parsec_python.Hartree.variational import hartree_variational_setting
@@ -37,7 +39,7 @@ def _settings():
     from parsec_python.Hamiltonian.hubbard import ldau_smooth_projectors_fraction
     from parsec_python.Occupations.fermi_dirac import fermi_gap_root_setting
     from parsec_python.Pseudopotential.fhipp import fhi_origin_setting
-    from parsec_python.Pseudopotential.local_filter import local_filter_setting
+    from parsec_python.Pseudopotential.local_filter import core_filter_setting, local_filter_setting
     from parsec_python.Pseudopotential.potre import projector_tail_setting, spline_coulomb_tail_setting
     from parsec_python.Pseudopotential.radial_derivatives import spline_force_center_setting
     from parsec_python.Pseudopotential.radial_quadrature import kb_quadrature_setting
@@ -48,8 +50,11 @@ def _settings():
     from parsec_python.V_ion.ionic_potential import projector_center_setting
     from parsec_python.V_xc.ca_lda import ca_continuity_setting
     from parsec_python.V_xc.noncollinear import noncollinear_gga_frame_setting
+    from parsec_python.V_xc.hole_weight import hole_weight_setting
     from parsec_python.V_xc.nuclear_gradient import nuclear_gradient_setting
     from parsec_python.SCF.meta_gga import meta_gga_vtau_floor
+    from parsec_python.V_xc.meta_gga import meta_gga_weizsaecker_edge
+    from parsec_python.Eigensolvers.spectral_bounds import filter_bound_policy
     from parsec_python.V_xc.tau_regularization import DEFAULT_EPSILON, tau_regularization
 
     table = {
@@ -72,16 +77,22 @@ def _settings():
         "PARSEC_APPROACH_CRITERION": (approach_criterion_setting, "off"),
         "PARSEC_SPLINE_COULOMB_TAIL": (spline_coulomb_tail_setting, "auto"),
         "PARSEC_LOCAL_FILTER": (local_filter_setting, "all"),
+        "PARSEC_CORE_DENSITY_FILTER": (core_filter_setting, "auto"),
         # ldau_smooth_projectors_fraction returns the width of the taper, 0.0 for off
         "PARSEC_LDAU_SMOOTH_PROJECTORS": (ldau_smooth_projectors_fraction, 0.2),
         "PARSEC_SPHERE_TIES": (sphere_ties_setting, "symmetric"),
         "PARSEC_GGA_NUCLEAR_GRADIENT": (nuclear_gradient_setting, "off"),
+        "PARSEC_GGA_HOLE_WEIGHT": (hole_weight_setting, "on"),
         "PARSEC_NONCOLLINEAR_GGA_FRAME": (noncollinear_gga_frame_setting, "auto"),
         "PARSEC_SPIN_SRE_TEST": (spin_sre_test_setting, "joined"),
         "PARSEC_ATOMIC_START": (atomic_start_setting, "auto"),
+        "PARSEC_CHEBDAV_COMPLETION": (completion_setting, "auto"),
+        "PARSEC_DEFAULT_FIRST_SOLVE": (default_first_solve_setting, DEFAULT_FIRST_SOLVE_DEFAULT),
         "PARSEC_META_GGA_VTAU_FLOOR": (meta_gga_vtau_floor, "auto"),
         # tau_regularization returns the eps of auto, None for off
         "PARSEC_META_GGA_TAU_REGULARIZATION": (tau_regularization, DEFAULT_EPSILON),
+        "PARSEC_META_GGA_WEIZSAECKER_EDGE": (meta_gga_weizsaecker_edge, "auto"),
+        "PARSEC_META_GGA_FILTER_BOUND": (filter_bound_policy, "targeted"),
     }
     return table
 

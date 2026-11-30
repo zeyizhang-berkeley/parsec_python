@@ -674,6 +674,59 @@ class DeviceOrbitalGradientTests(unittest.TestCase):
         for left, right in ((result.potential, reference.potential), (result.kinetic_potential, reference.kinetic_potential)):
             np.testing.assert_allclose(left, right, rtol=0, atol=1e-11 * np.max(np.abs(right)))
 
+    def test_device_edge_is_the_host_edge(self) -> None:
+        # One orbital in the orbital form (z = 1 up to round-off) with a functional floored at tau_W: the device
+        # takes the edge of PARSEC_META_GGA_WEIZSAECKER_EDGE as the host does, unpolarized and spin.  Under off the
+        # round-off of each side decides the side of a point (the energy agrees; vtau may jump at other points).
+        from unittest import mock
+
+        from parsec_python.V_xc.meta_gga import meta_gga_xc, meta_gga_xc_spin, orbital_density_gradient
+        from parsec_python.V_xc.scan import NativeScan
+        from parsec_python.acceleration.V_xc.meta_gga_xc import DeviceMetaGGAOnOrbits
+
+        grid = _grid((0.5, 0.5, 0.5))
+        x = grid.coordinates - np.array([0.1, -0.05, 0.2])
+        r2 = np.sum(x**2, axis=1)
+        orbital = (np.exp(-0.6 * r2) + 0.3 * x[:, 2] * np.exp(-0.4 * r2))[:, None]
+        orbital = orbital / np.linalg.norm(orbital)
+        gradient = grid_gradient(grid)
+        h3 = grid.volume_element
+        density = (2.0 / h3) * orbital[:, 0] ** 2
+        tau = kinetic_energy_density(orbital, np.array([1.0]), gradient, h3, degeneracy=2.0)
+        g = orbital_density_gradient(orbital, np.array([1.0]), gradient, h3, degeneracy=2.0)
+        functional = NativeScan()
+        functional.tau_floor = "weizsaecker"
+        for edge in ("auto", "off"):
+            with mock.patch.dict("os.environ", {"PARSEC_META_GGA_WEIZSAECKER_EDGE": edge}):
+                reference = meta_gga_xc(functional, density, tau, grid, density_gradient=g)
+                result = DeviceMetaGGAOnOrbits(functional, grid)(density, tau=tau, density_gradient=tuple(g))
+                self.assertAlmostEqual(result.total_energy, reference.total_energy, delta=1e-12, msg=edge)
+                if edge == "off":
+                    continue
+                # (SCAN's alpha in the far tail is a ratio of small numbers: there the round-off of each side
+                # moves the potential by 1e-6 relative)
+                dense = density > 1.0e-3
+                for left, right in (
+                    (result.potential, reference.potential),
+                    (result.kinetic_potential, reference.kinetic_potential),
+                ):
+                    np.testing.assert_allclose(
+                        left[dense], right[dense], rtol=0, atol=1e-10 * np.max(np.abs(right)), err_msg=edge
+                    )
+                    np.testing.assert_allclose(left, right, rtol=1e-5, atol=1e-10 * np.max(np.abs(right)), err_msg=edge)
+                half = 0.5 * g
+                spin_reference = meta_gga_xc_spin(
+                    functional, 0.5 * density, 0.5 * density, 0.5 * tau, 0.5 * tau, grid, density_gradients=(half, half)
+                )
+                spin = DeviceMetaGGAOnOrbits(functional, grid, spin=True)(
+                    0.5 * density, 0.5 * density, tau_up=0.5 * tau, tau_down=0.5 * tau,
+                    density_gradients=(tuple(half), tuple(half)),
+                )
+                np.testing.assert_allclose(
+                    spin.kinetic_potential_up[dense], spin_reference.kinetic_potential_up[dense], rtol=0,
+                    atol=1e-10 * np.max(np.abs(spin_reference.kinetic_potential_up)), err_msg=edge,
+                )
+
     def test_device_functional_of_the_orbital_form(self) -> None:
         # On orbits of a reflection group and on the full grid, unpolarized
         # and spin, with a core density: the host functional of the full grid.

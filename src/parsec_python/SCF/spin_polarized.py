@@ -2148,7 +2148,8 @@ def _run_spin_loop(
                         )[0]
                 return fields
 
-            refresh_ldos(mixer, ldos_fields)
+            # (the channel densities: the kernel of the opt-in Stoner term, PARSEC_LDOS_STONER)
+            refresh_ldos(mixer, ldos_fields, densities=(densities[0], densities[1]))
         occupations_density_seconds = time.perf_counter() - occupations_density_start
         occupations_density_total += occupations_density_seconds
 
@@ -3350,7 +3351,8 @@ def run_scf_spin_polarized(
                 )
             return fields
 
-        refresh_ldos(mixer, ldos_fields)
+        # (the channel densities: the kernel of the opt-in Stoner term, PARSEC_LDOS_STONER)
+        refresh_ldos(mixer, ldos_fields, densities=(density_up, density_down))
         symmetrization = ()
         density_symmetry = getattr(system, "density_symmetry", None)
         if density_symmetry is not None:

@@ -82,8 +82,8 @@ singlets above their triplets, states that a displacement of a share of an
 electron does not leave: those are the spin-flip test's, below).  ``off``: no
 test, as before.
 
-Spin-symmetric states with integer occupations (``PARSEC_FOCK_SPIN_FLIP``, an
-opt-in beside ``PARSEC_FOCK_SPIN_STABILITY=auto``).  A closed shell is tested
+Spin-symmetric states with integer occupations (``PARSEC_FOCK_SPIN_FLIP``,
+with ``PARSEC_FOCK_SPIN_STABILITY=auto``).  A closed shell is tested
 against moving one electron from a filled level ``i`` of the down channel to an
 empty level ``a`` of the up channel.  The estimate in the frozen orbitals
 (:func:`spin_flip_estimate`) is ``e_a - e_i - a_x J_ia`` over the three highest
@@ -91,18 +91,42 @@ filled and three lowest empty levels, ``J_ia = (ii|aa)``: for Hartree-Fock the
 energy of the flipped state less that of the closed shell (the triplet of a
 single excitation); a hybrid's empty levels carry only the share ``a_x`` of the
 Hartree-Fock shift ``J_ia`` (C6H6 with PBE0: ``e_a - e_i`` 0.51 Ry, ``J_ia``
-0.58 Ry, stable).  Below :data:`FLIP_MARGIN` (the orbital relaxation the frozen
-orbitals leave out: CH2 with Hartree-Fock +0.048 Ry, the relaxed triplet 0.13 Ry
-below) the next operator is that of the copies of the occupied orbitals with
-that electron moved (:func:`flipped_natural`), and the test goes on as above:
-plain steps, the state it ends in kept where it is lower in ``E - TS``, else the
-copies bring the loop back.  On a periodic cell's mesh the flip moves
-``x = min(w_i, w_a)/2`` electrons per cell between the levels of two k-points (of
-weights ``w``; each level keeps a share), with the estimate ``x (e_a - e_i) - x^2 a_x J_ia`` (``J`` of the
-cell without ``G = 0``).  Taken: clusters on the full grid, in abelian sectors
-and the states of weighted sectors that stand for themselves, and the meshes of
-periodic cells; not the exchange of several MPI ranks (its channels are not held
-by one process).
+0.58 Ry, stable).  Where it lies below the threshold of the switch the next
+operator is that of the copies of the occupied orbitals with that electron moved
+(:func:`flipped_natural`), and the test goes on as above: plain steps, the state
+it ends in kept where it is lower in ``E - TS``, else the copies bring the loop
+back.  ``auto`` (the default since 2026-11-29; an opt-in before): below zero, at
+single points.  ``margin`` (an opt-in): below :data:`FLIP_MARGIN` per electron
+moved (the orbital relaxation the frozen orbitals leave out: CH2 with
+Hartree-Fock +0.048 Ry, the relaxed triplet 0.13 Ry below; the band holds
+states the continuation does not leave too, at a cost of several times the
+run).  ``ionic`` (an opt-in): as ``margin``, also in the structures of a
+relaxation or of molecular dynamics (``SinglePointInput.ionic_loop``), where
+the other values keep the closed shell and name the estimate in a NOTE where
+they would have tried the flip: a flip there leaves the closed-shell surface for
+the rest of the run, which never tests a magnetic state for a lower
+spin-symmetric one (H2 with Hartree-Fock relaxed from 3.5 bohr: the triplet,
+0.272 Ry above the closed shell's minimum).  On a bulk cell's mesh (not slabs
+or wires) the flip moves one electron per cell (fewer where the channels hold
+less) out of the highest filled levels of the down channel into the lowest
+empty levels of the up channel, a level of a k-point of weight ``w`` holding
+``w`` electrons per cell, with the estimate of the frozen orbitals for many
+levels (the band change and ``a_x`` times the Hartree energy of the moved
+density and the exchange of each channel's moved shares,
+:func:`_bloch_flip_estimate`).  (A single level of one k-point moves only ``w``
+electrons, and the exchange it gains is second order in them: an H atom in a
+cell on a 2x2x2 mesh with Hartree-Fock went back to its closed shell from such a
+flip, 0.208 Ry above the doublet of the whole flip.)  An ACE whose exchange
+matrix of a k-point is singular, as a channel emptied of all but one star can
+leave it, takes the range of the matrix
+(:func:`parsec_python.V_xc.bloch_exchange.ace_range_projectors`).  Taken:
+clusters on the full grid, in abelian sectors and the states of weighted sectors
+that stand for themselves, and the meshes of bulk cells.  The MPI full-SCF
+runner takes the test where its Fock loop holds the orbitals in one process (O2
+from no moment, which its spin-sector guard moves to the full grid of one
+device); the channels of its distributed exchange (``MPIFockEngine``, the
+orbitals of the sectors on the ranks) end the test with the note that the
+orbitals of the channel are not held.
 
 Units Ry.  Nothing here prints or opens files.
 """
@@ -121,16 +145,35 @@ FOCK_SPIN_STABILITY_ENV = "PARSEC_FOCK_SPIN_STABILITY"
 #: ``PARSEC_FOCK_SPIN_STABILITY_MESH``: ``off`` (default) or ``auto`` (since 2026-11-28, an opt-in): whether the test
 #: of ``PARSEC_FOCK_SPIN_STABILITY`` also takes the loops of meshes of several k-points (see the module).
 FOCK_SPIN_STABILITY_MESH_ENV = "PARSEC_FOCK_SPIN_STABILITY_MESH"
-#: ``PARSEC_FOCK_SPIN_FLIP``: ``off`` (default) or ``auto`` (an opt-in): the spin-flip test of a converged
-#: spin-symmetric state with integer occupations (see the module and :func:`spin_flip_estimate`).
+#: ``PARSEC_FOCK_SPIN_FLIP``: ``auto`` (default since 2026-11-29), ``margin``, ``ionic`` or ``off``: the spin-flip test
+#: of a converged spin-symmetric state with integer occupations (see the module and :func:`spin_flip_estimate`).
 FOCK_SPIN_FLIP_ENV = "PARSEC_FOCK_SPIN_FLIP"
+#: Its values: ``auto`` tries the flip at single points where the estimate is below zero, ``margin`` where it is below
+#: :data:`FLIP_MARGIN` per electron moved, ``ionic`` as ``margin`` in every structure of a relaxation or of molecular
+#: dynamics as well, ``off`` never.
+FOCK_SPIN_FLIP_VALUES = ("auto", "margin", "ionic", "off")
 #: The highest occupied levels of the down channel and the lowest empty levels of the up channel whose pairs the
 #: spin-flip estimate takes (a degenerate highest or lowest level split by the sectors of a symmetry among them).
 FLIP_CANDIDATES = 3
-#: The spin-flip test starts where the estimate lies below this (Ry): the orbital relaxation of the flipped state,
-#: which the frozen orbitals of the estimate leave out (CH2 with Hartree-Fock: estimate +0.048 Ry, the relaxed triplet
-#: 0.13 Ry below the closed shell; a test that finds no lower state goes back to the closed shell).
+#: The spin-flip test of ``PARSEC_FOCK_SPIN_FLIP=margin`` (and ``ionic``) starts where the estimate lies below this
+#: (Ry per electron moved): the orbital relaxation of the flipped state, which the frozen orbitals of the estimate
+#: leave out (CH2 with Hartree-Fock: estimate +0.048 Ry, the relaxed triplet 0.13 Ry below the closed shell; a test
+#: that finds no lower state goes back to the closed shell).  ``auto`` starts it below zero only: in the frozen
+#: orbitals a lower state for Hartree-Fock (variationally an upper bound of the flipped state's energy), for a hybrid a
+#: strong indication, while the band up to this margin holds states that a continuation does not leave (pentacene
+#: with PBE0 at +0.067 Ry, 2.7 times the run) as well as lower ones (O2 in a cell with PBE0 on a 2x2x2 mesh at
+#: +0.019 Ry, the triplet 0.082 Ry lower).
 FLIP_MARGIN = 0.1
+#: The electrons per cell that the spin-flip test of a periodic cell's mesh moves at most (fewer where the down channel
+#: holds fewer, or the empty levels of the up channel's block have less room): one, the flip of a cluster.
+MESH_FLIP_ELECTRONS = 1.0
+#: Levels of one k-point within this (Ry) of each other are one level to the flip of a mesh, which moves their shares
+#: alike (the partners of a degenerate level, split by the convergence of the eigensolver).
+FLIP_LEVEL_WIDTH = 1.0e-3
+#: The empty bands of the up channel (the n-th empty level of every k-point from the bottom) into which the flip of a
+#: mesh may move a filled band of the down channel (one of the ``FLIP_CANDIDATES`` highest), besides the levels by
+#: their energies.
+FLIP_EMPTY_BANDS = 6
 
 #: Largest difference of the sorted occupations of the two channels of a spin-symmetric state.  At the stop of a
 #: loop that approached a saddle the channels differ by about sqrt(dexx / K) (1e-3 at 1e-6 Ry; the H3 chain on the
@@ -192,15 +235,20 @@ def spin_stability_setting() -> str:
 
 
 def spin_flip_setting() -> str:
-    """``off`` (default) or ``auto``, from ``PARSEC_FOCK_SPIN_FLIP``; another value is an error.
+    """``auto`` (default since 2026-11-29), ``margin``, ``ionic`` or ``off``, from ``PARSEC_FOCK_SPIN_FLIP``; another
+    value is an error.
 
-    ``auto`` (an opt-in; with ``PARSEC_FOCK_SPIN_STABILITY=auto``): a converged spin-symmetric state of a cluster with
-    integer occupations is tested against a spin flip (:func:`spin_flip_estimate`); ``off``: such a state is not
-    tested, as before."""
+    With ``PARSEC_FOCK_SPIN_STABILITY=auto`` a converged spin-symmetric state of a cluster or of a bulk cell's mesh with
+    integer occupations is tested against a spin flip (:func:`spin_flip_estimate`): ``auto`` at single points where
+    the estimate is below zero; ``margin`` (an opt-in) where it is below :data:`FLIP_MARGIN` per electron moved;
+    ``ionic`` (an opt-in) as ``margin`` also in the structures of a relaxation or of molecular dynamics, where
+    ``auto`` and ``margin`` keep the closed shell and name the estimate in a NOTE where they would have tried the flip
+    at a single point (a flip in an ionic loop leaves the closed-shell surface for the rest of the run); ``off``: no
+    such test, as before."""
 
-    value = os.environ.get(FOCK_SPIN_FLIP_ENV, "off").strip().lower() or "off"
-    if value not in ("auto", "off"):
-        raise ValueError(f"{FOCK_SPIN_FLIP_ENV} must be auto or off, got {value!r}")
+    value = os.environ.get(FOCK_SPIN_FLIP_ENV, "auto").strip().lower() or "auto"
+    if value not in FOCK_SPIN_FLIP_VALUES:
+        raise ValueError(f"{FOCK_SPIN_FLIP_ENV} must be one of {', '.join(FOCK_SPIN_FLIP_VALUES)}, got {value!r}")
     return value
 
 
@@ -353,7 +401,9 @@ class FlipEstimate:
     ``value = gap - fraction coulomb`` (Ry), the smallest over the candidate pairs; ``occupied`` the state ``i`` of the
     down channel and ``empty`` the state ``a`` of the up channel of that pair; ``gap = e_a - e_i``; ``coulomb = J_ia``;
     ``fraction`` the share of exact exchange ``a_x`` the estimate takes.  On a mesh of k-points ``occupied`` and
-    ``empty`` are ``(k-point, state)`` pairs and ``moved`` the electrons per cell the flip moves (one for a cluster).
+    ``empty`` list the ``(k-point, state, share)`` moved (electrons per point of the mesh), ``moved`` the electrons
+    per cell the flip moves (one for a cluster), ``gap`` the change of the sum of the levels and ``coulomb`` the second
+    order ``E_H(drho) + E_x[D_a] + E_x[D_i]`` of the frozen orbitals, whose three terms ``terms`` holds.
     """
 
     value: float
@@ -363,6 +413,7 @@ class FlipEstimate:
     coulomb: float
     fraction: float = 1.0
     moved: float = 1.0
+    terms: tuple = ()
 
 
 def _sector_of(orbital_set, state: int):
@@ -443,7 +494,41 @@ def _coulomb_solver(system):
     return KroneckerPoisson(system.grid, multipole_order=settings.multipole_order)
 
 
-def spin_flip_estimate(system, sets, result, candidates: int = FLIP_CANDIDATES, fraction: float = 1.0) -> FlipEstimate:
+class _WeightedPlans:
+    """The weighted sum of the potentials of several host plans (``solve_batch`` of each, times its weight)."""
+
+    def __init__(self, parts) -> None:
+        self.parts = tuple(parts)
+
+    def solve_batch(self, densities):
+        total = None
+        for weight, host in self.parts:
+            values = host.solve_batch(densities)
+            values = values if float(weight) == 1.0 else float(weight) * values
+            total = values if total is None else total + values
+        return total
+
+
+def _engine_pair_solver(engine):
+    """The host plans of the Fock loop's own pair solver (the device engine's
+    :class:`~parsec_python.acceleration.Hamiltonian.exchange_device.DevicePairSolvers`, its ``parts``), made for the
+    exchange already: the estimate takes the pair kernel of the exchange (the Coulomb kernel, the screened one of
+    HSE, the weighted sum of the two kernels of CAM-B3LYP) and builds no solver of its own (seconds on the grids of
+    larger clusters); ``None`` where the engine has none."""
+
+    solvers = getattr(engine, "solvers", None)
+    parts = getattr(solvers, "parts", None) if solvers is not None else None
+    if not parts or not all(callable(getattr(host, "solve_batch", None)) for _weight, host in parts):
+        return None
+    if len(parts) == 1 and float(parts[0][0]) == 1.0:
+        return parts[0][1]
+    return _WeightedPlans(parts)
+
+
+def spin_flip_estimate(
+    system, sets, result, candidates: int = FLIP_CANDIDATES, fraction: float = 1.0, engine=None, terms=(),
+    margin: float = FLIP_MARGIN,
+) -> FlipEstimate:
     """``min e_a(up) - e_i(down) - a_x J_ia`` over the highest ``candidates`` occupied levels ``i`` of the down channel
     and the lowest ``candidates`` empty levels ``a`` of the up channel of a converged spin-symmetric state with integer
     occupations (``result`` its last inner loop, ``sets`` its orbital sets, ``fraction`` the share ``a_x`` of exact
@@ -456,15 +541,19 @@ def spin_flip_estimate(system, sets, result, candidates: int = FLIP_CANDIDATES, 
     that shift with its share ``a_x`` of exact exchange only (the semilocal part has no such shift): ``a_x J_ia``
     (C6H6 with PBE0: ``e_a - e_i`` 0.51 Ry, ``J_ia`` 0.58 Ry, so ``-J_ia`` would call the closed shell unstable;
     it is stable).  Below :data:`FLIP_MARGIN`: the closed shell may lie above a state with one more unpaired pair of
-    electrons, which the Fock loop then looks for (:meth:`SpinStabilityTest.start_flip`).  ``J`` from the Coulomb potential
-    of ``|phi_i|^2`` on the cluster grid (:class:`parsec_python.Hartree.kronecker.KroneckerPoisson`, the multipole
-    order of the pair solves).  Clusters only (``NotImplementedError`` otherwise, with the reason); in the weighted
-    sectors of a point group the states that stand for themselves (one-dimensional representations) only.
+    electrons, which the Fock loop then looks for (:meth:`SpinStabilityTest.start_flip`).  ``J`` from the potential
+    of ``|phi_i|^2`` on the cluster grid with the pair kernel of the exchange: the host plans of the ``engine``'s pair
+    solver where it has them (:func:`_engine_pair_solver`; the screened kernel of HSE, the Coulomb kernel of PBE0
+    and Hartree-Fock), else a Coulomb solver of its own (:class:`parsec_python.Hartree.kronecker.KroneckerPoisson`,
+    the multipole order of the pair solves).  In the weighted sectors of a point group the states that stand for themselves
+    (one-dimensional representations) only.  A periodic cell with k-points: :func:`_bloch_flip_estimate`, whose
+    exchange of the moved levels the Fock loop's ``engine`` forms.  ``NotImplementedError`` (with the reason) where
+    neither applies.
     """
 
     channels = getattr(result, "spin", None)
     if getattr(result, "k_points", None) is not None:
-        return _bloch_flip_estimate(system, sets, result, candidates, fraction)
+        return _bloch_flip_estimate(system, sets, result, candidates, fraction, engine, terms, margin)
     if channels is None or len(channels) != 2:
         raise NotImplementedError("the result holds no two channels")
     for orbital_set in sets:
@@ -492,7 +581,9 @@ def spin_flip_estimate(system, sets, result, candidates: int = FLIP_CANDIDATES, 
     right = _full_columns(sets[0], vacant)
     left = left / np.linalg.norm(left, axis=0)
     right = right / np.linalg.norm(right, axis=0)
-    solver = _coulomb_solver(system)
+    solver = _engine_pair_solver(engine)
+    if solver is None:
+        solver = _coulomb_solver(system)
     potentials = np.asarray(solver.solve_batch(left * left / float(system.grid.volume_element)), dtype=np.float64)
     coulomb = (right * right).T @ potentials  # (a, i), Ry
     gaps = up_levels[vacant][:, None] - down_levels[occupied][None, :]
@@ -514,8 +605,12 @@ def _host_column(block, column: int) -> np.ndarray:
     return np.asarray(values.get() if callable(download) else values)
 
 
-def _periodic_coulomb(box, density: np.ndarray) -> np.ndarray:
-    """The Coulomb potential (Ry, ``8 pi rho(G)/G^2``, ``G = 0`` left out) of a periodic density on the box (C order)."""
+def _periodic_coulomb(box, density: np.ndarray, terms=()) -> np.ndarray:
+    """The Coulomb potential (Ry, ``8 pi rho(G)/G^2``, ``G = 0`` left out) of a periodic density on the box (C order).
+
+    ``terms`` (``HybridDefinition.terms``: ``(kernel, fraction, omega)``): the pair kernel of the exchange instead, the
+    one term's (``erfc``: ``1 - exp(-G^2/4 w^2)`` times the Coulomb kernel, ``erf``: ``exp(-G^2/4 w^2)`` times it) or
+    the sum of several weighted by their fractions (the pair solver of a hybrid with two kernels)."""
 
     shape = tuple(int(n) for n in box.shape)
     transformed = np.fft.fftn(np.asarray(density, dtype=np.float64).reshape(shape)) / float(np.prod(shape))
@@ -524,28 +619,170 @@ def _periodic_coulomb(box, density: np.ndarray) -> np.ndarray:
     g = sum(m[d][..., None] * reciprocal[d][None, None, None, :] for d in range(3))
     squared = np.sum(g * g, axis=-1)
     squared.flat[0] = 1.0
-    transformed *= 8.0 * np.pi / squared
+    factor = np.ones_like(squared) if len(terms) < 1 else np.zeros_like(squared)
+    for kernel, weight, omega in terms:
+        weight = 1.0 if len(terms) == 1 else float(weight)
+        if kernel == "coulomb":
+            factor += weight
+        elif kernel in ("erfc", "erf"):
+            damped = np.exp(-squared / (4.0 * float(omega) ** 2))
+            factor += weight * ((1.0 - damped) if kernel == "erfc" else damped)
+        else:
+            raise NotImplementedError(f"the pair kernel {kernel!r} of the exchange is not taken")
+    transformed *= 8.0 * np.pi * factor / squared
     transformed.flat[0] = 0.0
     return np.real(np.fft.ifftn(transformed) * float(np.prod(shape))).reshape(-1)
 
 
-def _bloch_flip_estimate(system, sets, result, candidates: int, fraction: float) -> FlipEstimate:
+def _ordered(groups, down: bool) -> list:
+    """``groups`` in the order the flip takes them: from the highest (down) or the lowest (up) level."""
+
+    return sorted(groups, key=lambda item: (-item[0] if down else item[0], item[1][0][0], item[1][0][1]))
+
+
+def _flip_groups(levels, occupations, weights, down: bool) -> list:
+    """The levels of one channel that the flip of a mesh may move, per k-point from the Fermi level outward.
+
+    ``[[(energy, [(k-point, state, room, level)]), ...] per k-point]``: the filled levels of the down channel (``f >=
+    0.5``, room ``f``) from the highest, or the empty levels of the up channel (``f < 0.5``, room ``1 - f``) from the
+    lowest; the levels of one k-point within :data:`FLIP_LEVEL_WIDTH` of each other form one group (the partners of a
+    degenerate level, which the flip moves alike)."""
+
+    by_point = []
+    for t, (values, numbers) in enumerate(zip(levels, occupations)):
+        groups = []
+        numbers = np.asarray(numbers, dtype=np.float64)
+        chosen = np.flatnonzero(numbers >= 0.5) if down else np.flatnonzero(numbers < 0.5)
+        if chosen.size and float(weights[t]) > 0.0:
+            chosen = chosen[np.argsort(values[chosen], kind="stable")]
+            current: list = []
+            for n in chosen:
+                if current and float(values[n]) - float(values[current[-1]]) > FLIP_LEVEL_WIDTH:
+                    groups.append(current)
+                    current = []
+                current.append(int(n))
+            groups.append(current)
+        found = []
+        for members in groups:
+            energy = float(np.mean([levels[t][n] for n in members]))
+            rooms = [
+                (t, n, float(occupations[t][n]) if down else 1.0 - float(occupations[t][n]), float(levels[t][n]))
+                for n in members
+            ]
+            found.append((energy, rooms))
+        by_point.append(_ordered(found, down))
+    return by_point
+
+
+def _flip_moves(groups, weights, amount: float) -> tuple[list, float]:
+    """``(moves, band)``: the shares ``(k-point, state, share)`` (electrons per point of the mesh) that move ``amount``
+    electrons per cell out of (or into) ``groups`` in their order, a group's levels by their room alike, and
+    ``sum w share e`` of them."""
+
+    moves, band, left = [], 0.0, float(amount)
+    for _energy, rooms in groups:
+        if left <= 1.0e-14:
+            break
+        capacity = sum(float(weights[t]) * room for t, _n, room, _level in rooms)
+        if capacity <= 0.0:
+            continue
+        take = min(left, capacity)
+        for t, n, room, level in rooms:
+            share = room * take / capacity
+            if share > 0.0:
+                moves.append((int(t), int(n), float(share)))
+                band += float(weights[t]) * share * level
+        left -= take
+    return moves, band
+
+
+def _star_density(orbital_set, t: int, column: np.ndarray) -> np.ndarray:
+    """``sum |u|^2`` of the points of the mesh that k-point ``t`` stands for (its star, or ``k`` and ``-k``), ``u`` the
+    normalized factor ``column`` turned onto each (rows of the grid)."""
+
+    density = np.abs(column) ** 2
+    stars = getattr(orbital_set, "stars", None)
+    if stars is None:
+        return density * float(orbital_set.point_counts[t])
+    total = np.zeros_like(density)
+    for rep, operation, _conjugate, _label in stars.sources:
+        if rep != t:
+            continue
+        total += density if operation < 0 else density[stars.gathers[operation]]
+    return total
+
+
+def _moved_sets(engine, sets, moves_up, moves_down):
+    """The orbital sets of the moved levels alone (each with its share as occupation), from the engine."""
+
+    natural = []
+    for orbital_set, moves in zip(sets, (moves_up, moves_down)):
+        by_point: dict = {}
+        for t, n, share in moves:
+            by_point.setdefault(t, []).append((n, share))
+        channel = {}
+        for t, items in by_point.items():
+            block = orbital_set.orbitals[t]
+            columns = [n for n, _share in items]
+            xp = _array_module(block)
+            if xp is np:
+                phi = np.array(block[:, columns], dtype=np.complex128)
+            else:
+                with xp.cuda.Device(int(block.device.id)):
+                    phi = xp.array(block[:, xp.asarray(columns)], dtype=xp.complex128, copy=True)
+            channel[t] = (phi, np.array([share for _n, share in items], dtype=np.float64))
+        natural.append(channel)
+    # (the up channel's moved levels are empty states of the block: none of them is among the empty columns that
+    # natural_sets adds, which are orthogonalized against them)
+    return engine.natural_sets(sets, natural)
+
+
+def _array_module(array):
+    from .fock_diis import array_module
+
+    return array_module(array)
+
+
+def _bloch_flip_estimate(
+    system, sets, result, candidates: int, fraction: float, engine=None, terms=(), margin: float = FLIP_MARGIN
+) -> FlipEstimate:
     """:func:`spin_flip_estimate` of a periodic cell with k-points (the Bloch factors of each channel's k-points).
 
-    The flip moves ``x = min(w_i, w_a)/2`` electrons per cell from the level ``i`` (down) of a k-point of weight
-    ``w_i`` (the share of the mesh it stands for) to the level ``a`` (up) of one of weight ``w_a``: their occupations
-    become ``1 - x/w_i`` and ``x/w_a``, so that each keeps a share of an electron (a channel left without the
-    occupied states of a star can lose the exchange of the k-point it leaves: on a 2x2x2 mesh the extrapolated kernel
-    has no element at ``q = 0`` but the singular one, and the ACE of an H atom in a box whose down channel kept only its
-    Gamma level was singular).  The estimate in the frozen orbitals is ``x (e_a - e_i) - x^2 a_x J_ia``, ``J``
-    of the cell's Coulomb kernel (``G = 0`` left out) between the densities ``|u|^2`` of the two factors (the
-    representatives of their stars on a wedge)."""
+    The flip moves ``x = min(MESH_FLIP_ELECTRONS, N_down, H_up)`` electrons per cell (``N_down`` the electrons of the
+    down channel, ``H_up`` the empty room of the up channel's block): out of the filled levels of the down channel from
+    the highest and into the empty levels of the up channel from the lowest (:func:`_flip_groups`; a level of a
+    k-point of weight ``w`` holds ``w`` electrons per cell), the levels it reaches last only in part.  One electron per
+    cell is the flip of a cluster; a single level of one k-point would move ``w`` only, and the exchange it gains,
+    second order in the electrons moved, does not pay the first-order cost of the gap where ``w`` is small (an H
+    atom in a cell on a 2x2x2 mesh: Hartree-Fock gap 0.29 Ry and ``J`` 0.43 Ry of the levels of two k-points, so
+    ``x gap - x^2 J`` is positive for every ``x`` below 0.68; the doublet, 0.208 Ry lower, has every down electron
+    moved).  The estimate in the frozen orbitals is that of the cluster's flip for many levels,
+
+    ``sum_a w_a s_a e_a - sum_i w_i s_i e_i + a_x [E_H(drho) + E_x[D_a] + E_x[D_i]]``,
+
+    ``s`` the shares moved, ``D`` the density matrices of the moved shares of each channel (``E_x[D] <= 0`` their
+    exchange of the mesh, formed by the ``engine``), ``drho`` the moved density (the levels' stars; neutral, so the
+    Hartree energy of the cell's kernel without ``G = 0`` is that of the mesh).  Both second-order terms take the pair
+    kernel of the exchange (``terms``, :func:`_periodic_coulomb`; the screened one of HSE), and ``a_x`` scales them as
+    the cluster's estimate scales its ``J``: for one level of a cluster the second order is
+    ``(J_aa + J_ii)/2 - J_ia - J_aa/2 - J_ii/2 = -J_ia``, the estimate of the cluster.
+
+    Two flips are estimated so, the one whose estimate lies farthest below its margin (``margin`` per electron
+    moved: :data:`FLIP_MARGIN`, or zero under ``PARSEC_FOCK_SPIN_FLIP=auto``) returned: the levels by their energies, and the flip of one band into another (the ``n``-th filled level of
+    every k-point from the top into the ``m``-th empty one from the bottom, ``n`` among the ``FLIP_CANDIDATES``
+    highest and ``m`` the ``FLIP_EMPTY_BANDS`` lowest) whose levels less ``a_x`` times the Hartree integral of the two
+    moved densities are lowest, the cluster's choice of its pair.  (O2 in a cell of 12 bohr with Hartree-Fock on a
+    2x2x2 mesh: the lowest empty levels by energy hold little exchange among themselves, -0.15 Ry against -0.61 Ry of
+    the filled pi* level they would take, and their estimate is +0.73 Ry.)  Without an ``engine`` (or an exchange it
+    cannot form) ``NotImplementedError``."""
 
     from ..V_xc.bloch_exchange import GridBox
 
     for orbital_set in sets:
         if not _bloch_channel(orbital_set):
             raise NotImplementedError("the orbitals of a periodic cell are not the Bloch factors of its k-points")
+    if engine is None:
+        raise NotImplementedError("the exchange of the moved levels needs the engine of the Fock loop")
     pooled = (getattr(result, "eigenvalues_up", None), getattr(result, "eigenvalues_down", None))
     if pooled[0] is None or pooled[1] is None:
         raise NotImplementedError("the result holds no levels of two channels")
@@ -560,38 +797,89 @@ def _bloch_flip_estimate(system, sets, result, candidates: int, fraction: float)
             raise NotImplementedError("the levels of the result do not match its orbitals")
         levels.append(np.split(values, np.cumsum(sizes)[:-1]))
     weights = np.asarray(sets[0].weights, dtype=np.float64)
-    filled = [
-        (float(levels[1][t][n]), t, int(n))
-        for t, values in enumerate(sets[1].occupations)
-        for n in np.flatnonzero(np.asarray(values) >= 0.5)
-    ]
-    empty = [
-        (float(levels[0][t][n]), t, int(n))
-        for t, values in enumerate(sets[0].occupations)
-        for n in np.flatnonzero(np.asarray(values) < 0.5)
-    ]
-    if not filled or not empty:
+    by_point_down = _flip_groups(levels[1], sets[1].occupations, weights, True)
+    by_point_up = _flip_groups(levels[0], sets[0].occupations, weights, False)
+    every_down = _ordered([group for groups in by_point_down for group in groups], True)
+    every_up = _ordered([group for groups in by_point_up for group in groups], False)
+    if not every_down or not every_up:
         raise NotImplementedError("the blocks of the up channel hold no empty state")
-    occupied = sorted(filled, key=lambda item: -item[0])[: int(candidates)]
-    vacant = sorted(empty, key=lambda item: item[0])[: int(candidates)]
+    # The flips compared: the levels by their energies, and one band into another (the n-th filled level of every
+    # k-point from the top, the n-th empty one from the bottom: a molecular level of a crystal, whose empty partner
+    # may lie above levels of other states of the cell)
+    candidates = [(every_down, every_up)]
+    for d in range(FLIP_CANDIDATES):
+        band_down = _ordered([groups[d] for groups in by_point_down if len(groups) > d], True)
+        for u in range(FLIP_EMPTY_BANDS):
+            band_up = _ordered([groups[u] for groups in by_point_up if len(groups) > u], False)
+            if band_down and band_up:
+                candidates.append((band_down, band_up))
     volume = float(system.grid.volume_element)
-    best = None
-    for level_i, t_i, n_i in occupied:
-        left = _host_column(sets[1].orbitals[t_i], n_i)
-        left = left / np.linalg.norm(left)
-        potential = _periodic_coulomb(box, np.abs(left) ** 2 / volume)
-        for level_a, t_a, n_a in vacant:
-            right = _host_column(sets[0].orbitals[t_a], n_a)
-            coulomb = float(np.dot(np.abs(right) ** 2, potential) / np.dot(np.abs(right), np.abs(right)))
-            moved = 0.5 * float(min(weights[t_i], weights[t_a]))
-            gap = level_a - level_i
-            value = moved * gap - moved * moved * float(fraction) * coulomb
-            if best is None or value < best.value:
-                best = FlipEstimate(
-                    value=value, occupied=(int(t_i), int(n_i)), empty=(int(t_a), int(n_a)), gap=gap,
-                    coulomb=coulomb, fraction=float(fraction), moved=moved,
-                )
-    return best
+    mesh = float(sets[0].mesh_size)
+    densities: dict = {}
+
+    def density(spin: int, moves) -> np.ndarray:
+        """The density (electrons per grid point, per cell) of the shares ``moves`` of channel ``spin``."""
+
+        total = np.zeros(box.size, dtype=np.float64)
+        for t, n, share in moves:
+            key = (spin, t, n)
+            if key not in densities:
+                column = _host_column(sets[spin].orbitals[t], n)
+                column = column / np.linalg.norm(column)
+                densities[key] = _star_density(sets[spin], t, column) / mesh
+            total += share * densities[key]
+        return total
+
+    def capacity(groups) -> float:
+        return sum(float(weights[t]) * room for _e, rooms in groups for t, _n, room, _level in rooms)
+
+    flips = []
+    potentials: dict = {}
+    for down_groups, up_groups in candidates:
+        amount = min(MESH_FLIP_ELECTRONS, capacity(down_groups), capacity(up_groups))
+        moves_down, band_down = _flip_moves(down_groups, weights, amount)
+        moves_up, band_up = _flip_moves(up_groups, weights, amount)
+        key = tuple(moves_down)
+        if key not in potentials:
+            potentials[key] = _periodic_coulomb(box, density(1, moves_down) / volume, terms)
+        # (the ranking of the bands: the levels less a_x times the Hartree integral of the two moved densities, the
+        # estimate of one level of a cluster)
+        proxy = (band_up - band_down) - float(fraction) * float(np.dot(density(0, moves_up), potentials[key]))
+        flips.append((proxy, amount, moves_down, moves_up, band_up - band_down))
+    chosen = [flips[0]]
+    best = min(flips[1:], key=lambda item: item[0], default=None)
+    if best is not None and (best[2], best[3]) != (flips[0][2], flips[0][3]):
+        chosen.append(best)
+    found = None
+    for _proxy, amount, moves_down, moves_up, gap in chosen:
+        # the Hartree energy of the moved density, and the exchange of each channel's moved shares alone
+        change = density(0, moves_up) - density(1, moves_down)
+        hartree = 0.5 * float(np.dot(change, _periodic_coulomb(box, change / volume, terms)))
+        moved_sets = _moved_sets(engine, sets, moves_up, moves_down)
+        if moved_sets is None:
+            raise NotImplementedError("the engine holds no orbital sets of the moved levels")
+        try:
+            applications = engine.exchange(moved_sets)
+            exchange_up, exchange_down = (float(application.energy) for application in applications)
+        finally:
+            engine.drop_orbitals(moved_sets)
+        if not (np.isfinite(exchange_up) and np.isfinite(exchange_down)):
+            raise NotImplementedError("the exchange of the moved levels could not be formed")
+        second = hartree + exchange_up + exchange_down
+        estimate = FlipEstimate(
+            value=float(gap + float(fraction) * second),
+            occupied=tuple(moves_down),
+            empty=tuple(moves_up),
+            gap=float(gap),
+            coulomb=float(second),
+            fraction=float(fraction),
+            moved=float(amount),
+            terms=(float(hartree), float(exchange_up), float(exchange_down)),
+        )
+        # (the flip whose estimate lies farthest below its margin: ``margin`` per electron moved)
+        if found is None or estimate.value - margin * estimate.moved < found.value - margin * found.moved:
+            found = estimate
+    return found
 
 
 def _block_position(orbital_set, state: int) -> tuple:
@@ -632,40 +920,66 @@ def _state_column(orbital_set, state: int) -> tuple:
 def flipped_natural(blocks, sets, estimate: FlipEstimate) -> list:
     """The natural orbitals (per channel ``{key: (Phi, n)}``) of the state with the electron of ``estimate.occupied``
     (down) moved to ``estimate.empty`` (up): the copied occupied columns of each channel (``blocks``), the down column
-    emptied and the up one added with occupation one."""
+    emptied and the up one added with occupation one.  On a mesh the shares of ``estimate.occupied`` leave their down
+    levels and those of ``estimate.empty`` join their up levels (an empty level copied already takes its share there,
+    the others are added as columns)."""
 
     from .fock_diis import array_module, window_occupation_floor
 
     up, down = (_copy_natural(channel) for channel in blocks)
     if _bloch_channel(sets[0]):
-        # a mesh: x electrons per cell from the level of k-point t_i (weight w_i) to that of t_a (weight w_a)
-        (t_i, n_i), (t_a, n_a) = estimate.occupied, estimate.empty
-        weights = np.asarray(sets[0].weights, dtype=np.float64)
-        kept = np.flatnonzero(np.asarray(sets[1].occupations[t_i]) > window_occupation_floor())
-        where = np.flatnonzero(kept == int(n_i))
-        if not where.size or t_i not in down:
-            raise ValueError("the down level is not among the occupied columns")
-        phi, values = down[t_i]
-        values = np.array(values, dtype=np.float64)
-        values[int(where[0])] -= float(estimate.moved) / float(weights[t_i])
-        down[t_i] = (phi, values)
-        stored = sets[0].orbitals[t_a]
-        xp = array_module(stored)
-        if xp is np:
-            column = np.array(stored[:, [int(n_a)]], dtype=np.complex128)
-        else:
-            with xp.cuda.Device(int(stored.device.id)):
-                column = xp.array(stored[:, xp.asarray([int(n_a)])], dtype=xp.complex128, copy=True)
-        share = float(estimate.moved) / float(weights[t_a])
-        key = t_a
-    else:
-        key, index = _block_position(sets[1], estimate.occupied)
-        phi, values = down[key]
-        values = np.array(values, dtype=np.float64)
-        values[index] = 0.0
-        down[key] = (phi, values)
-        key, column = _state_column(sets[0], estimate.empty)
-        share = 1.0
+        # a mesh: the shares of the levels of estimate.occupied (down) moved to those of estimate.empty (up)
+        floor = window_occupation_floor()
+        for t, n, share in estimate.occupied:
+            kept = np.flatnonzero(np.asarray(sets[1].occupations[t]) > floor)
+            where = np.flatnonzero(kept == int(n))
+            if not where.size or t not in down:
+                raise ValueError("a down level of the flip is not among the occupied columns")
+            phi, values = down[t]
+            values = np.array(values, dtype=np.float64)
+            values[int(where[0])] = max(0.0, float(values[int(where[0])]) - float(share))
+            down[t] = (phi, values)
+        added: dict = {}
+        for t, n, share in estimate.empty:
+            kept = np.flatnonzero(np.asarray(sets[0].occupations[t]) > floor)
+            where = np.flatnonzero(kept == int(n))
+            if where.size and t in up:
+                # (an empty level above the floor of the window is a copied column already: it takes the share)
+                phi, values = up[t]
+                values = np.array(values, dtype=np.float64)
+                values[int(where[0])] = min(1.0, float(values[int(where[0])]) + float(share))
+                up[t] = (phi, values)
+            else:
+                added.setdefault(int(t), []).append((int(n), float(share)))
+        for t, items in added.items():
+            stored = sets[0].orbitals[t]
+            columns = [n for n, _share in items]
+            xp = array_module(stored)
+            if xp is np:
+                column = np.array(stored[:, columns], dtype=np.complex128)
+            else:
+                with xp.cuda.Device(int(stored.device.id)):
+                    column = xp.array(stored[:, xp.asarray(columns)], dtype=xp.complex128, copy=True)
+            shares = np.array([share for _n, share in items], dtype=np.float64)
+            if t in up:
+                phi, values = up[t]
+                xp = array_module(phi)
+                if xp is np:
+                    joined = np.hstack([phi, column])
+                else:
+                    with xp.cuda.Device(int(phi.device.id)):
+                        joined = xp.asfortranarray(xp.concatenate([phi, column], axis=1))
+                up[t] = (joined, np.concatenate([np.asarray(values, dtype=np.float64), shares]))
+            else:
+                up[t] = (column, shares)
+        return [up, down]
+    key, index = _block_position(sets[1], estimate.occupied)
+    phi, values = down[key]
+    values = np.array(values, dtype=np.float64)
+    values[index] = 0.0
+    down[key] = (phi, values)
+    key, column = _state_column(sets[0], estimate.empty)
+    share = 1.0
     if key in up:
         phi, values = up[key]
         xp = array_module(phi)
@@ -748,16 +1062,20 @@ class SpinStabilityTest:
     starts from these orbitals reads (:meth:`skip`).
     """
 
-    def __init__(self, scf, *, enabled: bool) -> None:
+    def __init__(self, scf, *, enabled: bool, ionic: bool = False) -> None:
         temperature = float(getattr(scf, "fermi_temperature_kelvin", 0.0) or 0.0)
         self.temperature = temperature
         free = bool(
             enabled and getattr(scf, "spin_polarized", False) and getattr(scf, "fixed_occupations", None) is None
         )
         self.armed = bool(free and temperature > 0.0)
-        # PARSEC_FOCK_SPIN_FLIP=auto: a spin-symmetric state with integer occupations is tested against a spin flip
-        # (at any temperature: a closed shell needs none)
-        self.flip_armed = bool(free and spin_flip_setting() == "auto")
+        # PARSEC_FOCK_SPIN_FLIP: a spin-symmetric state with integer occupations is tested against a spin flip (at any
+        # temperature: a closed shell needs none); in an ionic loop (``ionic``: a relaxation or molecular dynamics)
+        # only under ``ionic``, the other values name the estimate where they would have tried it
+        self.flip_setting = spin_flip_setting()
+        self.flip_armed = bool(free and self.flip_setting != "off")
+        self.flip_acts = bool(self.flip_setting == "ionic" or not ionic)
+        self.flip_threshold = 0.0 if self.flip_setting == "auto" else FLIP_MARGIN
         self.flip_estimate = None
         self.phase = "armed" if (self.armed or self.flip_armed) else "off"
         settings = getattr(scf, "exact_exchange", None)
@@ -915,8 +1233,12 @@ class SpinStabilityTest:
         try:
             from .hybrid import hybrid_definition
 
-            estimate = spin_flip_estimate(system, sets, result, fraction=hybrid_definition(system.input.scf).fraction)
-        except NotImplementedError as error:
+            definition = hybrid_definition(system.input.scf)
+            estimate = spin_flip_estimate(
+                system, sets, result, fraction=definition.fraction, engine=engine, terms=definition.terms,
+                margin=float(self.flip_threshold),
+            )
+        except (NotImplementedError, ValueError) as error:
             self.text = f"{prefix}; its stability against a spin flip was not tested: {error}"
             return None
         except MemoryError:  # cupy.cuda.memory.OutOfMemoryError is one
@@ -924,12 +1246,16 @@ class SpinStabilityTest:
             return None
         self.flip_estimate = estimate
         if isinstance(estimate.occupied, tuple):
-            # a mesh: x electrons per cell between levels of two k-points
+            # a mesh: x electrons per cell from the highest down levels to the lowest up levels
+            hartree, exchange_up, exchange_down = estimate.terms
+            down_points = sorted({t + 1 for t, _n, _share in estimate.occupied})
+            up_points = sorted({t + 1 for t, _n, _share in estimate.empty})
             described = (
-                f"x (e_a(up) - e_i(down)) - x^2 a_x J_ia = {estimate.value:+.6f} Ry (x {estimate.moved:g}, e_a - e_i "
-                f"{estimate.gap:.6f} Ry, a_x {estimate.fraction:g}, J_ia {estimate.coulomb:.6f} Ry; i state "
-                f"{estimate.occupied[1] + 1} of k-point {estimate.occupied[0] + 1} of the down channel, a state "
-                f"{estimate.empty[1] + 1} of k-point {estimate.empty[0] + 1} of the up channel)"
+                f"sum w s e_a(up) - sum w s e_i(down) + a_x (E_H(drho) + E_x[D_a] + E_x[D_i]) = "
+                f"{estimate.value:+.6f} Ry (x {estimate.moved:g} electrons per cell from {len(estimate.occupied)} "
+                f"levels of k-points {down_points} of the down channel to {len(estimate.empty)} of k-points "
+                f"{up_points} of the up channel; levels {estimate.gap:+.6f} Ry, a_x {estimate.fraction:g}, E_H "
+                f"{hartree:.6f} Ry, E_x {exchange_up:.6f} and {exchange_down:.6f} Ry)"
             )
         else:
             described = (
@@ -937,10 +1263,23 @@ class SpinStabilityTest:
                 f"{estimate.fraction:g}, J_ia {estimate.coulomb:.6f} Ry; i state {estimate.occupied + 1} of the down "
                 f"channel, a state {estimate.empty + 1} of the up channel)"
             )
-        if not estimate.value < FLIP_MARGIN:
+        # (below zero under auto; under margin and ionic the margin of the orbital relaxation per electron moved: one
+        # for a cluster, x per cell on a mesh)
+        margin = float(self.flip_threshold) * float(estimate.moved)
+        if not estimate.value < margin:
+            if self.flip_acts:
+                self.text = (
+                    f"{prefix}; by its spin-flip estimate it is stable against a spin flip: {described}, not below "
+                    f"{margin:g} Ry"
+                )
+            return None
+        if not self.flip_acts:
+            # a structure of a relaxation or of molecular dynamics: the closed shell is kept (a flip would leave its
+            # surface for the rest of the run, which never tests a magnetic state for a lower spin-symmetric one)
             self.text = (
-                f"{prefix}; by its spin-flip estimate it is stable against a spin flip: {described}, not below "
-                f"{FLIP_MARGIN:g} Ry"
+                f"{prefix}; its spin-flip estimate {described} is below {margin:g} Ry: a single point would try the "
+                f"flip; in a relaxation or molecular dynamics the closed shell is kept ({FOCK_SPIN_FLIP_ENV}="
+                f"{self.flip_setting}; ionic tries it there)"
             )
             return None
         try:
@@ -972,9 +1311,10 @@ class SpinStabilityTest:
         self.kept_iteration = int(outer)
         self.start_iteration = int(outer)
         self.moments = [state.moment + 2.0 * float(estimate.moved)]
+        moved = "those electrons" if isinstance(estimate.occupied, tuple) else "that electron"
         self.note = (
             f"spin-symmetric state with integer occupations, spin-flip estimate {described}: spin-flip test, the next "
-            "operator moves that electron from the down to the up channel; plain steps from here"
+            f"operator moves {moved} from the down to the up channel; plain steps from here"
         )
         return flipped
 

@@ -472,18 +472,56 @@ class ParserTests(unittest.TestCase):
             self._parse("Kpoint_Method: none\nKpoint_Min_Distance: 20")
         with self.assertRaises(ParsecInputError):
             self._parse("Kpoint_Method: generalized\nKpoint_Min_Distance: -2")
-        # a hybrid's exchange needs a Monkhorst-Pack mesh
+
+    def test_a_hybrid_runs_the_wedge_or_the_pairs_of_one_grid(self) -> None:
+        import os
+        import re
+        from unittest import mock
+
+        from parsec_python.Grid.generalized_kgrid import grid_labels
+        from parsec_python.Grid.kpoints import kpoint_sampling
         from parsec_python.Input.parsec_input import parse_parsec_input
 
         path = self.directory / "parsec.in"
-        path.write_text(
-            _SI_INPUT.format(kpoints="Kpoint_Method: generalized\nKpoint_Min_Distance: 20", extra="").replace(
-                "Correlation_Type: ca", "Correlation_Type: pbe0"
-            ),
-            encoding="utf-8",
-        )
-        with self.assertRaises(ParsecInputError):
-            parse_parsec_input(path)
+        for routines in (".false.", ".true."):
+            path.write_text(
+                _SI_INPUT.format(
+                    kpoints="Kpoint_Method: generalized\nKpoint_Min_Distance: 20",
+                    extra=f"Use_Fortran_Routines: {routines}",
+                ).replace("Correlation_Type: ca", "Correlation_Type: pbe0"),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"PARSEC_HYBRID_KPOINT_WEDGE": "off"}):
+                pairs = parse_parsec_input(path)
+            wedge = parse_parsec_input(path)
+            problem = pairs.problem
+            self.assertTrue(problem.scf.is_hybrid)
+            self.assertFalse(problem.hybrid_kpoint_wedge)
+            self.assertIsNone(problem.kpoint_superlattice)
+            weights = np.asarray(problem.kpoint_weights)
+            np.testing.assert_allclose(weights, weights[0])
+            note = next(text for text in pairs.warnings if "Kpoint_Method generalized" in text)
+            self.assertIn("a hybrid functional runs its time-reversal pairs", note)
+            k_points, _weights = kpoint_sampling(problem)
+            self.assertLess(len(k_points), len(problem.kpoints))
+            # the default (PARSEC_HYBRID_KPOINT_WEDGE=on): the same grid, its wedge, the density averaged
+            reduced = wedge.problem
+            self.assertTrue(reduced.hybrid_kpoint_wedge, routines)
+            self.assertTrue(reduced.scf.symmetrize_density)
+            superlattice, bits = reduced.kpoint_superlattice
+            pin = re.search(r"begin Kpoint_Superlattice / (.*?) / end", note).group(1)
+            self.assertEqual(
+                [list(column) for column in np.asarray(superlattice).T], [[int(v) for v in row.split()]
+                                                                         for row in pin.split(" / ")]
+            )
+            self.assertLess(len(reduced.kpoints), len(k_points))
+            self.assertAlmostEqual(float(np.sum(reduced.kpoint_weights)), 1.0, places=12)
+            # every point of the wedge is a point of the grid
+            labels = {tuple(row) for row in grid_labels(np.asarray(superlattice), bits)}
+            n = len(labels)
+            lattice = np.asarray(reduced.periodic_cell.lattice_vectors)
+            for point in np.asarray(reduced.kpoints) @ lattice.T / (2.0 * np.pi):
+                self.assertIn(tuple(int(v) for v in np.mod(np.rint(point * 2 * n), 2 * n)), labels)
 
     def test_ignore_symmetry_takes_the_time_reversal_pairs(self) -> None:
         translation = self._parse(
@@ -593,6 +631,169 @@ class ParserTests(unittest.TestCase):
         )
         self.assertIsNotNone(listed.problem.space_group)
         self.assertFalse(reduced_kpoint_set(listed.problem, listed.problem.space_group))
+
+
+_CONFINED_INPUT = """\
+Periodic_System: .true.
+Boundary_Conditions: {boundary}
+begin Cell_Shape
+{cell}end Cell_Shape
+Boundary_Sphere_Radius: 8.0
+Lattice_Vector_Scale: 1.0 bohr
+Coordinate_Unit: Cartesian_Bohr
+Grid_Spacing: 0.6
+Expansion_Order: 8
+Correlation_Type: {functional}
+States_Num: 8
+Fermi_Temp: 1000 K
+{kpoints}
+{extra}
+Atom_Types_Num: 1
+Atom_Type: Si
+Local_Component: p
+begin Atom_Coord
+{atoms}end Atom_Coord
+"""
+
+# (boundary, cell rows, atoms): a square and a hexagonal flat Si sheet, a Si chain
+_CONFINED = {
+    "square": ("slab", "7.2 0 0\n0 7.2 0\n", "0 0 0\n"),
+    "hexagonal": ("slab", f"7.25 0 0\n-3.625 {7.25 * SQ3 / 2:.10f} 0\n",
+                  f"0 {7.25 / SQ3:.10f} 0\n3.625 {7.25 / (2 * SQ3):.10f} 0\n"),
+    "wire": ("wire", "4.4 0 0\n", "0 0 0\n"),
+}
+
+
+@unittest.skipUnless(_SI_POTRE.exists(), "examples/3d_Si/Si_POTRE.DAT is missing")
+class ConfinedParserTests(unittest.TestCase):
+    """Slabs and wires (PARSEC_GENERALIZED_CONFINED_WEDGE)."""
+
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+        self.directory = Path(self._tmpdir.name)
+        shutil.copy(_SI_POTRE, self.directory / "Si_POTRE.DAT")
+
+    def _parse(self, system: str, kpoints: str, extra: str = "", functional: str = "pbe", **environment):
+        import os
+        from unittest import mock
+
+        from parsec_python.Input.parsec_input import parse_parsec_input
+
+        boundary, cell, atoms = _CONFINED[system]
+        path = self.directory / "parsec.in"
+        path.write_text(
+            _CONFINED_INPUT.format(boundary=boundary, cell=cell, atoms=atoms, kpoints=kpoints, extra=extra,
+                                   functional=functional),
+            encoding="utf-8",
+        )
+        with mock.patch.dict(os.environ, environment):
+            return parse_parsec_input(path)
+
+    def _whole(self, translation):
+        return next(text for text in translation.warnings if "Kpoint_Method generalized" in text)
+
+    def test_a_square_slab_takes_the_exact_wedge_of_its_group(self) -> None:
+        from parsec_python.Grid.kpoints import kpoint_sampling
+
+        request = "Kpoint_Method: generalized\nKpoint_Min_Distance: 30 bohr"
+        auto = self._parse("square", request)
+        off = self._parse("square", request, PARSEC_GENERALIZED_CONFINED_WEDGE="off")
+        problem = auto.problem
+        self.assertTrue(problem.scf.symmetrize_density)
+        self.assertGreater(problem.space_group.order, 1)
+        k_points, weights = kpoint_sampling(problem)
+        self.assertAlmostEqual(float(np.sum(weights)), 1.0, places=12)
+        self.assertIn("irreducible points under", self._whole(auto))
+        self.assertTrue(np.all(np.abs(np.asarray(problem.kpoints)[:, 2]) < 1e-12))
+        # off: every point of the grid of the fewest points, equal weights, no density average (as before)
+        whole = np.asarray(off.problem.kpoint_weights)
+        np.testing.assert_allclose(whole, whole[0])
+        self.assertFalse(off.problem.scf.symmetrize_density)
+        self.assertLess(len(problem.kpoints), len(off.problem.kpoints))
+        # the grid of off, fewer points solved
+        pin = self._whole(auto).split("the same grid again:")[1]
+        self.assertEqual(pin, self._whole(off).split("the same grid again:")[1])
+        # a pinned grid: the wedge stands for the points of off, each an exact image of its representative
+        pinned = (
+            "Kpoint_Method: generalized\nbegin Kpoint_Superlattice\n6 0 0\n0 6 0\n0 0 1\nend Kpoint_Superlattice\n"
+            "begin Kpoint_Superlattice_Shift\n0.5 0.5 0\nend Kpoint_Superlattice_Shift"
+        )
+        wedge = self._parse("square", pinned).problem
+        listed = self._parse("square", pinned, PARSEC_GENERALIZED_CONFINED_WEDGE="off").problem
+        self.assertEqual(len(listed.kpoints), 36)
+        lattice = np.asarray(wedge.periodic_cell.lattice_vectors)
+        fractions = np.asarray(wedge.kpoints) @ lattice.T / (2.0 * np.pi)
+        whole_fractions = np.asarray(listed.kpoints) @ lattice.T / (2.0 * np.pi)
+        rotations = np.asarray(wedge.space_group.reciprocal_rotations, dtype=float)
+        covered = 0.0
+        for fraction, weight in zip(fractions, wedge.kpoint_weights):
+            images = np.vstack([rotations @ fraction, -(rotations @ fraction)])
+            hits = [np.min(np.max(np.abs(images - point), axis=1)) < 1e-9 for point in whole_fractions]
+            covered += sum(hits) / 36.0
+            self.assertAlmostEqual(sum(hits) / 36.0, float(weight), places=12)
+        self.assertAlmostEqual(covered, 1.0, places=12)
+
+    def test_a_hexagonal_slab_and_a_wire_take_exact_points(self) -> None:
+        from parsec_python.Grid.generalized_kgrid import exact_representatives, reduce_grid
+
+        for system, distance in (("hexagonal", 40), ("wire", 40)):
+            request = f"Kpoint_Method: generalized\nKpoint_Min_Distance: {distance} bohr"
+            translation = self._parse(system, request)
+            problem = translation.problem
+            note = self._whole(translation)
+            self.assertIn("PARSEC_GENERALIZED_CONFINED_WEDGE", note)
+            self.assertAlmostEqual(float(np.sum(problem.kpoint_weights)), 1.0, places=12)
+            off = self._parse(system, request, PARSEC_GENERALIZED_CONFINED_WEDGE="off").problem
+            self.assertLess(len(problem.kpoints), len(off.kpoints))
+            if "time-reversal pairs" in note:
+                # each point with its partner -k (weight 2/n) or alone where -k is the same class (1/n)
+                points = int(note.split("the grid of ")[1].split()[0])
+                weights = np.asarray(problem.kpoint_weights) * points
+                self.assertTrue(np.all((np.abs(weights - 2.0) < 1e-9) | (np.abs(weights - 1.0) < 1e-9)))
+        # a hexagonal grid through zone-boundary points that an operation maps onto images the whole grid does not
+        # take: no exact wedge; the 6 x 6 grid has one
+        boundary, cell, atoms = _CONFINED["hexagonal"]
+        lattice = np.array([[7.25, 0, 0], [-3.625, 7.25 * SQ3 / 2, 0], [0, 0, 1.0]])
+        swap = np.array([[0, -1, 0], [-1, 0, 0], [0, 0, 1]])
+        rotations = np.array([np.eye(3, dtype=int), -np.eye(3, dtype=int), swap, -swap])
+        for n, exact in ((5, False), (6, True), (7, False)):
+            h = np.diag([n, n, 1])
+            found = exact_representatives(h, (0, 0, 0), rotations, lattice)
+            self.assertEqual(found is not None, exact, n)
+            self.assertIsNotNone(exact_representatives(h, (0, 0, 0), rotations, lattice, exact=False))
+            # every point of the whole grid is an exact image of its representative (the levels of the whole grid)
+            self.assertIsNotNone(exact_representatives(h, (0, 0, 0), rotations, lattice, strict=False))
+            pairs = exact_representatives(h, (0, 0, 0), np.eye(3, dtype=int)[None], lattice)
+            self.assertIsNotNone(pairs)
+            self.assertEqual(len(pairs[0]), len(reduce_grid(h, (0, 0, 0), np.eye(3, dtype=int)[None])[1]))
+
+    def test_routes_outside_the_wedge_keep_the_whole_grid(self) -> None:
+        request = "Kpoint_Method: generalized\nKpoint_Min_Distance: 30 bohr"
+        reference = self._parse("square", request, PARSEC_GENERALIZED_CONFINED_WEDGE="off")
+        for extra, functional in (("Skip_Force: .false.", "pbe"), ("", "scan"), ("Ignore_Symmetry: .true.", "pbe")):
+            translation = self._parse("square", request, extra, functional=functional)
+            weights = np.asarray(translation.problem.kpoint_weights)
+            if extra.startswith("Ignore"):
+                # no group: the time-reversal pairs, no density average
+                self.assertIn("time-reversal pairs", self._whole(translation))
+                self.assertFalse(translation.problem.scf.symmetrize_density)
+            else:
+                np.testing.assert_allclose(weights, weights[0])
+                self.assertEqual(len(weights), len(reference.problem.kpoint_weights))
+        with self.assertRaises(ValueError):
+            self._parse("square", request, PARSEC_GENERALIZED_CONFINED_WEDGE="maybe")
+
+    def test_exact_takes_the_pairs_where_an_image_is_another_shortest_one(self) -> None:
+        # the 5 x 5 grid of a hexagonal sheet: edge points of the zone with two shortest images
+        pinned = "Kpoint_Method: generalized\nbegin Kpoint_Superlattice\n5 0 0\n0 5 0\n0 0 1\nend Kpoint_Superlattice"
+        auto = self._parse("hexagonal", pinned)
+        exact = self._parse("hexagonal", pinned, PARSEC_GENERALIZED_CONFINED_WEDGE="exact")
+        self.assertIsNotNone(auto.problem.space_group)
+        self.assertGreater(auto.problem.space_group.order, 1)
+        self.assertIn("time-reversal pairs", self._whole(exact))
+        self.assertEqual(len(exact.problem.kpoints), 13)
+        self.assertLess(len(auto.problem.kpoints), 13)
 
 
 if __name__ == "__main__":

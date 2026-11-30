@@ -266,7 +266,8 @@ def _first_solve_tasks(problem, scf) -> list[Task]:
     if method not in ("chebff", "chebdav") or spinors or not _gamma_alone(problem):
         return []
     steps = []
-    if method == "chebff":
+    # (CHEBDAV takes CHEBFF from the atomic start where it fills a first solve: PARSEC_DEFAULT_FIRST_SOLVE=auto)
+    if method == "chebff" or bool(getattr(getattr(problem, "eigensolver", None), "atomic_first_solve", False)):
         from parsec_python.Eigensolvers.atomic_start import atomic_start_setting
 
         try:
@@ -291,10 +292,10 @@ def _first_solve_tasks(problem, scf) -> list[Task]:
 def _periodic_local_tasks(problem) -> list[Task]:
     """The tasks of :func:`_periodic_local` where the preparation forms the local ionic potential of the input on the
     device: a bulk orthorhombic cell (:func:`_device_cell`) of the default routines with atoms, under
-    ``PARSEC_PERIODIC_SETUP_DEVICE=auto``; else none.  The short-ranged kernel always; the three stages of the series,
-    one task each (they compile side by side), where the device sums it (``periodic_local_device.series_on_host``, for
-    the atoms and the grid points that ``Grid_Spacing`` gives the cell).  They are the first thing a periodic
-    preparation compiles."""
+    ``PARSEC_PERIODIC_SETUP_DEVICE=auto``; else none.  The short-ranged kernel always; where the device sums the series
+    (``periodic_local_device.series_on_host``, for the atoms and the grid points that ``Grid_Spacing`` gives the cell)
+    the module of the series (``PARSEC_PERIODIC_SERIES_KERNELS=auto``), or its three stages of CuPy kernels, one task
+    each (they compile side by side; ``off``).  They are the first thing a periodic preparation compiles."""
 
     cell = getattr(problem, "periodic_cell", None)
     if cell is None or not _device_cell(cell) or not getattr(problem, "atoms", None):
@@ -303,7 +304,13 @@ def _periodic_local_tasks(problem) -> list[Task]:
         return []
     import numpy as np
 
-    from ..V_ion.periodic_local_device import WARM_PARTS, series_on_host, setup_device_setting
+    from ..V_ion.periodic_local_device import (
+        MODULE_PART,
+        WARM_PARTS,
+        series_kernels_setting,
+        series_on_host,
+        setup_device_setting,
+    )
 
     try:
         if setup_device_setting() != "auto":
@@ -312,9 +319,11 @@ def _periodic_local_tasks(problem) -> list[Task]:
         lengths = np.linalg.norm(np.asarray(cell.lattice_vectors, dtype=np.float64), axis=1)
         points = int(np.prod(np.ceil(lengths / spacing))) if spacing > 0.0 else 0
         on_host = series_on_host(len(problem.atoms), points)
+        # (PARSEC_PERIODIC_SERIES_KERNELS=auto: the series of the device in one module)
+        module = series_kernels_setting() == "auto"
     except (ValueError, TypeError, AttributeError):  # (refused or read at the preparation)
         return []
-    parts = ("short_range",) if on_host else WARM_PARTS
+    parts = ("short_range",) if on_host else ((MODULE_PART, "short_range") if module else WARM_PARTS)
     return [Task(("periodic_local", part), _periodic_local(part)) for part in parts]
 
 

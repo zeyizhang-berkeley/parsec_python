@@ -3746,8 +3746,9 @@ class RelaxationInputTests(_ScratchCase):
     def test_periodic_relaxation_is_accepted_without_symmetry(self) -> None:
         """A periodic cell relaxes (forces: Forces.compute_periodic_forces), with no point-group symmetrization."""
 
-        # With both sets of routines: the molecule sits inside the cell.  The default routines refuse atoms outside
-        # it when they prepare the cell, so the water at the origin runs on the Fortran-derived routines
+        # With both sets of routines: the molecule sits inside the cell.  The water at the origin, whose atoms the input
+        # gives outside the cell, runs on the default routines with those atoms translated into it
+        # (PARSEC_OUTSIDE_ATOM_ROUTINES=neutral); under fortran on the Fortran-derived routines, as before
         # (parsec_python.Input.routines), which search the space group.
         inside = {"oxygen": ("4.5  4.5  4.5",), "hydrogen": ("6.1  4.9  4.5", "2.9  4.9  4.5")}
         for scheme in ("BFGS", "simple", "manual"):
@@ -3760,8 +3761,16 @@ class RelaxationInputTests(_ScratchCase):
                 self.assertEqual(translation.relaxation.method, scheme.lower())
                 self.assertFalse(translation.use_symmetry)  # the cluster's point group does not apply to a crystal
         outside = self.parse(_water_lines("Minimization: BFGS", domain=PERIODIC_DOMAIN))
-        self.assertTrue(outside.routines.fortran)
-        self.assertIn("outside the cell", "; ".join(outside.routines.reasons))
+        self.assertFalse(outside.routines.fortran, outside.routines.reasons)
+        self.assertIsNotNone(outside.relaxation)
+        lattice = np.asarray(outside.problem.periodic_cell.lattice_vectors)
+        for atom in outside.problem.atoms:
+            position = np.asarray(atom.position)
+            self.assertTrue(np.all(position >= 0.0) and np.all(position < np.diag(lattice)))
+        with patch.dict(os.environ, {"PARSEC_OUTSIDE_ATOM_ROUTINES": "fortran"}):
+            former = self.parse(_water_lines("Minimization: BFGS", domain=PERIODIC_DOMAIN))
+        self.assertTrue(former.routines.fortran)
+        self.assertIn("outside the cell", "; ".join(former.routines.reasons))
         # forces on request and molecular dynamics are accepted as well
         forces = self.parse(_water_lines("Skip_Force: .false.", domain=PERIODIC_DOMAIN))
         self.assertTrue(forces.compute_forces)

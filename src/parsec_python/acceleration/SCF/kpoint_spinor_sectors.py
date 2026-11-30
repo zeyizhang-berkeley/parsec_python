@@ -161,6 +161,25 @@ _GROWTH = 1.5
 # the key of the states of the sectors in what export_states hands to the next loop
 _STATES_KEY = "kpoint_spinor_sectors"
 _ATTEMPTS = 4
+
+
+def _device_copy(host: np.ndarray):
+    """``host`` on the current CuPy device (C-ordered, the same values).  Under ``PARSEC_KPOINT_HOST_MEMORY=auto`` (the
+    default) a block of at least ``device_bloch.DIRECT_UPLOAD_BYTES`` is copied from its own pages on the current
+    stream, as the k-point workers upload their subspaces, not through a block of CuPy's pinned pool, which
+    ``cupy.asarray`` rounds up to a power of two and keeps page-locked on the host after the copy; ``off``:
+    ``cupy.asarray``, as before."""
+
+    import cupy as cp
+
+    from ..Hamiltonian.device_bloch import DIRECT_UPLOAD_BYTES, kpoint_host_memory_setting
+
+    host = np.ascontiguousarray(host)
+    if host.nbytes >= DIRECT_UPLOAD_BYTES and kpoint_host_memory_setting() == "auto":
+        device = cp.empty(host.shape, dtype=host.dtype)
+        device.set(host, stream=cp.cuda.get_current_stream())
+        return device
+    return cp.asarray(host)
 # columns of a sector unfolded to whole-grid spinors at once for the densities of the non-collinear loop
 _UNFOLD_COLUMNS = 32
 # (up, down) amplitudes of |+a> and |-a> per axis a (as the double-group sectors of a cluster, .soc_sectors)
@@ -2169,9 +2188,7 @@ class SpinorSectorKPointSolver:
                 values = np.concatenate([values, np.full(working - len(kept), float(np.max(values, initial=0.0)))])
             bounds = [state.filter_lower_bound for state in states.values() if state.filter_lower_bound is not None]
             if device:
-                import cupy as cp
-
-                vectors = cp.asarray(np.ascontiguousarray(vectors))
+                vectors = _device_copy(vectors)
             found[k_index] = SpinorEigvalState(
                 vectors=vectors,
                 eigenvalues=values,

@@ -710,8 +710,18 @@ fbar = f_n + sum_i c_i (f_(n-i)-f_n)
 x_(n+1) = xbar + beta fbar.
 ```
 
-No preconditioner is applied in this default path. Any geometry may
-filter the residual by `Mixing_Preconditioner: kerker`
+No preconditioner is applied in this default path, except in a 3-D periodic
+cell whose state screens as a metal at the cell's longest wavelengths
+(`Mixing_Preconditioner: auto`, the default, under
+`PARSEC_BULK_METAL_PRECONDITIONER=auto`, `Mixer/metal_class.py`): where the
+plain step `alpha (1 + q^2/G_min^2)` exceeds 2 (`q` the Thomas-Fermi
+wavevector of the run's own density of states at the Fermi level, `G_min` the
+smallest wavevector of the cell, also where a supercell stands for its k-point
+mesh) and the LDOS model of the
+response says that the filter halves its condition number, the residual is
+filtered by Kerker's `P(G) = G^2/(G^2 + q^2)` at that `q`; clusters, slabs,
+wires, gapped states and small cells keep the plain mixer bit for bit.  Any
+geometry may filter the residual by `Mixing_Preconditioner: kerker`
 (`Mixer/preconditioner.py`, opt-in; Fortran PARSEC has no such option):
 `R -> P R` with `P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2)`, `P(0) = 1`, before the
 mixer sees it (a slab, wire or cluster on the box of its grid), or take the

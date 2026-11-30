@@ -915,6 +915,7 @@ def process_sector_device_groups(
     *,
     divided: bool,
     notes: list[str] | None = None,
+    channels: int = 1,
 ) -> dict[int, tuple[int, ...]] | None:
     """The devices of every sector of one process with several GPUs, or ``None`` for the cyclic deal of before.
 
@@ -929,6 +930,9 @@ def process_sector_device_groups(
     the mean sector give every device at least ``PARSEC_CUPY_SECTOR_POOL_MIN_BYTES`` of basis
     (:func:`process_pool_min_bytes`; not judged without ``filter_plan``, whose counts the costs need): below it
     the shared bases cost more time than the imbalance of disjoint groups, and their memory matters nowhere.
+    Since 2026-11-29 one process keeps the disjoint groups wherever they fit the devices
+    (``PARSEC_CUPY_SECTOR_POOL_MIN_GAIN=auto``, ``Eigensolvers/process_pool.py``; ``channels``: the spin channels
+    whose bases a device holds).
     The ranks of the runner ask it only under ``PARSEC_CUPY_DEVICE_RANDOM=1`` or ``PARSEC_CUPY_DISTRIBUTED_FILTER=1``
     (since 2026-11-21, ``experimental/mpi_scf.runner_pool_floor_applies``).
     One sector (the identity of ``PARSEC_CUPY_SINGLE_SECTOR=on``) gets all the devices.  A group of several
@@ -962,6 +966,14 @@ def process_sector_device_groups(
                 f"{reason} {share / 2**20:.1f} MiB of basis per GPU per sector, "
                 f"{'below' if share < floor else 'at least'} PARSEC_CUPY_SECTOR_POOL_MIN_BYTES = {floor / 2**20:g} MiB"
             )
+        if share >= floor:
+            # The pool only where it saves enough of the fullest GPU, or where the disjoint groups do not fit
+            # (PARSEC_CUPY_SECTOR_POOL_MIN_GAIN, Eigensolvers/process_pool.py)
+            from .process_pool import keep_disjoint_groups
+
+            disjoint = _rank_device_groups(tuple(range(count)), costs, devices, pool=False)
+            if keep_disjoint_groups(costs, devices, disjoint, channels=channels, notes=notes):
+                groups = disjoint
     return {int(sector): tuple(int(device) for device in groups[sector]) for sector in range(count)}
 
 
@@ -1993,6 +2005,9 @@ class CuPySymmetrySCFEigensolver:
                     )
                 sector_local_potentials.append(operator.effective_potential)
                 self._sector_timing_stats.append(sector_timing)
+                # The sectors of this process are filtered on threads of several GPUs at once: there
+                # PARSEC_CUPY_FILTER_GRAPHS=auto records the filter graphs (Eigensolvers/filter_graph.py)
+                operator.concurrent_sector_filter = self.scheduler_mode == "multi-gpu"
                 self._operators.append(operator)
                 self._solvers.append(self._new_sector_solver(representation))
         self._sector_local_potentials = tuple(sector_local_potentials)
@@ -4359,10 +4374,15 @@ class CuPySymmetrySCFEigensolver:
             not previous
             and self.mpi_context is None
             and getattr(self, "atomic_start_source", None) is not None
-            and getattr(settings, "initial_method", None) == "chebff"
+            and (
+                getattr(settings, "initial_method", None) == "chebff"
+                or (getattr(settings, "initial_method", None) == "chebdav" and getattr(self, "atomic_chebff", False))
+            )
         ):
             # PARSEC_ATOMIC_START=auto: the starts of all the sectors formed first, their levels checked together
-            # for an open shell (Eigensolvers/atomic_start.py); only before CHEBFF first solves, which read them
+            # for an open shell (Eigensolvers/atomic_start.py); only before CHEBFF first solves, which read them, and
+            # the CHEBDAV first solves that take CHEBFF from the start where it fills them
+            # (PARSEC_DEFAULT_FIRST_SOLVE=auto, CuPyEigvalSolver.solve)
             from .atomic_start import gate_sector_starts
 
             gate_sector_starts(self, counts)

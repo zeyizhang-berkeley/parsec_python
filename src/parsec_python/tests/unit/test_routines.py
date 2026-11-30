@@ -32,11 +32,13 @@ from parsec_python.Input.routines import (
     FILE_KEYWORD_ROUTINES_ENV,
     FILE_KEYWORDS,
     GAMMA_FORCES_FEATURE,
+    OUTSIDE_ATOM_ROUTINES_ENV,
     SYMMETRIC_GRID_FEATURE,
     SYMMETRY_KEYWORD_ROUTINES_ENV,
     SYMMETRY_KEYWORDS,
     bulk_default_features,
     file_keyword_routines_setting,
+    outside_atom_routines_setting,
     routines_report_line,
     symmetry_keyword_routines_setting,
 )
@@ -256,7 +258,7 @@ class FallBackTests(_ParserCase):
         ("a grid of n <= 2M", _bulk().replace("Expansion_Order: 6", "Expansion_Order: 12"), "points"),
         ("Periodic_Local_Potential", _bulk("Periodic_Local_Potential: g_space"), "periodic_local_potential"),
         ("Zero_Average_Vxc", _bulk("Zero_Average_Vxc: .true."), "zero_average_vxc"),
-        ("an atom outside the cell", _bulk(a="-0.4  3.0  3.1"), "outside the cell"),
+        # (an atom outside the cell chooses no routines under PARSEC_OUTSIDE_ATOM_ROUTINES=neutral: OutsideAtomTests)
         ("ARPACK", _bulk("Eigensolver: arpack"), "arpack"),
         ("DIAGLA", _bulk("Eigensolver: diagla"), "diagla"),
         ("Broyden mixing", _bulk("Mixing_Method: broyden"), "broyden"),
@@ -821,6 +823,75 @@ class SymmetryKeywordTests(_ParserCase):
             with mock.patch.dict(os.environ, {SYMMETRY_KEYWORD_ROUTINES_ENV: value}):
                 self.assertEqual(symmetry_keyword_routines_setting(), expected)
         self.assertIn("spin_symmetry_sectors", SYMMETRY_KEYWORDS)
+
+
+class OutsideAtomTests(_ParserCase):
+    """An atom of a bulk cell given outside it chooses no routines (``PARSEC_OUTSIDE_ATOM_ROUTINES=neutral``, the
+    default since 2026-11-29): the parser translates it by lattice vectors into the cell, and the input runs as the
+    one that gives the atom there; ``fortran`` restores the former choice, the Fortran-derived routines."""
+
+    def _positions(self, translation) -> list[list[float]]:
+        return [np.asarray(atom.position, dtype=float).tolist() for atom in translation.problem.atoms]
+
+    def test_an_atom_outside_takes_the_routines_of_its_image_inside(self) -> None:
+        for name, outside, inside in (
+            ("below a face", "-0.4  3.0  3.1", "5.6  3.0  3.1"),
+            ("beyond a face", "2.2  6.0  9.5", "2.2  0.0  3.5"),
+            ("a rounding below the origin", "0.0  -0.001  3.1", "0.0  5.999  3.1"),
+        ):
+            with self.subTest(name):
+                moved = self.parse(_bulk(a=outside))
+                given = self.parse(_bulk(a=inside))
+                self.assertFalse(moved.routines.fortran, moved.routines.reasons)
+                self.assertFalse(moved.problem.grid.fortran_routines)
+                self.assertEqual(repr(moved.problem.grid), repr(given.problem.grid))
+                np.testing.assert_allclose(self._positions(moved), self._positions(given), rtol=0.0, atol=1.0e-14)
+                # the atom inside keeps its coordinates bit for bit
+                self.assertEqual(self._positions(moved)[1], [2.9, 3.1, 2.9])
+                notes = [warning for warning in moved.warnings if "outside the cell" in warning]
+                self.assertTrue(any("translated" in warning for warning in notes))
+                self.assertFalse(any("Fortran-derived routines (as with" in warning for warning in moved.warnings))
+
+    def test_an_oblique_cell_folds_its_fractional_coordinates(self) -> None:
+        moved = self.parse(_bulk(cell=_FCC, a="-1.0  0.5  0.2"))
+        self.assertFalse(moved.routines.fortran, moved.routines.reasons)
+        lattice = moved.problem.periodic_cell.lattice_vectors
+        fraction = np.asarray(moved.problem.atoms[0].position) @ np.linalg.inv(lattice)
+        self.assertTrue(np.all(fraction >= 0.0) and np.all(fraction < 1.0), fraction)
+        # the same atom of the crystal: an integer translation of the input's
+        given = np.asarray([-1.0, 0.5, 0.2]) @ np.linalg.inv(lattice)
+        np.testing.assert_allclose(fraction - given, np.round(fraction - given), rtol=0.0, atol=1.0e-12)
+
+    def test_fortran_restores_the_former_choice(self) -> None:
+        with mock.patch.dict(os.environ, {OUTSIDE_ATOM_ROUTINES_ENV: "fortran"}):
+            translation = self.parse(_bulk(a="-0.4  3.0  3.1"))
+            inside = self.parse(_bulk())
+        self.assertTrue(translation.routines.fortran)
+        self.assertIsNot(translation.routines.requested, True)
+        self.assertIn("outside the cell", "; ".join(translation.routines.reasons))
+        self.assertFalse(inside.routines.fortran)
+
+    def test_coordinates_the_input_keeps_keep_the_former_choice(self) -> None:
+        for value in ("neutral", "fortran"):
+            with self.subTest(value=value), mock.patch.dict(os.environ, {OUTSIDE_ATOM_ROUTINES_ENV: value}):
+                kept = self.parse(_bulk("Recenter_Atoms_In_Aperiodic_Directions: .false.", a="3.0  3.0  6.5"))
+                self.assertTrue(kept.routines.fortran)
+                self.assertIn("outside the cell", "; ".join(kept.routines.reasons))
+                self.assertEqual(kept.problem.atoms[0].position.tolist(), [3.0, 3.0, 6.5])
+
+    def test_a_wrong_value_stops_every_parse(self) -> None:
+        text = (_DATA / "H2_parsec.in").read_text(encoding="utf-8")
+        with mock.patch.dict(os.environ, {OUTSIDE_ATOM_ROUTINES_ENV: "bogus"}):
+            for source in (_bulk(), text):
+                with self.subTest(periodic=source is not text), self.assertRaisesRegex(
+                    Exception, OUTSIDE_ATOM_ROUTINES_ENV
+                ):
+                    self.parse(source)
+
+    def test_the_setting_reads_its_values(self) -> None:
+        for value, expected in (("", "neutral"), ("neutral", "neutral"), (" Fortran ", "fortran")):
+            with mock.patch.dict(os.environ, {OUTSIDE_ATOM_ROUTINES_ENV: value}):
+                self.assertEqual(outside_atom_routines_setting(), expected)
 
 
 class FileKeywordTests(_ParserCase):

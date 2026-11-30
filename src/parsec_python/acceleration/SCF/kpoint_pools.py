@@ -113,6 +113,37 @@ _SPARSE_TASK_BYTES_PER_POINT = 36 * 12
 _CONTEXT_BYTES = 3 << 29  # CUDA context, cuBLAS/cuSOLVER work spaces
 
 
+class RankStatesMismatch(NotImplementedError):
+    """:class:`RankStates` that the pools of a solver cannot take: laid out by pools of another plan or Ritz route, or
+    without a task of this rank (the same decision on every rank)."""
+
+
+class RankStates(dict):
+    """The Ritz states of the tasks of one rank of the MPI k-point pools (its column shares of each task), with the
+    plan of the pools and the Ritz route that laid them out (:meth:`MPIPoolKPointSolver.export_rank_states`).
+
+    A solver of the same job takes them back (:meth:`MPIPoolKPointSolver.import_states`) where its pools are formed
+    alike: the opt-in spin stability tests of the k-point loops under ``--mpi`` (``PARSEC_SPIN_STABILITY_MPI``,
+    :mod:`.kpoint_spin_stability`), whose probes and continuation start from the states of the loop on every rank.  The
+    states of the other ranks stay there.  Truthy on every rank (also one that holds no task), so that every rank
+    imports alike."""
+
+    def __init__(self, states=(), *, plan, route) -> None:
+        super().__init__(states)
+        self.plan = plan
+        self.route = route
+
+    def __bool__(self) -> bool:
+        return True
+
+    def copy(self) -> "RankStates":
+        return RankStates(self, plan=self.plan, route=self.route)
+
+    def empty(self) -> "RankStates":
+        """An empty mapping of the same plan (for copies of the states)."""
+        return RankStates((), plan=self.plan, route=self.route)
+
+
 def _round_width(dimension: int) -> int:
     """Columns per rank in a round of the block route (:meth:`.chebff_columns.ColumnGroup.block_rounds`)."""
     return max(1, exchange_bytes() // (16 * max(int(dimension), 1)))
@@ -752,6 +783,12 @@ class MPIPoolKPointSolver:
         self.group = ColumnGroup(comm, self.xp, sync=sync, mpi=getattr(context, "MPI", None))
         self.route = route
         self.group.route = route
+        pending = getattr(self, "_pending_states", None)
+        if pending is not None:
+            # the states of a solver of the same job, imported before the first solve (import_states): they take the
+            # columns of these pools where the plans agree (the same on every rank: both plans came from the root)
+            self._pending_states = None
+            self._install_rank_states(pending)
 
     # ------------------------------------------------------------------- steps
     def solve(
@@ -1321,11 +1358,41 @@ class MPIPoolKPointSolver:
             "runs without --mpi)"
         )
 
-    def import_states(self, states: dict[int, Any]) -> None:
-        raise NotImplementedError(
-            "the MPI k-point pools start from their own first solve (a hybrid functional's Fock loop runs "
-            "without --mpi)"
+    def export_rank_states(self) -> RankStates:
+        """The Ritz states of the tasks of this rank (its column shares) with the plan of the pools (:class:`RankStates`);
+        the solver keeps them.  Collective in no way: every rank exports its own."""
+        if self.plan is None:
+            raise NotImplementedError("the MPI k-point pools hold no Ritz states before their first solve")
+        return RankStates(
+            {task: self.states[task] for task in self.tasks if task in self.states}, plan=self.plan, route=self.route
         )
+
+    def import_states(self, states: dict[int, Any]) -> None:
+        """Take the :class:`RankStates` of a solver of the same job (another mapping is refused, as before): at once
+        where the pools are formed, else at their forming in the first solve; the plans must agree."""
+        if not isinstance(states, RankStates):
+            raise NotImplementedError(
+                "the MPI k-point pools start from their own first solve (a hybrid functional's Fock loop runs "
+                "without --mpi)"
+            )
+        if self.plan is None:
+            self._pending_states = states
+            return
+        self._install_rank_states(states)
+
+    def _install_rank_states(self, states: RankStates) -> None:
+        """The states of ``states`` as those of the tasks of this rank (the same decision on every rank: the plans of
+        both solvers came from the root)."""
+        if states.plan != self.plan or states.route != self.route:
+            raise RankStatesMismatch(
+                "the Ritz states of the MPI k-point pools were laid out by pools of another plan or Ritz route "
+                f"({states.plan.pools} pool(s), {states.route} route, against {self.plan.pools}, {self.route})"
+            )
+        missing = [task for task in self.tasks if task not in states]
+        if missing:
+            raise RankStatesMismatch(f"the imported Ritz states of the MPI k-point pools lack the tasks {missing}")
+        self.states = {task: states[task] for task in self.tasks}
+        self._kept = None
 
     def stats(self) -> dict[str, float]:
         """Eigensolver counters and seconds of this rank and its pool's exchanges; the plan."""
@@ -1363,6 +1430,7 @@ class MPIPoolKPointSolver:
 
     def close(self) -> None:
         self.states.clear()
+        self._pending_states = None
         comm, self._pool_comm = self._pool_comm, None
         free = getattr(comm, "Free", None)
         if free is not None:
@@ -1399,6 +1467,8 @@ __all__ = [
     "MPIPoolKPointSolver",
     "POOLS_ENV",
     "PoolPlan",
+    "RankStates",
+    "RankStatesMismatch",
     "assignment_mode",
     "plan_pools",
     "plan_pools_by_size",
