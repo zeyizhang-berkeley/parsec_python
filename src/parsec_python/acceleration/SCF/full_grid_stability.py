@@ -33,6 +33,10 @@ unstable where the loop stalls (fcc Ni4 at 1000 K 1.67, rock-salt CoO8 and FeO8 
 continuation from it stalls too, and the Fe atom's last iterate is stable (0.96; A100, 2026-11-28, criteria 2e-4 and
 1e-6: no lower converged state in six such loops, 11 to 70 s more each).
 
+With LDA+U (``PARSEC_SPIN_STABILITY_LDAU=auto``, :mod:`.sector_stability`) the occupation matrices of both channels
+join the input of the steps and count among the perturbations, and an unstable state is followed with them.  The
+collinear spin k-point loops take this test as well (:mod:`.kpoint_spin_stability`, ``PARSEC_SPIN_STABILITY_KPOINTS``).
+
 ``off`` (the default): no test, bit for bit as before.  The driver side is :func:`tested_full_grid_result`, called by
 ``acceleration.driver.run_scf`` (a spin run without the sectors) and by ``_SpinSectorFallback.run`` (the full grid that
 a guard of the sectors sent the run to).
@@ -66,18 +70,28 @@ def spin_full_grid_stability_setting() -> str:
     text = os.environ.get(SWITCH, DEFAULT).strip().lower() or DEFAULT
     if text not in _SETTINGS:
         raise ValueError(f"{SWITCH} must be auto or off, not {text!r}")
+    # (PARSEC_SPIN_STABILITY_LDAU and PARSEC_SPIN_STABILITY_KPOINTS: whether the tests take LDA+U runs and the k-point
+    # loops, read with it)
+    from .kpoint_spin_stability import spin_stability_kpoints_setting
+    from .sector_stability import spin_stability_ldau_setting
+
+    spin_stability_ldau_setting()
+    spin_stability_kpoints_setting()
     return text
 
 
 class FullSpace:
     """Every perturbation of the two channel potentials (the layout of :class:`.sector_stability.OrbitSymmetry`, one
-    array of both channels): the centre is the state itself and the whole response counts."""
+    array of both channels): the centre is the state itself and the whole response counts.  With LDA+U the
+    occupation matrices of both channels follow the potentials in the same array, and count as well (``orbit``: the
+    space of the potentials, this one)."""
 
     def __init__(self, size: int, channels: int = 2) -> None:
         self.size = int(size)
         self.channels = int(channels)
         self.orbits = self.size
         self.generators = 0
+        self.orbit = self
 
     def symmetric(self, combined: np.ndarray) -> np.ndarray:
         return np.array(combined, dtype=np.float64, copy=True).reshape(-1)
@@ -101,17 +115,20 @@ def _world_size() -> int:
 def refusal(system, warm_start) -> str | None:
     """Why the converged state of this full-grid run is not tested under ``auto``, ``None`` where it is: the first
     structure of a collinear spin run of a semilocal functional with Fermi-Dirac occupations on the CuPy backend of one
-    process (no MPI ranks), with the CHEBFF or CHEBDAV eigensolver, without LDA+U, TS, a hybrid, a meta-GGA or the
-    route of ``PARSEC_SPIN_FLIP_SYMMETRY=auto``."""
+    process (no MPI ranks), with the CHEBFF or CHEBDAV eigensolver, without TS, a hybrid, a meta-GGA or the route of
+    ``PARSEC_SPIN_FLIP_SYMMETRY=auto``; with LDA+U where the device Hamiltonians hold its term, under
+    ``PARSEC_SPIN_STABILITY_LDAU=auto`` (the default; ``off`` declines LDA+U, as before)."""
 
     if warm_start is not None:
         return "a later structure of the run, or a run that continues another"
     if _world_size() > 1:
         return "the ranks of an MPI run"
+    from .sector_stability import spin_stability_ldau_setting
     from .spin_flip import spin_flip_from_start
 
     reference = getattr(system, "reference", system)
     scf = reference.input.scf
+    hubbard = getattr(system, "hubbard_device", None) is not None or getattr(reference, "hubbard", None) is not None
     for flag, text in (
         (not getattr(scf, "spin_polarized", False), "a run without spin polarization"),
         (scf.is_hybrid, "a hybrid functional"),
@@ -120,10 +137,8 @@ def refusal(system, warm_start) -> str | None:
         (getattr(scf, "van_der_waals", False), "Van_Der_Waals"),
         (getattr(system, "exchange_device", None) is not None, "an exact-exchange operator"),
         (getattr(system, "meta_gga_device", None) is not None, "a meta-GGA"),
-        (
-            getattr(system, "hubbard_device", None) is not None or getattr(reference, "hubbard", None) is not None,
-            "LDA+U",
-        ),
+        (hubbard and spin_stability_ldau_setting() != "auto", "LDA+U"),
+        (hubbard and getattr(system, "hubbard_device", None) is None, "LDA+U without the term on the devices"),
         (getattr(system, "scalar_field_adapter", None) is not None, "a loop in symmetry sectors"),
         (spin_flip_from_start(system), "the route of PARSEC_SPIN_FLIP_SYMMETRY=auto"),
     ):
@@ -374,6 +389,23 @@ def tested_full_grid_result(system, run, result, *, callback=None, warm_start=No
     reference = getattr(system, "reference", system)
     temperature = float(reference.input.scf.fermi_temperature_kelvin)
     free_kept = stab.spin_free_energy(result.energies.total, [channel.occupations for channel in channels], temperature)
+    grid, atoms = reference.grid, tuple(reference.atoms)
+    lattice = getattr(getattr(reference.input, "periodic_cell", None), "lattice_vectors", None)
+    space = FullSpace(grid.size)
+    hubbard_centre = None
+    hubbard_atoms = None
+    projectors = getattr(system, "hubbard", None)
+    if projectors is not None:
+        # LDA+U (PARSEC_SPIN_STABILITY_LDAU=auto): the occupation matrices of the input of the last iteration join the
+        # input of the steps
+        terms = getattr(result, "hubbard", None)
+        if terms is None:
+            _say(callback, "the state was not tested", f"{why}; the occupation matrices of the loop are not in its "
+                 "result", "spin_full_grid_stable")
+            return result
+        hubbard_centre = np.asarray(terms.occupations, dtype=np.float64)
+        hubbard_atoms = tuple(int(atom) for atom in projectors.atom_indices)
+
     orbitals = []
     for channel in channels:
         found = channel.wavefunctions
@@ -388,8 +420,6 @@ def tested_full_grid_result(system, run, result, *, callback=None, warm_start=No
         snapshot = _StateSnapshot(system, result)
     except (AttributeError, TypeError, ValueError, MemoryError):
         return result
-    grid, atoms = reference.grid, tuple(reference.atoms)
-    lattice = getattr(getattr(reference.input, "periodic_cell", None), "lattice_vectors", None)
 
     def labels():
         partition = stab.nearest_atoms(grid.coordinates, [atom.position for atom in atoms], lattice)
@@ -404,13 +434,15 @@ def tested_full_grid_result(system, run, result, *, callback=None, warm_start=No
         step = stab.FullGridSpinStep(system, _number_of_states(system), result.hartree_potential)
         outcome = stab.test_sector_state(
             step,
-            FullSpace(grid.size),
+            space,
             [channel.input_effective_potential for channel in channels],
             [channel.density for channel in channels],
             orbitals,
             [channel.eigenvalues for channel in channels],
             float(result.fermi_level),
             labels,
+            hubbard=hubbard_centre,
+            within=False,
         )
     except (NotImplementedError, MemoryError) as error:
         del orbitals
@@ -447,10 +479,11 @@ def tested_full_grid_result(system, run, result, *, callback=None, warm_start=No
         return finish(f"the state of the loop is kept untested: the levels of one step at its input differ from its "
                       f"own by {report.centre_deviation:.2e} Ry")
     soft = False
-    if not report.unstable and report.largest >= SOFT and report.vector is not None:
+    if (not report.unstable and report.largest >= SOFT and report.vector is not None
+            and stab.hubbard_line_search(projectors)):
         # a soft mode of a stable state: its flip patterns as candidate starts (a lower state in another basin)
         try:
-            found = soft_mode_candidates(step, report, labels)
+            found = soft_mode_candidates(step, report, labels, hubbard_atoms)
         except MemoryError:
             # (the candidates do not fit: the state is kept as a stable one)
             found = None
@@ -463,8 +496,11 @@ def tested_full_grid_result(system, run, result, *, callback=None, warm_start=No
             summary.append(_pattern_text(line))
             values.update(spin_full_grid_pattern_gain=float(line.gain), spin_full_grid_pattern_seconds=float(line.seconds))
             if line.pays:
-                start = np.asarray(line.start, dtype=np.float64).reshape(2, -1)
-                outcome.start = (start[0].copy(), start[1].copy())
+                start = np.asarray(line.start, dtype=np.float64).reshape(-1)
+                points = grid.size
+                outcome.start = (start[:points].copy(), start[points:2 * points].copy())
+                if hubbard_atoms is not None:
+                    outcome.hubbard_start = start[2 * points:].reshape(2, -1, 5, 5).copy()
                 outcome.states = states
     if not report.unstable and not outcome.continues:
         text = "the state of the loop is stable against every perturbation of the channel potentials"
@@ -474,6 +510,11 @@ def tested_full_grid_result(system, run, result, *, callback=None, warm_start=No
         if soft:
             text += (f"; no flip pattern of its soft modes lies {line.tolerance:g} Ry below it")
         return finish(text)
+    if not outcome.continues and line is None:
+        # (a J of LDA+U: no line search)
+        return finish(f"the state of the loop is kept although it is unstable (largest eigenvalue {report.largest:.4f}):"
+                      " with a J of LDA+U the test makes no line search (the energy of the term is not the integral of "
+                      "its potential matrices)")
     if not outcome.continues:
         return finish(
             f"the state of the loop is kept: its free energy goes down by less than {line.tolerance:g} Ry along the "
@@ -515,9 +556,11 @@ def tested_full_grid_result(system, run, result, *, callback=None, warm_start=No
         input_potential=outcome.start,
         hartree_potential=np.asarray(result.hartree_potential, dtype=np.float64),
         eigensolver_state=held,
+        # (LDA+U: the occupation matrices of that point, the input of the first iteration)
+        hubbard_occupations=outcome.hubbard_start,
     )
     del held
-    outcome.states = outcome.start = None
+    outcome.states = outcome.start = outcome.hubbard_start = None
     step = None
     continued = None
     stopped = False
@@ -564,8 +607,10 @@ def tested_full_grid_result(system, run, result, *, callback=None, warm_start=No
     return finish(reason, route="spin_full_grid_continued", continued_loop=True)
 
 
-def soft_mode_candidates(step, report, labels):
-    """The flip patterns (:func:`.sector_stability.flip_pattern`) of the top Ritz vectors of a stable state whose
+def soft_mode_candidates(step, report, labels, hubbard_atoms=None):
+    """The flip patterns (:func:`.sector_stability.combined_flip_pattern`; with LDA+U, ``hubbard_atoms`` the atoms of
+    the LDA+U atoms, the occupation matrices of the two channels exchanged on the atoms turned over) of the top Ritz
+    vectors of a stable state whose
     largest eigenvalue lies from :data:`SOFT` to the bound: a soft mode that moves two groups of atoms against each
     other points to a state of another basin, the moments of one group turned over.  ``(line, states)``: a
     ``LineReport`` of the free energy of one SCF step at the state (the reference) and at the lowest pattern after
@@ -579,8 +624,9 @@ def soft_mode_candidates(step, report, labels):
         return None
     partition, atoms = labels()
     patterns = []
+    points = int(step.points)
     for candidate in (report.vector, *report.others):
-        found = stab.flip_pattern(report.centre, candidate, partition, atoms)
+        found = stab.combined_flip_pattern(report.centre, candidate, partition, atoms, points, hubbard_atoms)
         if found is not None and not any(np.array_equal(found[1], other[1]) for other in patterns):
             patterns.append(found)
     if not patterns:

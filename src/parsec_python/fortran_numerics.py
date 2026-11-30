@@ -16,7 +16,11 @@ state).  ``on`` gives every one of them the value of
 PARSEC 1.5 at once (:data:`FORTRAN_NUMERICS_VALUES`, and for a cluster or slab whose input gives its
 domain the defaults ``Hartree_Boundary_Tolerance: off`` and ``Hartree_Atomic_Tail: off`` of
 :func:`fortran_boundary_defaults`).  A switch set in the environment, or a keyword in the input, wins over the
-umbrella.  ``off`` (the default) leaves every default as it is.
+umbrella.  ``off`` (the default) leaves every default as it is.  One entry is not PARSEC 1.5's value:
+``PARSEC_APPROACH_CRITERION=off`` (also the default), the residual of 100 times the criterion below which the
+later-SCF degree is lowered, because the Fortran reference outputs of the examples come from PARSEC 1.4_DEV, which
+lowers it there (its headers print the "convergence indicator" at 100 times the criterion); PARSEC 1.5's own 2 times
+is the opt-in value ``fortran``.
 
 The switches of a setting read their value through :func:`switch_value`, so the umbrella reaches every route that
 reads them (both command lines, the MPI runners, every rank alike).  An unknown value is refused when the input is
@@ -66,6 +70,10 @@ FORTRAN_NUMERICS_VALUES = {
     # umbrella keeps PARSEC's rule where another default changes; SCF/filter_degree.py, filter_degree_stall_setting,
     # which reads it through switch_value)
     "PARSEC_FILTER_DEGREE_STALL": "off",
+    # the residual below which a loop lowers that degree: 100 x the criterion (also the default), as PARSEC 1.4_DEV,
+    # whose outputs are the Fortran references of the examples (PARSEC 1.5's own 2 x is the value fortran;
+    # SCF/filter_degree.py, approach_criterion_setting, which reads it through switch_value)
+    "PARSEC_APPROACH_CRITERION": "off",
     # the cubic spline of a local potential out to rs(ns-1), as ionpot.f90 evaluates a species with Cubic_Spline
     # (Pseudopotential/potre.py, spline_coulomb_tail_setting, which reads it through switch_value); a species without
     # Cubic_Spline takes linear tables under the umbrella anyway (PARSEC_CUBIC_SPLINE_DEFAULT above)
@@ -91,6 +99,12 @@ FORTRAN_NUMERICS_VALUES = {
     # the larger of the per-channel residual norms (getsre.f90, parsec.F90:1958-1964) in the spin loops that test one
     # norm of the joined channels (SCF/spin_residual.py, spin_sre_test_setting, which reads it through switch_value)
     "PARSEC_SPIN_SRE_TEST": "max",
+    # the Anderson-mixed vtau of a meta-GGA as it is, without a floor (SCF/meta_gga.py, meta_gga_vtau_floor, which
+    # reads it through switch_value)
+    "PARSEC_META_GGA_VTAU_FLOOR": "off",
+    # tau as the orbitals give it to the functionals of z = tau_W/tau, without the smooth floor
+    # (V_xc/tau_regularization.py, tau_regularization, which reads it through switch_value)
+    "PARSEC_META_GGA_TAU_REGULARIZATION": "off",
 }
 
 

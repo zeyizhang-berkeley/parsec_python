@@ -424,8 +424,17 @@ def _cuda_device() -> bool:
 @unittest.skipUnless(_cuda_device(), "needs a CUDA device")
 class DevicePoolTests(unittest.TestCase):
     def test_free_blocks_of_the_pool_count_as_free_and_go_back(self) -> None:
+        import gc
+
         import cupy as cp
 
+        # The release collects garbage first (gc.collect): device arrays that the tests before left in reference
+        # cycles return to the pool there, and where a live array shares their block that part stays in the pool,
+        # above the residual measured before it.  So the test collects before it measures, and no automatic
+        # collection runs between the measurement and the release.
+        gc.collect()
+        gc.disable()
+        self.addCleanup(gc.enable)
         with mock.patch.dict(os.environ, {"PARSEC_KPOINT_BACKEND": "cupy", "PARSEC_CUPY_DEVICES": "0"}):
             with cp.cuda.Device(0):
                 pool = cp.get_default_memory_pool()

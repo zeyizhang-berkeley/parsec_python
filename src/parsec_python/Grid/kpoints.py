@@ -1321,8 +1321,12 @@ def hybrid_kpoint_wedge_setting() -> str:
     wavefunctions the same way; :class:`parsec_python.V_xc.bloch_exchange.MeshStars`).
 
     * ``on`` (default, since 2026-11-23): the wedge always, its semilocal start too, metals included: the members of
-      every star of the mesh are filled alike (within the little group of a k-point the wedge's own Fock loop can
-      still break: fcc Au 3x3x3 and 6x6x6 at 1000 K became unstable at outer iterations 13 and 8).  The lower state
+      every star of the mesh are filled alike, and the exchange takes the density matrix of each k-point averaged over
+      the operations its images need (``PARSEC_HYBRID_WEDGE_LEVELS=auto``, :mod:`parsec_python.SCF.wedge_levels`;
+      under ``off`` the wedge's own Fock loop can break such an operation into a state that no density matrix of the
+      mesh has: fcc Au 3x3x3
+      and 6x6x6 at 1000 K became unstable at outer iterations 13 and 8, fcc Mg4 2x2x2 ended 7.8 mRy below the
+      symmetric state that the pairs keep).  The lower state
       that the time-reversal pairs of a metal reach at a small smearing is an artefact of the finite mesh: exact
       exchange favours integer occupations of a level that is partly filled at the Fermi level at a set of equivalent
       k-points (the exchange of a state at one k-point with itself, ``f^2 w_k^2`` times the kernel's element at
@@ -1536,8 +1540,9 @@ def unshifted_mesh_setting() -> str:
 
     ``fortran`` (default, since 2026-11-18): PARSEC 1.5's, the Gamma-centred grid ``k = (i-1)/n`` reduced exactly
     as a zero ``Monkhorst_Pack_Shift`` is, without choosing the Fortran-derived routines as the block does.  On the
-    Fortran-derived routines that is ``irrbz``'s wedge (the space group, and time reversal unless non-collinear).  On
-    the default routines a single point, forces or a relaxation of scalar orbitals and of non-magnetic spin-orbit
+    Fortran-derived routines that is ``irrbz``'s wedge (the space group, and time reversal unless non-collinear),
+    except the exact wedge of an oblique cell of :func:`fortran_mesh_wedge_setting`.  On the default routines a single
+    point, forces or a relaxation of scalar orbitals and of non-magnetic spin-orbit
     coupling (``PARSEC_SOC_KPOINT_WEDGE``) take the irreducible wedge of the operations that map the grid and the mesh
     onto themselves and keep the grid's finite-difference operators (:func:`stencil_preserving_operations`;
     ``PARSEC_SCALAR_KPOINT_WEDGE``), with time reversal, the density symmetrized (``Symmetrize_Charge_Density``
@@ -1717,8 +1722,8 @@ def kpoint_fold_setting() -> str:
     The finite-difference Bloch operator of the u gauge is not invariant under ``k -> k + G``, so the choice changes
     the energy of an oblique cell at the order of the discretization.  The Fortran-derived routines keep the folded
     points under both values (PARSEC 1.5's ``irrbz`` keeps them in ``[0, 1)``), except a mesh with a free level below
-    zero on routines the input did not request (:func:`kpoint_mesh_guard_setting`).  Any other value is refused before
-    the SCF."""
+    zero on routines the input did not request (:func:`kpoint_mesh_guard_setting`) and the mesh of an oblique cell of
+    :func:`fortran_mesh_wedge_setting`.  Any other value is refused before the SCF."""
 
     import os
 
@@ -1849,6 +1854,46 @@ def kpoint_guard_wedge_setting() -> str:
     value = os.environ.get(KPOINT_GUARD_WEDGE_ENV, "auto").strip().lower() or "auto"
     if value not in ("auto", "crystal"):
         raise ValueError(f"{KPOINT_GUARD_WEDGE_ENV} must be auto or crystal, got {value!r}")
+    return value
+
+
+FORTRAN_MESH_WEDGE_ENV = "PARSEC_FORTRAN_MESH_WEDGE"
+
+
+def fortran_mesh_wedge_setting() -> str:
+    """``PARSEC_FORTRAN_MESH_WEDGE``: the wedge of a Monkhorst-Pack mesh of a bulk cell with an oblique reciprocal
+    lattice on the Fortran-derived routines, for scalar and collinear-spin orbitals without a hybrid functional, where
+    no free level is below zero (that mesh follows :func:`kpoint_mesh_guard_setting`).
+
+    PARSEC 1.5's ``irrbz`` reduces the mesh by every operation of the space group and keeps the representatives folded
+    along the reciprocal vectors.  On Fortran's general grid of an oblique cell an operation that turns a grid axis
+    onto another direction changes the finite-difference operators, and the finite-difference Bloch operator is not
+    invariant under ``k -> k + G``, so that wedge is not the energy of the same mesh without symmetry (A100, primitive
+    bcc Fe 4x4x4 with spin at 0.3 bohr and order 12: 2.1e-3 Ry from the whole mesh at its shortest images, 8.9e-4 Ry
+    from it at the folded images, 5.3e-5 Ry at 0.2 bohr).  The exact wedge costs points: its group is a quarter of a
+    cubic one and a third of the hexagonal one, so the ratio of k-points grows towards 4 and 3 with the mesh (8x8x8:
+    2.4 to 2.5 times the k-points, 1.7 to 1.8 times the time).
+
+    * ``auto`` (default): on Fortran-derived routines that the input did not request (a shifted mesh, a space group
+      that sets the grid, a weighted list's routines), the mesh runs at the shortest representatives of its wedge, the
+      images of a point of the zone boundary with equal shares, reduced by the operations that keep the grid's
+      finite-difference operators (:func:`stencil_preserving_operations`) and time reversal, the density averaged over
+      them, the forces over the whole space group under ``PARSEC_KPOINT_FORCE_GROUP=crystal``: as the guard of
+      :func:`kpoint_mesh_guard_setting` and the default routines take a mesh, whose wedge then gives the energy of the
+      whole mesh at its shortest images on the same grid.  A mesh whose points do not change keeps every bit.
+      ``Use_Fortran_Routines: .true.`` keeps PARSEC 1.5's wedge, with a note.
+    * ``all``: the same under ``Use_Fortran_Routines: .true.`` too.
+    * ``off``: PARSEC 1.5's wedge on every Fortran-derived route, as before.
+
+    The value is read through :func:`parsec_python.fortran_numerics.switch_value`; ``PARSEC_FORTRAN_NUMERICS`` does not
+    list it, as the other k-point guards: it acts only on routines the run chose itself, and ``Use_Fortran_Routines:
+    .true.`` keeps PARSEC 1.5's wedge.  Any other value is refused before the SCF."""
+
+    from ..fortran_numerics import switch_value
+
+    value = switch_value(FORTRAN_MESH_WEDGE_ENV, "auto") or "auto"
+    if value not in ("auto", "all", "off"):
+        raise ValueError(f"{FORTRAN_MESH_WEDGE_ENV} must be auto, all or off, got {value!r}")
     return value
 
 
@@ -2239,6 +2284,7 @@ __all__ = [
     "kpoint_list_fold_setting",
     "kpoint_mesh_guard_setting",
     "kpoint_guard_wedge_setting",
+    "fortran_mesh_wedge_setting",
     "kpoint_orthogonal_list_fold_setting",
     "lowest_free_levels",
     "negation_closed_written",

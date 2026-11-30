@@ -614,6 +614,12 @@ class ScipyFractionalTests(unittest.TestCase):
     parsec.out."""
 
     def test_a_fractional_up_level_solves_both_channels(self) -> None:
+        # The flip loop of the full grid of the CPU backend (PARSEC_CPU_SECTORS=off): in its sectors the spin guard
+        # leaves them for the full grid at the start Hamiltonian first (a partly filled multiplet; the energy of off
+        # bit for bit), which adds the NOTEs of that fallback.
+        sectors_off = mock.patch.dict(os.environ, {"PARSEC_CPU_SECTORS": "off"})
+        sectors_off.start()
+        self.addCleanup(sectors_off.stop)
         from parsec_python.Input import parse_parsec_input
         from parsec_python.SCF.spin_polarized import SPIN_FLIP_OCCUPATION_TOLERANCE
         from parsec_python.acceleration import driver

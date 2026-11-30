@@ -578,9 +578,11 @@ class CuPyChebDavRealCudaTests(unittest.TestCase):
             problem,
             eigensolver=replace(problem.eigensolver, method="chebdav"),
         )
-        expected = run_scf(prepare_single_point(problem, backend="scipy"))
         # This test targets the full-grid CuPy CHEBDAV adapter itself.  The
-        # representation-sector wrapper has separate integration coverage.
+        # representation-sector wrapper has separate integration coverage
+        # (the reference too keeps the full grid: the CPU backends take the
+        # sectors under PARSEC_CPU_SECTORS=auto).
+        expected = run_scf(prepare_single_point(problem, backend="scipy", symmetry="off"))
         actual_system = prepare_single_point(
             problem, backend="cupy", symmetry="off"
         )

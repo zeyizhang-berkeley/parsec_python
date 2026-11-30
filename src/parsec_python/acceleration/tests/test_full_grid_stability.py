@@ -99,7 +99,14 @@ class DecisionTests(unittest.TestCase):
     def test_refusals(self) -> None:
         self.assertIsNone(fgs.refusal(_system([0.3]), None))
         self.assertIn("later structure", fgs.refusal(_system([0.3]), object()))
-        self.assertEqual(fgs.refusal(_system([0.3], hubbard=object()), None), "LDA+U")
+        # LDA+U: taken where the device Hamiltonians hold the term (PARSEC_SPIN_STABILITY_LDAU=auto, the default);
+        # off declines it as before
+        self.assertEqual(fgs.refusal(_system([0.3], hubbard=object()), None), "LDA+U without the term on the devices")
+        with_device = _system([0.3], hubbard=object())
+        with_device.hubbard_device = object()
+        self.assertIsNone(fgs.refusal(with_device, None))
+        with mock.patch.dict(os.environ, {"PARSEC_SPIN_STABILITY_LDAU": "off"}):
+            self.assertEqual(fgs.refusal(with_device, None), "LDA+U")
         self.assertIn("sectors", fgs.refusal(_system([0.3], adapter=object()), None))
         self.assertIn("CuPy", fgs.refusal(_system([0.3], selected="numpy"), None))
         self.assertIn("Eigensolver", fgs.refusal(_system([0.3], method="lanczos"), None))

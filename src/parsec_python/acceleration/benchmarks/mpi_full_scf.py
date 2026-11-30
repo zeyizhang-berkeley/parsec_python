@@ -1097,8 +1097,10 @@ def _periodic_solver_symmetry(translation, requested, symmetry, *, supercell: bo
     if requested == 'on' and leaves is not None:
         raise ValueError(f'--symmetry on cannot be used here: {_periodic_run_name(translation)} of a periodic cell '
                          f'takes one sector of the identity ({leaves})')
+    # (an explicit --symmetry auto is the default it names, also with Ignore_Symmetry, which the option overrides, as
+    # on the command line; until 2026-11-28 it kept a cell of the default routines in one sector of the identity)
     if leaves is None and not translation.problem.point_charges and (
-            requested == 'on' or (requested is None and not translation.ignore_symmetry)):
+            requested in ('on', 'auto') or (requested is None and not translation.ignore_symmetry)):
         return requested or 'auto'
     return 'off' if leaves is not None else symmetry
 
@@ -1846,10 +1848,12 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
     from parsec_python.Occupations.fermi_dirac import fermi_gap_root_setting
 
     fermi_gap_root_setting()
-    # PARSEC_FILTER_DEGREE_STALL (SCF/filter_degree.py) likewise: every rank restores the degree alike.
-    from parsec_python.SCF.filter_degree import filter_degree_stall_setting
+    # PARSEC_FILTER_DEGREE_STALL and PARSEC_APPROACH_CRITERION (SCF/filter_degree.py) likewise: every rank
+    # lowers and restores the degree alike.
+    from parsec_python.SCF.filter_degree import approach_criterion_setting, filter_degree_stall_setting
 
     filter_degree_stall_setting()
+    approach_criterion_setting()
     # The mixer switches (Mixer/schemes.py) likewise: every rank mixes alike.
     from parsec_python.Mixer.schemes import validate_mixer_switches
 

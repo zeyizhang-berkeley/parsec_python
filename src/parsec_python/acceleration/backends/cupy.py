@@ -204,6 +204,12 @@ class CuPyTimingStats:
     atomic_start_host_seconds: float = 0.0
     atomic_start_columns: int = 0
     atomic_start_solves: int = 0
+    # the first solves whose start the safety check refused (chebff.atomic_fallback: the random start instead)
+    atomic_start_fallbacks: int = 0
+    # the growths of a first solve from the start that took neither its start nor the vectors kept for it (random)
+    atomic_start_growth_random: int = 0
+    # the first solves whose start filled only the leading columns of the basis (random columns for the rest)
+    atomic_start_partial: int = 0
     # why PARSEC_ATOMIC_START=auto kept the random start of an open shell (empty: it did not; not a counter, so
     # outside as_dict and the sums of the sectors)
     _atomic_start_refusal: str = ""

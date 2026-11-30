@@ -39,6 +39,10 @@ not hold (a diffuse state beside a hydrogen-terminated surface, a state in the v
 the start.  The Ritz values set the first filter window of CHEBFF (the bound update of a cycle,
 ``chebff._updated_filter_bounds``, applied to them), and the first solve runs :func:`atomic_first_cycles` cycles,
 one more of the input's while the Ritz values still move (:func:`atomic_values_moving`: a poor set of functions).
+A sector that grows in the spectral bracket of its first solve (more of the lowest levels than the states it was
+given) takes the start again for its larger count: the growth is part of the first solve.  A first solve whose start
+:func:`atomic_start_worse` finds clearly worse than a start can be runs again from the random vectors of ``off``,
+bit for bit.
 
 What it changes: the path of the first solve, hence the vectors and levels of the first SCF iteration and the path
 of the loop; the converged state is the fixed point of the same equations (within the SCF criterion).  ``off`` (and
@@ -234,6 +238,71 @@ def atomic_values_moving(previous: np.ndarray | None, current: np.ndarray) -> bo
     spread = float(current[lower - 1] - current[0])
     change = float(np.max(np.abs(current[:lower] - previous[:lower])))
     return change > MOVING_SHARE * max(spread, 1.0e-12)
+
+
+#: A first solve from the atomic start goes back to the random start where the lowest Ritz value of the start lies
+#: more than this share of the spread of its Ritz values (at least :data:`WORSE_SPREAD_FLOOR`) above the lowest value
+#: of the short Lanczos run of the solve (an upper bound of the lowest level, from a random vector), or where its
+#: cycles raised the mean of the lower three quarters of those values by more than this share
+#: (:func:`atomic_start_worse`).  A guard against gross failures: a start that misses the lowest level by a large
+#: part of its spread, or cycles that move it away from the levels.
+WORSE_SHARE = 0.25
+#: The smallest spread (Ry) of :func:`atomic_start_worse`: a start of one or two values, or of a degenerate group,
+#: is not refused for a rise of round-off size.
+WORSE_SPREAD_FLOOR = 1.0e-2
+
+
+class AtomicStartWorse(RuntimeError):
+    """A first solve from the atomic start that is clearly worse than a start can be (:func:`atomic_start_worse`):
+    the solver starts again from the random vectors of ``PARSEC_ATOMIC_START=off``, bit for bit."""
+
+
+def _lower_spread(values: np.ndarray) -> tuple[int, float]:
+    """The lower three quarters of ``values`` (ascending) and their scale: the spread of all of them, at least
+    :data:`WORSE_SPREAD_FLOOR`."""
+
+    lower = max(1, (3 * values.size) // 4)
+    return lower, max(float(values[-1] - values[0]), WORSE_SPREAD_FLOOR)
+
+
+def atomic_start_worse(
+    start_values,
+    lanczos_lowest: float,
+    lower_bound: float,
+    upper_bound: float,
+    values=None,
+) -> str | None:
+    """Why a first solve from the atomic start is clearly worse than a start can be, or ``None``.
+
+    ``start_values``: the Ritz values of the start (ascending); ``lanczos_lowest``: the lowest Ritz value of the short
+    Lanczos run of the solve; ``lower_bound`` and ``upper_bound``: the filter window; ``values``: the Ritz values after
+    the cycles (``None`` before the first).  Every Ritz value bounds its level from above, so a start whose lowest value
+    lies more than :data:`WORSE_SHARE` of the spread of its values (at least :data:`WORSE_SPREAD_FLOOR`) above the
+    Lanczos value lacks the lowest level by at least that much, and cycles that raise the mean of the lower three
+    quarters by more than that share moved the basis away from the levels it is to hold.  A value or a window that is
+    not finite, or a crossed window, is refused as well.  A guard against gross failures only: the short Lanczos run
+    lies well above the lowest level of a large sector (k05 sectors: -0.85 against -2.25 Ry), so a start that misses
+    a level by less than that passes.
+    """
+
+    start = np.asarray(start_values, dtype=np.float64).ravel()
+    if start.size == 0 or not np.all(np.isfinite(start)):
+        return "Ritz values of the start that are not finite"
+    if not (np.isfinite(lower_bound) and np.isfinite(upper_bound) and lower_bound < upper_bound):
+        return "a filter window that is not finite or crossed"
+    lower, spread = _lower_spread(start)
+    if values is None:
+        if np.isfinite(lanczos_lowest) and float(start[0]) > float(lanczos_lowest) + WORSE_SHARE * spread:
+            return (f"its lowest Ritz value {float(start[0]):.6g} Ry lies above the lowest Lanczos value "
+                    f"{float(lanczos_lowest):.6g} Ry of a random vector")
+        return None
+    values = np.asarray(values, dtype=np.float64).ravel()
+    if values.size < lower or not np.all(np.isfinite(values)):
+        return "Ritz values of the cycles that are not finite"
+    rise = float(np.mean(values[:lower]) - np.mean(start[:lower]))
+    if rise > WORSE_SHARE * spread:
+        return f"its cycles raised the mean of the lower Ritz values by {rise:.6g} Ry"
+    return None
 
 
 def atomic_first_cycles(input_cycles: int, filled: bool) -> int:
@@ -659,6 +728,10 @@ __all__ = [
     "ATOMIC_START_SWITCH",
     "AtomicOrbitals",
     "AtomicStart",
+    "AtomicStartWorse",
+    "WORSE_SHARE",
+    "WORSE_SPREAD_FLOOR",
+    "atomic_start_worse",
     "OVERLAP_CUTOFF",
     "RANDOM_SHARE",
     "TAIL_NORM",

@@ -2439,8 +2439,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     from parsec_python.SCF.fock_stability import dexx_floor_setting, spin_stability_setting
     # PARSEC_FERMI_GAP_ROOT: the Fermi level of a gap (Occupations/fermi_dirac.py)
     from parsec_python.Occupations.fermi_dirac import fermi_gap_root_setting
-    # PARSEC_FILTER_DEGREE_STALL: the starting later-SCF degree back where a loop stalls (SCF/filter_degree.py)
-    from parsec_python.SCF.filter_degree import filter_degree_stall_setting
+    # PARSEC_FILTER_DEGREE_STALL: the starting later-SCF degree back where a loop stalls (SCF/filter_degree.py),
+    # PARSEC_APPROACH_CRITERION: the residual below which a loop lowers that degree (the same module)
+    from parsec_python.SCF.filter_degree import approach_criterion_setting, filter_degree_stall_setting
     # PARSEC_ANDERSON_PERIOD, PARSEC_ANDERSON_DEPTH, PARSEC_MAGNETIZATION_MIXING, PARSEC_MAGNETIZATION_ROTATION_MIXING,
     # PARSEC_MIXING_STALL: the mixer schemes (Mixer/schemes.py)
     from parsec_python.Mixer.schemes import validate_mixer_switches
@@ -2459,6 +2460,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         spin_stability_setting()
         fermi_gap_root_setting()
         filter_degree_stall_setting()
+        approach_criterion_setting()
         validate_mixer_switches()
         filter_degree_plan_setting()
         first_solve_locking_setting()
@@ -2579,9 +2581,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if translation.problem.scf.spin_polarized:
             # PARSEC_SPIN_SECTOR_STABILITY (the stability test of the spin sectors of the accelerated driver): read in
             # every spin run; this solver has no such sectors, which parsec.out says under auto
+            from parsec_python.acceleration.SCF.kpoint_spin_stability import spin_stability_kpoints_setting
             from parsec_python.acceleration.SCF.sector_stability import spin_sector_stability_setting
 
-            if spin_sector_stability_setting() == "auto":
+            # (PARSEC_SPIN_STABILITY_KPOINTS=auto, the default: a run that reaches the collinear spin k-point loop, a
+            # cell with k-points or the 1x1x1 run of a Gamma cell, takes the tests there and says in a NOTE what its
+            # test found or why it does not run; the other routes of this solver have none and say so here)
+            from parsec_python.acceleration.SCF.kpoint_spin_stability import collinear_kpoint_route
+
+            problem = translation.problem
+            kpoint_tests = spin_stability_kpoints_setting() == "auto" and collinear_kpoint_route(problem) and (
+                bool(getattr(problem, "has_kpoint_sampling", False))
+                or _gamma_spin_on_kpoint_driver(translation, True, False)
+            )
+            if spin_sector_stability_setting() == "auto" and not kpoint_tests:
                 restart_notes = [
                     *restart_notes,
                     "NOTE: PARSEC_SPIN_SECTOR_STABILITY=auto is not applied to this run: the reference solver (the "
@@ -2590,7 +2603,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ]
             from parsec_python.acceleration.SCF.full_grid_stability import spin_full_grid_stability_setting
 
-            if spin_full_grid_stability_setting() == "auto":
+            if spin_full_grid_stability_setting() == "auto" and not kpoint_tests:
                 # (the forces, relaxations and dynamics of a periodic spin cell, a spin cell with k-points, LDA+U at the
                 # Gamma point: the test of the accelerated full grid does not run here)
                 restart_notes = [

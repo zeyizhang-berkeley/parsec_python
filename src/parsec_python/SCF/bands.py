@@ -198,17 +198,18 @@ def validate_band_settings() -> None:
 
 def converged_band_settings(eigval_settings, converge: bool | None = None, tolerance: float | None = None):
     """``eigval_settings`` of the band k-points: :class:`ConvergedFirstSolveSettings` for a CHEBFF first solve
-    under ``converge`` (``None``: ``PARSEC_BAND_CONVERGENCE=auto``), else unchanged.  ``tolerance`` (the
-    input's ``Diag_Tolerance``) is the relative residual its cycles go on to; ``None`` keeps that of
-    ``eigval_settings.chebdav``."""
+    under ``converge`` (``None``: ``PARSEC_BAND_CONVERGENCE=auto``), else the same values as a
+    :class:`BandStageSettings` (the stage that ``PARSEC_FIRST_SOLVE_LOCKING=auto`` locks the converged first solve
+    of ``Eigensolver: chebdav`` in).  ``tolerance`` (the input's ``Diag_Tolerance``) is the relative residual its
+    cycles go on to; ``None`` keeps that of ``eigval_settings.chebdav``."""
 
-    from ..Eigensolvers.eigval import ConvergedFirstSolveSettings, EigvalSettings
+    from ..Eigensolvers.eigval import BandStageSettings, ConvergedFirstSolveSettings, EigvalSettings
 
     if converge is None:
         converge = band_convergence_setting() == "auto"
-    if not converge or eigval_settings.initial_method != "chebff":
-        return eigval_settings
     values = {item.name: getattr(eigval_settings, item.name) for item in dataclasses.fields(EigvalSettings)}
+    if not converge or eigval_settings.initial_method != "chebff":
+        return BandStageSettings(**values)
     if tolerance is not None and float(tolerance) > 0.0:
         # the settings of a CHEBFF SCF carry CHEBDAV's defaults: the test takes the tolerance of the input
         values["chebdav"] = dataclasses.replace(values["chebdav"], convergence_tolerance=float(tolerance))

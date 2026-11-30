@@ -72,7 +72,7 @@ from ..models import (
     SpinPolarizedSCFIteration,
     SpinPolarizedSinglePointResult,
 )
-from ..Hamiltonian.hubbard import hubbard_operator, hubbard_terms_from_orbitals
+from ..Hamiltonian.hubbard import hubbard_operator, hubbard_terms, hubbard_terms_from_orbitals
 from ..Hartree.variational import electrostatic_hartree
 from .pbc import PeriodicPreparedSinglePointSystem
 from .single_point import (
@@ -1601,8 +1601,13 @@ def _run_spin_loop(
             eigenproblem_solver=eigenproblem_solver,
             orbital_density_builder=orbital_density_builder,
         )
-    # LDA+U potential matrices of both channels, zero in the first iteration.
+    # LDA+U potential matrices of both channels, zero in the first iteration (but those of the occupation matrices a
+    # warm start names, the continuation of a stability test: acceleration/SCF/sector_stability.py).
     hubbard_state = None
+    if hubbard_projectors is not None and getattr(warm_start, "hubbard_occupations", None) is not None:
+        hubbard_state = hubbard_terms(
+            hubbard_projectors, [np.asarray(item, dtype=np.float64) for item in warm_start.hubbard_occupations]
+        )
     # A meta-GGA: tau and vtau of each channel (SCF.meta_gga).
     meta = meta_gga_loop(
         system,

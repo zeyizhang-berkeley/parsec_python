@@ -8,9 +8,9 @@ The input gives the distance instead of the counts of a Monkhorst-Pack grid::
 
 and the run takes the grid with the fewest irreducible points among those whose superlattice keeps the point group
 of the run and reaches that distance (:func:`parsec_python.Grid.generalized_kgrid.search_generalized_grid`), or, on
-the routes that run the whole grid (forces and moving atoms, spinors, slabs and wires, ``Create_DOS``,
-``Output_GW``), the grid of the fewest points (of the fewest time-reversal pairs where the forces of the default
-routines run those).  The grid follows the symmetry of the structure; the note in parsec.out gives the blocks that
+the routes that run the whole grid (molecular dynamics and manual movements, spinors, slabs and wires,
+``Create_DOS``, ``Output_GW``, forces under ``PARSEC_GENERALIZED_FORCE_WEDGE=off``), the grid of the fewest points
+(of the fewest time-reversal pairs where the forces of the default routines run those).  The grid follows the symmetry of the structure; the note in parsec.out gives the blocks that
 take it again whatever the structure::
 
     Kpoint_Method: generalized
@@ -35,10 +35,19 @@ k-point drivers as a list of points with weights, the machinery of a ``Kpoint_Li
   the grid runs as its time-reversal pairs); ``Ignore_Symmetry`` or ``Symmetrize_Charge_Density: .false.`` keep
   time reversal alone, which needs no average; LDA+U averages its occupation matrices over the same group
   (:func:`parsec_python.SCF.kpoint_hubbard.reduced_kpoint_set`);
-* forces, relaxations and molecular dynamics, spin-orbit coupling and non-collinear magnetism, slabs and wires,
-  ``Create_DOS`` and ``Output_GW`` run every point of the grid with equal weights, as a written-out mesh (forces
-  and moving atoms of scalar or collinear-spin orbitals of a bulk cell on the default routines as its
-  time-reversal pairs);
+* the forces of a single point and the ``bfgs`` and ``simple`` relaxations of such orbitals keep the grid the whole
+  grid of their route takes (the fewest points, or time-reversal pairs on the default routines) and run its
+  irreducible points under the group of the structure (``PARSEC_GENERALIZED_FORCE_WEDGE=auto``,
+  :func:`generalized_force_wedge_setting`): the same points as ``off``, fewer solved; the nonlocal forces of the
+  points are completed over the group and the forces averaged over it, so a relaxation keeps the group; the group
+  keeps the grid's finite-difference operators (on the default routines as for a single point; on the
+  Fortran-derived routines the subgroup of their space group that keeps those of their general grid of an oblique
+  cell); ``Move_Flag`` keeps fixed and movable atoms apart on the default routines, and on the Fortran-derived
+  routines a group that exchanges them, or a density average they refuse, keeps the whole grid;
+* molecular dynamics and ``manual`` movements, spin-orbit coupling and non-collinear magnetism, slabs and wires,
+  ``Create_DOS`` and ``Output_GW`` (and the forces under ``PARSEC_GENERALIZED_FORCE_WEDGE=off``) run every point of
+  the grid with equal weights, as a written-out mesh (forces and moving atoms of scalar or collinear-spin orbitals of
+  a bulk cell on the default routines as its time-reversal pairs);
 * a hybrid functional is refused: its exchange needs a Monkhorst-Pack mesh.
 
 The points are the shortest images of the grid's points (the first Brillouin zone); on an oblique cell of the
@@ -340,6 +349,54 @@ class Resolved:
     note: str
 
 
+_FORCE_WEDGE_SWITCH = "PARSEC_GENERALIZED_FORCE_WEDGE"
+
+
+def generalized_force_wedge_setting() -> str:
+    """``PARSEC_GENERALIZED_FORCE_WEDGE``: ``auto`` (the default) gives the forces and relaxations (``bfgs``,
+    ``simple`` and the forces of a single point) of scalar or collinear-spin orbitals of a bulk cell the irreducible
+    points of the grid they took before (:func:`resolve` with ``forces``: the grid of the fewest points or
+    time-reversal pairs, not the single point's grid of the fewest irreducible points, so that ``auto`` and ``off``
+    compute the same points): the group is that of the structure that keeps the grid's finite-difference operators
+    (keeping the atoms that ``Move_Flag`` fixes apart from the movable ones on the default routines; on the
+    Fortran-derived routines a group whose operations exchange them keeps the whole grid), the
+    density is averaged over it, the nonlocal forces of the points are completed over it and the forces averaged
+    over it (:func:`parsec_python.Forces.periodic.reduced_kpoint_operations`, as for the wedge of a
+    ``Monkhorst_Pack_Shift`` mesh, ``PARSEC_KPOINT_FORCE_WEDGE``), so that a relaxation keeps the group.  ``off``: every
+    point of the grid, as before (their time-reversal pairs on the default routines)."""
+
+    value = os.environ.get(_FORCE_WEDGE_SWITCH, "auto").strip().lower() or "auto"
+    if value not in ("auto", "off"):
+        raise ValueError(f"{_FORCE_WEDGE_SWITCH} must be auto or off, not {value!r}")
+    return value
+
+
+def _flagged_atoms(atoms, movable):
+    """``atoms`` with those ``movable`` fixes as a species of their own (the operations of their group keep fixed and
+    movable atoms apart), ``atoms`` itself where every atom moves or no flags are given."""
+
+    from dataclasses import replace
+
+    if movable is None or len(movable) != len(atoms) or all(bool(flag) for flag in movable):
+        return atoms
+    return [atom if bool(flag) else replace(atom, symbol=f"{atom.symbol}#fixed") for atom, flag in zip(atoms, movable)]
+
+
+def _respects_flags(group, lattice_vectors, atoms, movable) -> bool:
+    """Whether every operation of ``group`` maps movable atoms onto movable ones (no flags: yes)."""
+
+    if group is None or movable is None or len(movable) != len(atoms) or all(bool(flag) for flag in movable):
+        return True
+    from ..Grid.space_group import space_group_atom_images
+
+    mask = np.asarray(movable, dtype=bool)
+    try:
+        images = space_group_atom_images(group, lattice_vectors, atoms)
+    except ValueError:
+        return False
+    return all(np.array_equal(mask[row], mask) for row in images)
+
+
 def resolve(
     request: GeneralizedRequest,
     *,
@@ -356,11 +413,15 @@ def resolve(
     stencil_exact: bool,
     shared_ties: bool = False,
     whole_grid_pairs: bool = False,
+    forces: bool = False,
+    movable=None,
 ) -> Resolved:
     """The grid of ``request`` and the points the run takes from it (see the module docstring).
 
     ``wedge_allowed``: a single point of scalar or collinear-spin orbitals of a bulk cell (no forces, moving atoms,
-    spinors, hybrid, ``Create_DOS`` or ``Output_GW``).  ``fortran``: the Fortran-derived routines, whose group is
+    spinors, hybrid, ``Create_DOS`` or ``Output_GW``), or with ``forces`` the forces and relaxations of such orbitals
+    (``PARSEC_GENERALIZED_FORCE_WEDGE=auto``; ``movable``: the flags of a relaxation, ``None`` for the forces of a
+    single point).  ``fortran``: the Fortran-derived routines, whose group is
     the space group of the atoms (the caller reduces the grid again by the group their symmetry search returns,
     :func:`wedge_sampling`); otherwise the default routines' group (:func:`default_routines_group`).
     ``shared_ties``: a point of the zone boundary runs as all its shortest images (the note says so).  A route that
@@ -374,6 +435,8 @@ def resolve(
     lattice_vectors = np.asarray(periodic_cell.lattice_vectors, dtype=np.float64)
     group = None
     physical = None
+    flagged = bool(forces and wedge_allowed)
+    searched = atoms
     if not ignore_symmetry:
         crystal = find_space_group(lattice_vectors, atoms)
         physical = crystal.rotation_matrices
@@ -381,12 +444,25 @@ def resolve(
             group = crystal if crystal.order > 1 else None
         else:
             group = default_routines_group(atoms, periodic_cell, grid, stencil_exact=stencil_exact)
-    rotations = None if group is None else group.rotation_matrices
+    # The grid is chosen for the group of the atoms as before; the forces of a relaxation reduce it by the subgroup
+    # that keeps the atoms Move_Flag fixes apart from the movable ones (a species of their own on the default
+    # routines; the Fortran-derived routines keep the whole grid where their group exchanges them).
+    choice = group
+    if flagged and not fortran and group is not None:
+        searched = _flagged_atoms(atoms, movable)
+        if searched is not atoms:
+            group = default_routines_group(searched, periodic_cell, grid, stencil_exact=stencil_exact)
+    if flagged and fortran and not _respects_flags(group, lattice_vectors, atoms, movable):
+        # an operation of the Fortran routines' group exchanges fixed and movable atoms: the whole grid, as before
+        wedge_allowed = False
+    rotations = None if choice is None else choice.rotation_matrices
     wedge = bool(wedge_allowed and periodicity == 3)
+    # (forces take the grid of the whole-grid route, the fewest points or time-reversal pairs, as before, and its
+    # wedge: the same points and results, fewer solved)
     chosen = choose_grid(
         request, lattice_vectors, rotations, periodic=periodicity, time_reversal=time_reversal,
         physical_rotations=physical,
-        objective="irreducible" if wedge else ("pairs" if whole_grid_pairs else "points"),
+        objective="irreducible" if wedge and not forces else ("pairs" if whole_grid_pairs else "points"),
         shared_ties=shared_ties,
     )
     if group is not None:
@@ -402,6 +478,13 @@ def resolve(
                 f"the run takes its {sampling.grid.irreducible} irreducible points and averages the density over the "
                 f"{group.order} operations"
             )
+            if forces:
+                how += (
+                    ", over which the forces of the points are completed and averaged (PARSEC_GENERALIZED_FORCE_WEDGE"
+                    + ("; Move_Flag: the operations that keep fixed and movable atoms apart" if searched is not atoms
+                       else "")
+                    + ")"
+                )
             return Resolved(sampling, True, group, note(sampling, lattice_vectors, how=how, shared=shared_ties))
         sampling = wedge_sampling(chosen, lattice_vectors, None)
         how = (

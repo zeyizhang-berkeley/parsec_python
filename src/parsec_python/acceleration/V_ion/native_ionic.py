@@ -18,6 +18,7 @@ import scipy.sparse as sp
 from parsec_python.Grid import RealSpaceGrid
 from parsec_python.models import Atom, SpeciesPotential
 from parsec_python.Pseudopotential import ParsecPseudopotential, ParsecRadialSpline
+from parsec_python.Pseudopotential.potre import separable_channels_of
 from parsec_python.V_ion import NonlocalProjectorOperator
 
 from ..backends import native as native_backend
@@ -289,6 +290,7 @@ class NativeIonicBuilders:
 
         recentre = projector_center_setting() != "off"
         splines = {}
+        separable = {}  # the separable channels of each species (separable_channels)
 
         for atom_index, atom in enumerate(atoms):
             potential = potentials[atom.symbol]
@@ -301,12 +303,13 @@ class NativeIonicBuilders:
                 evaluator = native_backend._load_native().RadialGridEvaluator(
                     _values64(grid.coordinates[box_rows])
                 )
-            for angular_momentum in sorted(potential.radial_wavefunctions):
-                if angular_momentum == local_l:
-                    continue
-                key = (atom.symbol, angular_momentum)
+            if atom.symbol not in separable:
+                separable[atom.symbol] = separable_channels_of(potential, local_l)
+            for separable_channel in separable[atom.symbol]:
+                angular_momentum = separable_channel.angular_momentum
+                key = (atom.symbol, separable_channel.key)
                 if key not in tables:
-                    radial, denominator_sign = potential.radial_projector(angular_momentum, local_l)
+                    radial, denominator_sign = separable_channel.table, separable_channel.sign
                     radial = _values64(radial)
                     tables[key] = (radial, denominator_sign, _spline_payload(
                         potential, radial, grid, specification.use_spline
@@ -354,7 +357,7 @@ class NativeIonicBuilders:
                     values.append(projector[keep])
                     signs.append(denominator_sign)
                     labels.append(
-                        (atom_index, angular_momentum, harmonic_index)
+                        (atom_index, angular_momentum, separable_channel.label_offset + harmonic_index)
                     )
                     column += 1
 

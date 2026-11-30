@@ -262,6 +262,24 @@ def fortran_periodic_backend(
                 convergence_criterion=convergence_criterion,
                 **state,
             )
+        # An MPI run on the k-point pools, which gather no orbitals of the k-points: for a bulk cell the nonlocal force
+        # summed by the ranks over their columns in the last step (compute_forces "fortran"); for a wire or slab
+        # without spin none (its forces solve every k-point again from the returned potential,
+        # Forces.wire_slab.wire_slab_kpoint_nonlocal_forces; the command line refuses one with spin under --mpi);
+        # otherwise the orbitals of every k-point kept for the forces, as before
+        pooled = _kpoints_on_mpi_pools()
+        confined = bool(getattr(system.grid, "is_confined_periodic", False))
+        if pooled and confined:
+            if system.input.scf.spin_polarized:
+                raise NotImplementedError(
+                    "the forces of a spin-polarized wire or slab with k-points read the orbitals of every k-point, "
+                    "which the MPI k-point pools do not gather: run it without --mpi"
+                )
+            orbitals = {}
+        elif pooled:
+            orbitals = {"compute_forces": "fortran"}
+        else:
+            orbitals = {"keep_wavefunctions": True}
         if system.input.scf.spin_polarized:
             from ..SCF.kpoints import run_scf_kpoints_spin_polarized
 
@@ -272,8 +290,8 @@ def fortran_periodic_backend(
                 k_points,
                 k_weights,
                 callback=callback,
-                keep_wavefunctions=True,
                 initial_potentials=warm_start,
+                **orbitals,
                 **state,
             )
         if convergence_criterion is not None:
@@ -308,7 +326,7 @@ def fortran_periodic_backend(
             k_weights,
             callback=callback,
             initial_potential=initial,
-            keep_wavefunctions=True,
+            **orbitals,
             **state,
             **meta,
         )
@@ -327,6 +345,18 @@ def fortran_periodic_backend(
         ),
         symmetry_operations=operations,
     )
+
+
+def _kpoints_on_mpi_pools() -> bool:
+    """Whether the scalar and collinear spin k-point drivers of this run solve on the MPI k-point pools (``--mpi``,
+    ``parsec_python.acceleration.SCF.kpoint_pools``), which keep no orbitals of the k-points; ``False`` in one process
+    or without the accelerated package."""
+
+    try:
+        from ..acceleration.Parallel import mpi
+    except ImportError:
+        return False
+    return bool(mpi.requested())
 
 
 def _spinors_on_mpi_pools() -> bool:

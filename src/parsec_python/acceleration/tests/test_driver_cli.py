@@ -150,7 +150,13 @@ class DriverIntegrationTests(unittest.TestCase):
         self.assertEqual(disabled_details["symmetry_mode"], "off")
         self.assertEqual(disabled_details["symmetry_detection"], "disabled by option")
         self.assertIn("disabled", disabled_details["orbital_symmetry"])
-        with self.assertRaisesRegex(ValueError, "selected backend"):
+        # The CPU backends solve the orbitals in the sectors (PARSEC_CPU_SECTORS=auto); off keeps the full grid,
+        # where symmetry='on' finds no reduced component of SciPy.
+        forced = prepare_single_point(self.problem, backend="scipy", symmetry="on")
+        self.assertIn("CPU (host)", dict(forced.backend_info.details)["orbital_symmetry"])
+        with patch.dict(os.environ, {"PARSEC_CPU_SECTORS": "off"}), self.assertRaisesRegex(
+            ValueError, "selected backend"
+        ):
             prepare_single_point(
                 self.problem, backend="scipy", symmetry="on"
             )
@@ -382,8 +388,13 @@ class PeriodicDriverTests(unittest.TestCase):
         self.assertIs(driver_module._selection_for_problem(hybrid, cluster), hybrid)
 
     def test_what_a_periodic_cell_cannot_have_is_refused_by_name(self) -> None:
-        # The point group of a cell is a route of the CuPy backend (PARSEC_PERIODIC_SYMMETRY).
-        with self.assertRaisesRegex(ValueError, "symmetry='on' needs"):
+        # The point group of a cell (PARSEC_PERIODIC_SYMMETRY) on a CPU backend: its sectors on the host
+        # (PARSEC_CPU_SECTORS=auto), refused under off.
+        forced = prepare_single_point(self.problem, backend="scipy", symmetry="on")
+        self.assertIn("CPU (host)", dict(forced.backend_info.details)["orbital_symmetry"])
+        with patch.dict(os.environ, {"PARSEC_CPU_SECTORS": "off"}), self.assertRaisesRegex(
+            ValueError, "symmetry='on' needs"
+        ):
             prepare_single_point(self.problem, backend="scipy", symmetry="on")
         # A periodic cell that one sector of the identity does not take is refused
         # in an MPI run before a rank prepares anything, by name.

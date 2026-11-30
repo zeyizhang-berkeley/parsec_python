@@ -69,13 +69,13 @@ from .kpoints_soc import (
     SpinorMomentExtras,
     _eigval_settings,
     _refuse_row_forces,
-    _k_point_operators,
     _number_of_states,
     _result_weights,
     _sector_geometry,
     _spinor_hamiltonian,
     _state_sz,
     _validated_k_points,
+    cached_k_point_operators,
     export_subspaces,
     import_subspaces,
 )
@@ -670,14 +670,35 @@ def _run_noncollinear(
                 )
             )
         guard_values = _sector_guard(solver, density, magnetization, volume_element, guard_values)
+        # PARSEC_MAGNETIC_WEDGE_STABILITY=on: the Ritz states of the wedge on the whole grid and the input of the last
+        # step, for the stability test of the state of the wedge of the magnetic group (after the result is made)
+        wedge_start = None
+        if converged and magnetic_group is not None and k_points is not None and _wedge_stability_wanted():
+            working = number_of_states + int(_eigval_settings(system, filter_degree).safety_buffer)
+            whole = getattr(solver, "whole_states", None)
+            wedge_start = (
+                dict(whole(working)) if callable(whole) else dict(solver.export_states()),
+                np.concatenate([np.asarray(used_potential, dtype=np.float64),
+                                np.asarray(used_field, dtype=np.float64).reshape(-1)]),
+            )
         stability_start = None
         if stability and converged:
             import time
 
             working = number_of_states + int(_eigval_settings(system, filter_degree).safety_buffer)
             unfolded = time.perf_counter()
+            from ..acceleration.SCF.noncollinear_stability import solves_on_device, states_on_device
+
+            # (PARSEC_STABILITY_STATE_STORAGE=auto: the unfolded states wait on the device where they fit and the
+            # k-point solvers solve with CuPy, the host holding one k-point at a time)
+            # (beside what the solver of the test needs on the device: its subspaces and a transient set, with every
+            # task counted on this device, and what the job holds there, the spill rule of kpoint_parallel)
+            whole_bytes = n_kpoints * 2 * system.grid.size * working * 16
+            resident = getattr(job, "resident_device_bytes", None) or {}
+            pool_bytes = (n_kpoints + 6) * 2 * system.grid.size * working * 16 + max(resident.values(), default=0)
+            on_device = solves_on_device(solver) and states_on_device(whole_bytes, pool_bytes)
             stability_start = (
-                solver.whole_states(working),
+                solver.whole_states(working, device=on_device),
                 solver.stability_operations(),
                 np.concatenate([np.asarray(used_potential, dtype=np.float64),
                                 np.asarray(used_field, dtype=np.float64).reshape(-1)]),
@@ -755,6 +776,29 @@ def _run_noncollinear(
             next_effective_potential=(input_potential, input_field),
             hartree_potential=electrostatic_hartree(system, hartree_potential),
             eigensolver_state=subspaces,
+        )
+    if wedge_start is not None:
+        _wedge_stability(
+            system, job, wedge_start, magnetic_group, density_symmetry, k_points, weighting, hamiltonian_for_k,
+            output_fields, hartree_potential, density, filter_degree,
+            diagonalization_tolerance if dynamic_tolerance else None, callback, result,
+        )
+    elif magnetic_group is not None and k_points is not None and callback is not None and _wedge_stability_untested():
+        # PARSEC_MAGNETIC_WEDGE_STABILITY=on where the test does not run (a loop that did not converge, an MPI run)
+        from ..models import SpinSectorFallbackRecord
+
+        callback(
+            SpinSectorFallbackRecord(
+                stage="the SCF loop",
+                largest_fractional_occupation=float(iteration),
+                tolerance=float(settings.max_iterations),
+                reason=(
+                    "its state is kept untested (PARSEC_MAGNETIC_WEDGE_STABILITY=on tests a converged loop of one "
+                    "process" + ("; this run uses MPI)" if converged else "; the loop did not converge)")
+                ),
+                measure="iterations",
+                route="magnetic_wedge_stability",
+            )
         )
     if stability_start is None:
         if stability and callback is not None:
@@ -892,6 +936,76 @@ def _run_noncollinear(
     return result
 
 
+def _wedge_stability_wanted() -> bool:
+    """Whether a converged loop on the wedge of a magnetic group takes the stability test of its state
+    (``PARSEC_MAGNETIC_WEDGE_STABILITY=on``, :mod:`parsec_python.acceleration.SCF.magnetic_wedge_stability`): one
+    process with the accelerated package."""
+
+    try:
+        from ..acceleration.Parallel import mpi
+        from ..acceleration.SCF.magnetic_wedge_stability import magnetic_wedge_stability_setting
+    except ImportError:
+        return False
+    return magnetic_wedge_stability_setting() == "on" and not mpi.requested()
+
+
+def _wedge_stability_untested() -> bool:
+    """Whether ``PARSEC_MAGNETIC_WEDGE_STABILITY=on`` asks for a test that a loop on the wedge does not take (it did not
+    converge, or the run uses MPI)."""
+
+    try:
+        from ..acceleration.SCF.magnetic_wedge_stability import magnetic_wedge_stability_setting
+    except ImportError:
+        return False
+    return magnetic_wedge_stability_setting() == "on"
+
+
+def _wedge_stability(system, job, start, group, grid_symmetry, k_points, weighting, hamiltonian_for_k, output_fields,
+                     hartree_potential, density, filter_degree, tolerance, callback, result) -> None:
+    """The stability test of the converged state of a loop on the wedge of its magnetic group
+    (``PARSEC_MAGNETIC_WEDGE_STABILITY=on``): its timings into ``result`` and a NOTE through ``callback``; the state
+    is kept (:mod:`parsec_python.acceleration.SCF.magnetic_wedge_stability`)."""
+
+    from ..acceleration.SCF.magnetic_wedge_stability import report_lines, wedge_state_stability
+    from ..models import SpinSectorFallbackRecord
+
+    states, base = start
+
+    def fields(step_density, step_magnetization):
+        step_hartree = system.solve_hartree(step_density, initial_potential=hartree_potential)
+        _, step_potential, step_field = output_fields(step_density, step_magnetization, step_hartree.potential)
+        return step_potential, step_field
+
+    # (without spin-orbit coupling the moments turn freely: those rotations are no instability)
+    spin_orbit = any(
+        getattr(specification, "spin_orbit", False) for specification in system.input.pseudopotentials.values()
+    )
+    count = int(np.asarray(k_points).reshape(-1, 3).shape[0])
+    values, report = wedge_state_stability(
+        job, states, group, grid_symmetry, k_points, [weighting.of_k(task) for task in range(count)],
+        hamiltonian_for_k, fields, base, density, electron_count=system.electron_count,
+        temperature_kelvin=system.input.scf.fermi_temperature_kelvin, volume_element=system.grid.volume_element,
+        problem_size=system.grid.size, filter_degree=filter_degree, tolerance=tolerance, rotations=not spin_orbit,
+    )
+    result.timings.update(values)
+    if callback is not None:
+        callback(
+            SpinSectorFallbackRecord(
+                stage="the stability test after the SCF loop",
+                largest_fractional_occupation=float(report.largest),
+                tolerance=float(report.bound),
+                multiplets=report_lines(report, int(values["magnetic_wedge_stability_tasks"])),
+                reason=(
+                    "its state is unstable against perturbations that break the magnetic group"
+                    if report.unstable
+                    else "its state is stable against perturbations that break the magnetic group"
+                ),
+                measure="largest eigenvalue of the response",
+                route="magnetic_wedge_stability",
+            )
+        )
+
+
 def _stability_wanted(solver) -> bool:
     """Whether the loop of ``solver`` takes the stability test of its state (``PARSEC_NONCOLLINEAR_SECTOR_STABILITY=
     auto`` and ``PARSEC_KPOINT_SECTOR_GUARD=auto`` for a loop with k-points in the sectors of a non-collinear loop) in
@@ -927,9 +1041,13 @@ def _state_stability(job, start, step_output, density, problem_size: int, measur
         PASSES,
         PATTERN_PASSES,
         SectorSymmetry,
+        device_bytes_of,
         flip_pattern,
+        host_states,
+        imported_copies,
         line_search,
         sector_state_stability,
+        solves_on_device,
     )
     from ..acceleration.SCF.spin_sectors import FractionalOccupations
     from .kpoint_solver import start_kpoint_setup_notes, stop_kpoint_setup_notes
@@ -938,16 +1056,27 @@ def _state_stability(job, start, step_output, density, problem_size: int, measur
     states, (cell, operations), base, unfolded = start
     # the device memory of the loop in the sectors back to the devices before the solver of the whole grid
     sectors.release_device_pools()
+    parked = device_bytes_of(states)
+    if parked:
+        # (PARSEC_STABILITY_STATE_STORAGE=auto: the states waiting on a device count among what the job holds there, so
+        # that the spill rule of the solver of the test sees them)
+        resident = dict(getattr(job, "resident_device_bytes", None) or {})
+        for device, size in parked.items():
+            resident[device] = int(resident.get(device, 0)) + int(size)
+        job = replace(job, resident_device_bytes=resident)
     token = start_kpoint_setup_notes(lambda _text: None)  # (the line of the solver of the test is not the run's)
     try:
         probe_solver = make_kpoint_solver(replace(job, geometry=None), problem_size=problem_size)
     finally:
         stop_kpoint_setup_notes(token)
+    if not solves_on_device(probe_solver):
+        # (a host solver of the test takes host subspaces: states unfolded onto the device come back)
+        states = host_states(states)
     probes: list[float] = []
     with probe_solver:
         if len(states) < job.n_tasks:
             # a k-point without Ritz states of the sectors: its subspace solved at the state first, then kept
-            probe_solver.import_states({task: replace(state) for task, state in states.items()})
+            probe_solver.import_states(imported_copies(states))
             points = np.size(density)
             step_output(probe_solver, base[:points], base[points:].reshape(3, points), 4)
             states = dict(probe_solver.export_states())
@@ -956,7 +1085,7 @@ def _state_stability(job, start, step_output, density, problem_size: int, measur
 
         def output(potential, field):
             probed = time.perf_counter()
-            probe_solver.import_states({task: replace(state) for task, state in states.items()})
+            probe_solver.import_states(imported_copies(states))
             found, found_density, _ = step_output(probe_solver, potential, field, PASSES)
             probes.append(time.perf_counter() - probed)
             return found, found_density
@@ -968,7 +1097,7 @@ def _state_stability(job, start, step_output, density, problem_size: int, measur
             # the free energy along the top Ritz vector, each point from the states of the centre or of the point
             # before on its side
             def restart():
-                probe_solver.import_states({task: replace(state) for task, state in states.items()})
+                probe_solver.import_states(imported_copies(states))
 
             restart()
             centre = np.asarray(report.centre, dtype=np.float64)
@@ -1281,11 +1410,8 @@ def run_self_consistent_noncollinear_kpoints(
     operator_cache: dict[int, tuple] = {}
 
     def operators_for(k_index):
-        if k_index not in operator_cache:
-            operator_cache[k_index] = _k_point_operators(
-                system, k_points[k_index : k_index + 1]
-            )[0]
-        return operator_cache[k_index]
+        # (with the atoms dealt over the ranks of the MPI k-point pool that makes the Hamiltonian of the k-point)
+        return cached_k_point_operators(system, k_points, operator_cache, k_index)
 
     def hamiltonian_for_k(k_index, potential, field):
         nonlocal_operator_k, soc_projectors_k = operators_for(k_index)
@@ -1298,20 +1424,15 @@ def run_self_consistent_noncollinear_kpoints(
             xc_field=field,
         )
 
-    if compute_forces and compute_forces != "fortran" and not weighting.uniform:
-        raise NotImplementedError(
-            "the nonlocal force of a non-collinear k-point run accumulated in the SCF step (compute_forces, "
-            "Andrew Grieder's ionic loops) needs equal k-point weights"
-        )
-
     def run(allow_sectors: bool, start=None, start_states=None, give_up=None) -> SelfConsistentSOCResult:
-        # (compute_forces "fortran": the terms of the Fortran-derived routines, FortranSpinorForceExtras, every k-point
-        # weighted by its own weight where they differ, as its density; Forces.spin_orbit_fortran completes the terms of
-        # a reduced mesh over its group)
+        # (compute_forces "fortran": the terms of the Fortran-derived routines, FortranSpinorForceExtras; True: the
+        # nonlocal force of the default routines, SpinorForceExtras.  Every k-point is weighted by its own weight where
+        # they differ, as its density: the wedge of the magnetic group, PARSEC_MAGNETIC_KPOINT_FORCE_WEDGE, whose
+        # forces Forces.total.compute_periodic_forces and Forces.spin_orbit_fortran complete over its group)
         fortran = compute_forces == "fortran"
         extras = (FortranSpinorForceExtras if fortran else SpinorForceExtras)(
             system, k_points, weighting.weight if weighting.uniform else 1.0, operators_for, bool(compute_forces),
-            weighting.weights if fortran and not weighting.uniform else None,
+            None if weighting.uniform else weighting.weights,
         )
         return _run_noncollinear(
             system,

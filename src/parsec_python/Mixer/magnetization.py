@@ -40,6 +40,8 @@ parameter to ``Mixing_Param``.
   starts the watch anew.  A loop that continues with the mixer of another (an ionic step, the inner loops of a Fock
   loop that carry it), whose iterations start again at 1, starts the watch anew.  The norm is the plain norm of the
   mixer's vector (the orbit multiplicities as weights in a wedge).
+* ``broyden`` (:mod:`.stall_broyden`): no scaling (neither switch may be set); from the same stall on, the generalized
+  Broyden mixer of the loop's settings takes the steps.
 
 Why all three are opt-in (A100, first runs, 2026-11-28; numbers in the switch table of ``acceleration/README.md``): a
 ratio of 4 converges B2 next to an Au atom with spin-orbit coupling, where no frame converged, and shortens several
@@ -104,13 +106,16 @@ def rotation_mixing_setting() -> float | None:
 
 
 def mixing_stall_setting() -> str:
-    """``PARSEC_MIXING_STALL``: ``off`` or ``magnetization``; any other value is an error."""
+    """``PARSEC_MIXING_STALL``: ``off``, ``magnetization`` or ``broyden`` (:mod:`.stall_broyden`, which takes
+    neither magnetization switch); any other value or combination is an error."""
 
     from ..fortran_numerics import switch_value
 
     value = switch_value(STALL_SWITCH, DEFAULT) or DEFAULT
-    if value not in ("off", "magnetization"):
-        raise ValueError(f"{STALL_SWITCH} must be off or magnetization, got {value!r}")
+    if value not in ("off", "magnetization", "broyden"):
+        raise ValueError(f"{STALL_SWITCH} must be off, magnetization or broyden, got {value!r}")
+    if value == "broyden" and (magnetization_mixing_setting() is not None or rotation_mixing_setting() is not None):
+        raise ValueError(f"{STALL_SWITCH}=broyden does not combine with {SWITCH} or {ROTATION_SWITCH}")
     return value
 
 
@@ -257,9 +262,15 @@ def magnetization_mixer(mixer, *, channels: int = 1, points: int | None = None):
 
     ratio = magnetization_mixing_setting()
     rotation = rotation_mixing_setting() if points is not None else None
-    after_stall = mixing_stall_setting() == "magnetization"
+    stall = mixing_stall_setting()
+    after_stall = stall == "magnetization"
     if points is None and channels != 2:
         return mixer
+    if stall == "broyden":
+        # PARSEC_MIXING_STALL=broyden (Mixer/stall_broyden.py)
+        from .stall_broyden import StallBroydenMixer
+
+        return StallBroydenMixer(mixer)
     if after_stall:
         if ratio is None and rotation is None:
             ratio = STALL_RATIO

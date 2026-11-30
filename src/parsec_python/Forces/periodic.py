@@ -100,6 +100,7 @@ from ..Pseudopotential.radial_derivatives import (
     evaluate_local_potential_derivative,
     local_potential_derivative_table,
     radial_projector_with_derivative,
+    separable_channel_slopes,
     spline_derivative,
 )
 from ..V_ion.ewald import (
@@ -783,6 +784,7 @@ def build_periodic_projector_gradients(
     column = 0
     sqrt_dv = np.sqrt(grid.volume_element)
     coordinates = grid.coordinates
+    channel_slopes: dict[str, list] = {}  # separable_channel_slopes of each species
 
     for atom_index, atom in enumerate(atoms):
         if wanted is not None and not wanted[atom_index]:
@@ -809,15 +811,12 @@ def build_periodic_projector_gradients(
                 images.append((support_rows, relative, radius, phase))
         if not images:
             continue
-        for angular_momentum in sorted(potential.radial_wavefunctions):
-            if angular_momentum == local_l:
-                continue
-            radial_grid, sign = potential.radial_projector(angular_momentum, local_l)
-            slope_table = (
-                radial_projector_with_derivative(potential, angular_momentum, local_l)[1]
-                if tabulated
-                else None
-            )
+        if atom.symbol not in channel_slopes:
+            channel_slopes[atom.symbol] = separable_channel_slopes(potential, local_l)
+        for channel, channel_slope in channel_slopes[atom.symbol]:
+            angular_momentum = channel.angular_momentum
+            radial_grid, sign = channel.table, channel.sign
+            slope_table = channel_slope if tabulated else None
             spline = (
                 ParsecRadialSpline.from_positive_grid(
                     potential.radii, radial_grid, grid.settings.stencil_half_width
@@ -829,7 +828,7 @@ def build_periodic_projector_gradients(
             column += len(channel_columns)
             for harmonic_index in range(len(channel_columns)):
                 signs.append(sign)
-                labels.append((atom_index, angular_momentum, harmonic_index))
+                labels.append((atom_index, angular_momentum, channel.label_offset + harmonic_index))
             for support_rows, relative, radius, phase in images:
                 if tabulated:
                     # nonloc.F90: rnorm = max(|d|, rs(2)) in w, w' and d/|d|.
@@ -1285,11 +1284,17 @@ def space_group_symmetry_operations(
     search and tolerance of ``symm_forces.f90``); averaging forces over these
     operations is ``symm_forces``' ``F_sym(a) = (1/N) sum_T U^T F(T a)``
     written as ``F_sym(T a) += U F(a)`` (the same sum over a group).  The
-    identity (first operation of ``symgen``) comes first.
+    identity (first operation of ``symgen``) comes first.  A magnetic group
+    whose pure translations are held apart from their cosets
+    (:func:`parsec_python.Grid.magnetic_group.compact_translations`) gives
+    every element (:func:`parsec_python.Grid.magnetic_group.every_element`):
+    a unitary element and one with time reversal turn a force alike.
     """
 
+    from ..Grid.magnetic_group import every_element
     from ..Grid.space_group import space_group_atom_images
 
+    group = every_element(group)
     vectors = np.asarray(lattice_vectors, dtype=np.float64)
     images = space_group_atom_images(group, vectors, atoms)
     rotations = np.asarray(group.cartesian_rotations, dtype=np.float64).reshape(-1, 3, 3)
@@ -1355,8 +1360,11 @@ def reduced_kpoint_operations(system, result):
     if group is None or group.order <= 1 or k_points is None:
         return None
     weights = np.asarray(getattr(result, "k_weights", np.ones(len(k_points))), dtype=float)
-    reduced = getattr(system.input, "monkhorst_pack_shift", None) is not None or bool(
-        weights.size > 1 and np.any(weights != weights[0])
+    reduced = (
+        getattr(system.input, "monkhorst_pack_shift", None) is not None
+        # (the wedge of a generalized grid, whose weights may all be equal)
+        or bool(getattr(system.input, "kpoint_wedge_list", False))
+        or bool(weights.size > 1 and np.any(weights != weights[0]))
     )
     if not reduced:
         return None
@@ -1576,6 +1584,85 @@ def periodic_force_fields(system, result) -> tuple[np.ndarray, np.ndarray, np.nd
     return density, residual, meta_gga_core_potential(result, xc)
 
 
+def kpoint_force_operators(system, k_point, slopes: str | None = None):
+    """``(projectors, gradients)`` of the nonlocal force of these routines at ``k_point``: the Bloch projectors of
+    :func:`parsec_python.V_ion.build_nonlocal_projectors` and their gradients (:func:`build_periodic_projector_gradients`
+    with the radial slopes ``slopes``, :func:`radial_slope_setting` where ``None``) of the atoms of ``system``."""
+
+    specifications = system.input.pseudopotentials
+    lattice = np.asarray(system.input.periodic_cell.lattice_vectors, dtype=np.float64)
+    atoms = system.atoms
+    return (
+        build_nonlocal_projectors(system.grid, atoms, system.pseudopotentials, specifications, lattice, k_point=k_point),
+        build_periodic_projector_gradients(
+            system.grid,
+            atoms,
+            system.pseudopotentials,
+            specifications,
+            lattice,
+            k_point,
+            radial_slopes=radial_slope_setting() if slopes is None else slopes,
+        ),
+    )
+
+
+class KPointNonlocalForceTerms:
+    """The nonlocal force of these routines (:func:`compute_periodic_forces`) as the ``extras`` of a k-point job whose
+    solver keeps no orbitals: the ranks of the MPI k-point pools (``KPointJob.extras_by_columns``) each sum the force of
+    their columns of a task in the last SCF step, and the solver sums the parts over the ranks.
+
+    ``k_points`` and ``weights`` are those of the loop (the weights its result keeps as ``k_weights``), task ``t`` is
+    k-point ``t % len(k_points)`` (the channels of a collinear spin loop follow one another), ``degeneracy`` 2 for the
+    orbitals of an unpolarized loop and 1 for those of one spin channel.  :meth:`set_occupations` takes the occupations
+    of every task of that last step before the solver's force pass.  A task's columns are copied to the host and its
+    force is :func:`periodic_nonlocal_forces` of the operators of :func:`kpoint_force_operators`, as for the orbitals
+    of one process (the sum over the ranks is that of one process to round-off).
+    """
+
+    def __init__(self, system, k_points, weights, *, degeneracy: float) -> None:
+        self.system = system
+        self.k_points = np.asarray(k_points, dtype=np.float64)
+        self.weights = np.asarray(weights, dtype=np.float64)
+        self.degeneracy = float(degeneracy)
+        self.slopes = radial_slope_setting()
+        self.final_occupations: dict[int, np.ndarray] = {}
+        self._operators: dict[int, tuple] = {}
+
+    def set_occupations(self, occupations_by_task) -> None:
+        self.final_occupations.update(
+            (task, np.asarray(values, dtype=np.float64)) for task, values in enumerate(occupations_by_task)
+        )
+
+    def clear(self) -> None:
+        """Drop the operators of the last k-point (after the force pass)."""
+        self._operators.clear()
+
+    def __call__(self, task, vectors, xp=np, columns=None) -> np.ndarray:
+        k_index = int(task) % int(self.k_points.shape[0])
+        occupations = self.final_occupations[int(task)]
+        if columns is not None:
+            occupations = occupations[np.asarray(columns, dtype=np.int64)]
+        operators = self._operators.get(k_index)
+        if operators is None:
+            # one k-point at a time, as compute_periodic_forces
+            self._operators.clear()
+            operators = self._operators[k_index] = kpoint_force_operators(
+                self.system, self.k_points[k_index], self.slopes
+            )
+        operator, gradients = operators
+        get = getattr(vectors, "get", None)
+        host = np.asarray(get() if get is not None else vectors)
+        return periodic_nonlocal_forces(
+            operator,
+            gradients,
+            host,
+            occupations,
+            len(self.system.atoms),
+            weight=float(self.weights[k_index]),
+            degeneracy=self.degeneracy,
+        )
+
+
 def compute_periodic_forces(
     system,
     result,
@@ -1628,7 +1715,16 @@ def compute_periodic_forces(
     slopes = radial_slope_setting()
     k_points = getattr(result, "k_points", None)
     separable = np.zeros((len(atoms), 3))
-    if k_points is not None:
+    if k_points is not None and getattr(result, "k_wavefunctions", None) is None and (
+        getattr(result, "nonlocal_forces", None) is not None
+    ):
+        # A loop on the MPI k-point pools, which gather no orbitals: the ranks summed the nonlocal force of their
+        # columns in its last step (KPointNonlocalForceTerms), the same blocks as below
+        separable = np.array(result.nonlocal_forces, dtype=np.float64)
+        completion = reduced_kpoint_operations(system, result)
+        if completion is not None:
+            separable = symmetrize_forces(separable, completion)
+    elif k_points is not None:
         # The blocks come k-point by k-point (both spin channels of one
         # k-point together): one set of Bloch projectors at a time.
         cache: dict[bytes, tuple] = {}
@@ -1636,25 +1732,7 @@ def compute_periodic_forces(
             key = np.asarray(k_point, dtype=np.float64).tobytes()
             if key not in cache:
                 cache.clear()
-                cache[key] = (
-                    build_nonlocal_projectors(
-                        system.grid,
-                        atoms,
-                        system.pseudopotentials,
-                        specifications,
-                        lattice,
-                        k_point=k_point,
-                    ),
-                    build_periodic_projector_gradients(
-                        system.grid,
-                        atoms,
-                        system.pseudopotentials,
-                        specifications,
-                        lattice,
-                        k_point,
-                        radial_slopes=slopes,
-                    ),
-                )
+                cache[key] = kpoint_force_operators(system, k_point, slopes)
             operator, gradients = cache[key]
             separable += periodic_nonlocal_forces(
                 operator,
@@ -1708,9 +1786,11 @@ __all__ = [
     "RADIAL_SLOPES",
     "SLOPES_ENV",
     "SPLINE_CENTER_ENV",
+    "KPointNonlocalForceTerms",
     "PeriodicAtomSymmetryOperation",
     "build_periodic_projector_gradients",
     "compute_periodic_forces",
+    "kpoint_force_operators",
     "interpolant_slope",
     "local_potential_slope",
     "CORE_FORCE_XC_ENV",

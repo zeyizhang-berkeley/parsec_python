@@ -1014,7 +1014,7 @@ def _operator_of_sets(engine, sets, fraction, *, bias: bool = False):
     try:
         applications = engine.exchange(sets, columns="all")
         operator = engine.fock_operator(sets, applications, fraction)
-    except MemoryError:  # cupy.cuda.memory.OutOfMemoryError is one
+    except (MemoryError, np.linalg.LinAlgError):  # cupy.cuda.memory.OutOfMemoryError is one; a singular ACE
         engine.drop_orbitals(sets)
         return None, 0.0
     value = operator_bias(engine, operator, sets, fraction) if bias else 0.0
@@ -1458,8 +1458,10 @@ def run_hybrid_scf(
                     limit = outer + RETURN_ITERATIONS
                 else:
                     stability.abandon("the copies of its orbitals do not fit the device memory: the loop goes on from where it is")
-        elif converged and stability.waiting and tested_result(inner):
-            special = stability.start(engine, sets, float(energies.total), outer)
+        elif converged and stability.waiting and (tested_result(inner) or stability.flip_armed):
+            # (a state with integer occupations: the spin-flip test of PARSEC_FOCK_SPIN_FLIP, which reads the levels of
+            # the inner loop and the grid of the system)
+            special = stability.start(engine, sets, float(energies.total), outer, result=inner, system=system)
             if special is not None:
                 last = False
                 limit = outer + settings.max_iterations
@@ -1484,7 +1486,10 @@ def run_hybrid_scf(
                 note = stability.note
                 if built is None:
                     # The build did not fit the devices: plain steps from the state as it is.
-                    stability.abandon("the operator of the displaced density matrix does not fit the device memory")
+                    stability.abandon(
+                        "the operator of the displaced density matrix could not be built (it does not fit the device "
+                        "memory, or its exchange matrix is not positive definite)"
+                    )
                     occupied_applications = engine.exchange(sets)
                 else:
                     special = True

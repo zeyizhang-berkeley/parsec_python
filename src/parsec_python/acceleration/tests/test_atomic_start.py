@@ -508,6 +508,186 @@ class GuardTests(unittest.TestCase):
                     atomic.atomic_start_min_size()
 
 
+class WorseTests(unittest.TestCase):
+    """The check that sends a first solve from the atomic start back to the random start."""
+
+    def test_the_check(self):
+        start = np.linspace(-2.2, -0.9, 40)
+        self.assertIsNone(atomic.atomic_start_worse(start, -0.85, -0.88, 166.0))
+        self.assertIsNone(atomic.atomic_start_worse(start, -0.85, -0.88, 166.0, start - 0.03))
+        # the cycles may raise the values a little (the random share of the columns); not by a quarter of the spread
+        # (1.3 Ry here)
+        self.assertIsNone(atomic.atomic_start_worse(start, -0.85, -0.88, 166.0, start + 0.3))
+        self.assertIn("raised", atomic.atomic_start_worse(start, -0.85, -0.88, 166.0, start + 0.4))
+        # one or two values, or a degenerate group: the spread is at least WORSE_SPREAD_FLOOR
+        pair = np.array([-1.0, -1.0])
+        self.assertIsNone(atomic.atomic_start_worse(pair, -0.9, -0.9, 166.0, pair + 1.0e-3))
+        self.assertIn("raised", atomic.atomic_start_worse(pair, -0.9, -0.9, 166.0, pair + 1.0e-2))
+        self.assertIsNone(atomic.atomic_start_worse(pair, -1.002, -0.9, 166.0))
+        # a short Lanczos run from a random vector found a level far below the lowest of the start
+        self.assertIn("Lanczos", atomic.atomic_start_worse(start, -2.6, -0.88, 166.0))
+        self.assertIsNone(atomic.atomic_start_worse(start, -2.4, -0.88, 166.0))
+        for lower, upper in ((np.nan, 166.0), (-0.88, np.inf), (170.0, 166.0)):
+            self.assertIn("window", atomic.atomic_start_worse(start, -0.85, lower, upper))
+        self.assertIn("start", atomic.atomic_start_worse(np.append(start[:-1], np.nan), -0.85, -0.88, 166.0))
+        self.assertIn("cycles", atomic.atomic_start_worse(start, -0.85, -0.88, 166.0, np.append(start[:-1], np.inf)))
+
+
+@unittest.skipUnless(_cuda(), "needs a CUDA device")
+class FallbackTests(unittest.TestCase):
+    """A first solve from a start that the check refuses runs again from the random vectors of ``off``, bit for bit;
+    a sector that grows in the spectral bracket of its first solve from the start takes the start again."""
+
+    def _chain(self):
+        from parsec_python.acceleration.backends.cupy import CuPyHamiltonian
+
+        rows = 400
+        laplacian = sp.diags((-np.ones(rows - 1), 2.0 * np.ones(rows), -np.ones(rows - 1)), (-1, 0, 1))
+        potential = -2.0 * np.exp(-((np.arange(rows) - 200.0) / 60.0) ** 2)
+        dense = laplacian.toarray() + np.diag(potential)
+        return CuPyHamiltonian(laplacian, potential, None), np.linalg.eigh(dense)
+
+    def _same(self, result, reference):
+        import cupy as cp
+
+        np.testing.assert_array_equal(cp.asnumpy(result.eigenvalues), cp.asnumpy(reference.eigenvalues))
+        np.testing.assert_array_equal(cp.asnumpy(result.vectors), cp.asnumpy(reference.vectors))
+        self.assertFalse(result.atomic_filled)
+
+    def test_a_start_without_the_lowest_levels(self):
+        from parsec_python.acceleration.Eigensolvers.chebff import run_chebff
+
+        operator, (values, vectors) = self._chain()
+        settings = ChebFFSettings(polynomial_degree=20, filter_cycles=3)
+        with _clean(PARSEC_ATOMIC_START="off"):
+            off = run_chebff(operator, 12, settings=settings)
+        # the levels 40 to 69: a span without the lowest forty
+        operator.atomic_start = lambda wanted: sp.csc_matrix(vectors[:, 40:70])
+        with _clean(PARSEC_ATOMIC_START="on"):
+            refused = run_chebff(operator, 12, settings=settings)
+        self._same(refused, off)
+        self.assertEqual(operator.timing_stats.atomic_start_fallbacks, 1)
+        self.assertIn("Lanczos", operator.atomic_start_fallback)
+        # a start of the lowest levels is taken
+        operator.atomic_start = lambda wanted: sp.csc_matrix(vectors[:, :30])
+        with _clean(PARSEC_ATOMIC_START="on"):
+            taken = run_chebff(operator, 12, settings=settings)
+        self.assertTrue(taken.atomic_filled)
+        self.assertEqual(operator.timing_stats.atomic_start_fallbacks, 1)
+        np.testing.assert_allclose(np.asarray(taken.eigenvalues.get())[:8], values[:8], rtol=0, atol=1e-6)
+
+    def test_cycles_that_raise_the_values(self):
+        from parsec_python.acceleration.Eigensolvers import chebff
+
+        operator, (values, vectors) = self._chain()
+        settings = ChebFFSettings(polynomial_degree=20, filter_cycles=3)
+
+        def power(operator, vectors, **_options):
+            # a filter that amplifies the top of the spectrum (H^20 of a spectrum from -2 to 4, the columns scaled)
+            import cupy as cp
+
+            for _ in range(20):
+                vectors = operator @ vectors
+                vectors = cp.asfortranarray(vectors / cp.linalg.norm(vectors, axis=0)[None, :])
+            return vectors
+
+        with patch.object(chebff, "chebff_filter", power):
+            with _clean(PARSEC_ATOMIC_START="off"):
+                off = chebff.run_chebff(operator, 12, settings=settings)
+            operator.atomic_start = lambda wanted: sp.csc_matrix(vectors[:, :30])
+            with _clean(PARSEC_ATOMIC_START="on"):
+                refused = chebff.run_chebff(operator, 12, settings=settings)
+        self._same(refused, off)
+        self.assertIn("raised", operator.atomic_start_fallback)
+
+    def test_a_partial_start_leads_random_columns(self):
+        import cupy as cp
+
+        from parsec_python.acceleration.Eigensolvers import atomic_start as device
+        from parsec_python.acceleration.Eigensolvers import chebff
+
+        operator, (values, vectors) = self._chain()
+        settings = ChebFFSettings(polynomial_degree=20, filter_cycles=3)
+        with _clean(PARSEC_ATOMIC_START="off"):
+            off = chebff.run_chebff(operator, 40, settings=settings)
+        start = device.device_atomic_start(operator, sp.csc_matrix(vectors[:, :24]), 24)
+        start.partial = True
+        with _clean(PARSEC_ATOMIC_START="on"), patch.object(device, "operator_atomic_start", lambda *_: start):
+            operator.atomic_start = lambda wanted: None
+            seeded = chebff.run_chebff(operator, 40, settings=settings)
+        # the input's cycles from the Lanczos window, as from random vectors; the leading levels those of the start
+        self.assertTrue(seeded.atomic_filled)
+        self.assertEqual(len(seeded.cycles), 3)
+        self.assertEqual(operator.timing_stats.atomic_start_partial, 1)
+        exact = values[:20]
+        np.testing.assert_allclose(cp.asnumpy(seeded.eigenvalues)[:20], exact, rtol=0, atol=1e-6)
+        self.assertEqual(len(off.cycles), 3)
+
+    def test_a_growth_of_the_first_solve_takes_the_start_again(self):
+        from parsec_python.Eigensolvers.eigval import EigvalSettings
+        from parsec_python.Eigensolvers.subspace import SubspaceSettings
+        from parsec_python.acceleration.Eigensolvers.eigval import CuPyEigvalSolver
+
+        operator, (values, vectors) = self._chain()
+        start = vectors[:, :60] + 1e-3 * np.random.default_rng(6).normal(size=(400, 60))
+        operator.atomic_start = lambda wanted: sp.csc_matrix(start)
+        settings = EigvalSettings(
+            initial_method="chebff", safety_buffer=0, chebff=ChebFFSettings(polynomial_degree=12, filter_cycles=3),
+            subspace=SubspaceSettings(polynomial_degree=8, degree_delta=1))
+        with _clean(PARSEC_ATOMIC_START="on"):
+            solver = CuPyEigvalSolver(operator, settings=settings, retain_vectors_on_device=True,
+                                      compute_subspace_residuals=False)
+            solver.solve(20)
+            self.assertEqual(operator.timing_stats.atomic_start_solves, 1)
+            # the growth of the first solve: the start of the larger count
+            self.assertTrue(solver.allow_atomic_regrow())
+            solver.stage_growth_start(30, settings)
+            grown = solver.solve(30)
+            self.assertEqual(operator.timing_stats.atomic_start_solves, 2)
+            self.assertFalse(operator.atomic_start_regrow)
+            # (one cycle of degree 12: the top of the window to 4e-5)
+            np.testing.assert_allclose(grown.eigenvalues, values[:30], rtol=0, atol=1e-4)
+            np.testing.assert_allclose(grown.eigenvalues[:20], values[:20], rtol=0, atol=1e-6)
+            # a growth without the permission (any later first solve) starts from random vectors, as before
+            solver.stage_growth_start(36, settings)
+            solver.solve(36)
+            self.assertEqual(operator.timing_stats.atomic_start_solves, 2)
+            # after a later pass the growth keeps the saved vectors (sector_growth), not the start
+            solver.solve(36)
+            self.assertFalse(solver.allow_atomic_regrow())
+        with _clean(PARSEC_ATOMIC_START="off"):
+            solver = CuPyEigvalSolver(operator, settings=settings, retain_vectors_on_device=True,
+                                      compute_subspace_residuals=False)
+            solver.solve(20)
+            self.assertFalse(solver.allow_atomic_regrow())
+
+        class Source:
+            # a source whose functions give 25 Ritz pairs (the memo of a sector, _SectorBlocks.usable)
+            def __call__(self, wanted):
+                return sp.csc_matrix(start)
+
+            def usable(self):
+                return 25
+
+        operator.atomic_start = Source()
+        with _clean(PARSEC_ATOMIC_START="on"):
+            solver = CuPyEigvalSolver(operator, settings=settings, retain_vectors_on_device=True,
+                                      compute_subspace_residuals=False)
+            solver.solve(20)
+            starts = operator.timing_stats.atomic_start_solves
+            # fewer pairs than the larger basis: the vectors of the first solve and random columns
+            self.assertFalse(solver.allow_atomic_regrow(30))
+            self.assertTrue(solver.stage_growth_start(30, settings))
+            grown = solver.solve(30)
+            self.assertEqual(operator.timing_stats.atomic_start_solves, starts)
+            np.testing.assert_allclose(grown.eigenvalues[:16], values[:16], rtol=0, atol=1e-5)
+            # a basis that the functions fill takes the start again
+            solver = CuPyEigvalSolver(operator, settings=settings, retain_vectors_on_device=True,
+                                      compute_subspace_residuals=False)
+            solver.solve(20)
+            self.assertTrue(solver.allow_atomic_regrow(24))
+
+
 def _two_chains(rows: int):
     """Two equal decoupled chains (every level twice) and Gaussians on both."""
 
@@ -699,6 +879,24 @@ class DeviceGuardTests(unittest.TestCase):
                 np.testing.assert_allclose(start.values, alone.values, rtol=0, atol=1e-12)
             np.testing.assert_allclose(cp.asnumpy(starts[0].columns(0, 10)), cp.asnumpy(alone.columns(0, 10)),
                                        rtol=0, atol=1e-10)
+            # a growth of the first solve slices the pairs the gate staged (no new block), until a later pass
+            source = operators[0].atomic_start
+            self.assertEqual(source.kept_count(), source.usable())
+            operators[0].atomic_start_regrow = True
+            grown = operator_atomic_start(operators[0], 14)
+            np.testing.assert_allclose(grown.values, device_atomic_start(operators[0], block, 14).values, rtol=0,
+                                       atol=1e-12)
+            source.release_kept()
+            self.assertEqual(source.regrown(), (False, None))
+            operators[0].atomic_start_regrow = False
+            # a sector whose functions give fewer pairs than its basis, the others started: all its pairs, partial
+            short, operators = solver(4)
+            gate_sector_starts(short, [10, 40])
+            self.assertFalse(operator_atomic_start(operators[0], 10).partial)
+            partial = operator_atomic_start(operators[1], 40)
+            self.assertTrue(partial.partial)
+            self.assertEqual(partial.count, operators[1].atomic_start.usable())
+            self.assertLess(partial.count, 40)
             # three pairs over two sectors of equal levels: the second level of both holds the Fermi level
             opened, operators = solver(3)
             gate_sector_starts(opened, [10, 10])
@@ -718,6 +916,12 @@ class DeviceGuardTests(unittest.TestCase):
             gate_sector_starts(small, [10, 10])
             self.assertNotIn("gated_starts", operators[0].atomic_start.source.__dict__)
             self.assertIsNone(operator_atomic_start(operators[0], 10))
+        with _clean(PARSEC_ATOMIC_START="auto", PARSEC_ATOMIC_START_MIN_SIZE="4000"):
+            # 300 x 10 below the floor beside 300 x 20 above it: the gate gives both their starts
+            mixed, operators = solver(4)
+            gate_sector_starts(mixed, [10, 20])
+            self.assertIsNotNone(operator_atomic_start(operators[0], 10))
+            self.assertIsNotNone(operator_atomic_start(operators[1], 20))
 
 
 if __name__ == "__main__":

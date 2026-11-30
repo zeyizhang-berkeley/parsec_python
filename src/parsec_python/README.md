@@ -145,6 +145,9 @@ Currently supported:
 - high-order Cartesian finite differences;
 - scalar norm-conserving Martins-new pseudopotentials through `l=3`, and
   old-format Martins files (`Pseudopotential_Format: martins_old`);
+- norm-conserving UPF v2 tables with several projectors per channel, scalar or
+  fully relativistic (`Pseudopotential_Format: upf`, see
+  [Pseudopotentials](#pseudopotentials));
 - occupations read from `occup.in` (`Fermi_Temp` negative) in place of a
   Fermi distribution;
 - separable Kleinman--Bylander nonlocal projectors;
@@ -249,7 +252,10 @@ Currently supported:
     images with equal shares of its weight; `centred` folds as before; the
     Fortran-derived routines where they were not requested do the same for a
     mesh with a free finite-difference level below zero,
-    `PARSEC_KPOINT_MESH_GUARD`), and
+    `PARSEC_KPOINT_MESH_GUARD`, and for every mesh of scalar or collinear-spin
+    orbitals of an oblique cell without a hybrid, reduced then by the
+    operations that keep the grid's finite-difference operators,
+    `PARSEC_FORTRAN_MESH_WEDGE`), and
     the density is
     symmetrized over the space group (`Symmetrize_Charge_Density`, then true by
     default); weighted `Kpoint_List` rows (on an oblique cell at the shortest
@@ -291,9 +297,14 @@ Currently supported:
     orbits and the density averaged over the operations (the default routines'
     operations that keep their grid and its finite-difference operators, as their
     `Monkhorst_Pack_Shift` wedge; the space group on the Fortran-derived
-    routines); forces, moving atoms, spinors, slabs and wires, `Create_DOS` and
-    `Output_GW` run every point of the grid of the fewest points (forces of the
-    default routines as its time-reversal pairs); a hybrid functional is refused
+    routines); the forces and `bfgs`/`simple` relaxations of such orbitals run
+    the wedge of the grid they took before (the fewest points or pairs) under
+    the structure's group, their forces completed and averaged over it
+    (`PARSEC_GENERALIZED_FORCE_WEDGE=auto`, since 2026-11-28);
+    molecular dynamics and manual movements, spinors, slabs and wires,
+    `Create_DOS` and `Output_GW` run every point of the grid of the fewest points
+    (forces of the default routines under `off` as its time-reversal pairs); a
+    hybrid functional is refused
     (its exchange needs the points of a Monkhorst-Pack mesh).  parsec.out names
     the grid (points, irreducible points, distance, shift, superlattice) and the
     `Kpoint_Superlattice` and `Kpoint_Superlattice_Shift` blocks that take it
@@ -1956,8 +1967,8 @@ at h = 0.20 / 0.16 bohr:
 
 | functional | 1x1x1 | 2x2x2 | 4x4x4 |
 |---|---|---|---|
-| r2SCAN (libxc) | -0.14 / +0.5, -0.15 / +0.4 | -0.11 / +0.3, -0.10 / +0.3 | -0.09 / +0.3, -0.09 / +0.2 |
-| SCAN (native) | -0.51 / -0.3, -0.59 / -0.9 | -0.09 / +2.2, -0.16 / +2.5 | -0.14 / +4.8, -0.11 / +1.3 |
+| r2SCAN (libxc) | -0.14 / +0.5, -0.15 / +0.4 | -0.11 / +0.3, -0.10 / +0.2 | -0.09 / +0.3, -0.09 / +0.2 |
+| SCAN (native) | -0.51 / -0.3, -0.59 / -0.9 | -0.09 / +1.4, -0.16 / +1.7 | -0.14 / +4.4, -0.11 / +0.8 |
 | TPSS (libxc) | see below | -0.10 / +0.4 (h 0.20) | -0.09 / +0.3 (h 0.20) |
 
 QE's own meta-GGA totals move by up to 1.5e-4 Ry and its SCAN gap by a few
@@ -1965,16 +1976,38 @@ meV between 120 and 250 Ry.
 
 **Limitation: TPSS-type functionals at the Gamma point.** In a periodic cell
 sampled at the Gamma point alone, every occupied orbital can have a zero
-gradient at the same grid points (in Si the bond centres, at the density
-maximum), where `tau` and `sigma` vanish together. The TPSS-type
-functionals (`z = tau_W/tau`; the density form of the gradient under `auto`)
-may then stall or diverge: Si at Gamma stalls at an SRE of 7e-3 at
-h = 0.25 bohr and diverges at h = 0.4, whatever `LibXC_Tau_Threshold` and
-`LibXC_Enforce_FHC` say. Remedies: a k-mesh (TPSS converges with 2x2x2 and
-4x4x4 and matches QE, table above), or `PARSEC_META_GGA_GRADIENT=orbital`
-(converges in 125 and 173 iterations at h = 0.25 and 0.16, `E - E_PBE`
-within 0.05 and 0.25 mRy of QE, the gap within 26 and 7 meV). SCAN and
-r2SCAN (written with `alpha`) are not affected.
+gradient at the same points (in Si the bond centres, at the density
+maximum), where `tau` and `sigma` vanish together. A functional of
+`z = tau_W/tau` (TPSS; the density form of the gradient under `auto`) has
+`vtau` and `vsigma` growing like `1/tau` there: spikes of `vtau` on the grid
+points next to the centres, and a ratio of round-off on a point at the centre.
+Two defaults keep the loop of such a cell in hand: the smooth floor of `tau`
+of the functionals of `z` (`PARSEC_META_GGA_TAU_REGULARIZATION`) and the
+floor of the mixed `vtau`, which keeps Anderson's extrapolation from turning
+the kinetic coefficient `1 + vtau` negative (`PARSEC_META_GGA_VTAU_FLOOR`;
+without it the energy jumped by hundreds of Ry). Si at Gamma (`main.py`, the
+TPSS input of `examples/3d_meta_gga` with `Monkhorst_Pack_Grid 1 1 1`,
+1e-6 Ry; A100, 28 November 2026): h = 0.25 bohr converges in 181
+iterations (45 to the default 2e-4 Ry; 200 without the two, stalled at an
+SRE of 3e-2 to 0.17), `E - E_PBE` 0.25 mRy above QE's and the gap 65 meV
+below it; h = 0.40 in 21 (22). At h = 0.16 the loop still stalls (an SRE of
+0.07 to 0.3 in the last 100 of 200 iterations, also with `Chebyshev_Degree`
+30 or the factor 1e-2 of the floor): the spikes beside the centres widen the
+spectrum the filter covers, and its subspaces do not converge from step to
+step. A k-mesh avoids it: the 2x2x2 and 4x4x4 rows above converge in 18 and
+17 iterations, bit for bit with and without the two switches. SCAN and r2SCAN
+(written with `alpha`) are not affected.
+With `Spin_Polarization` such a cell met a NaN of libxc's polarized TPSS:
+`vsigma` where the gradients of the two channels are anti-parallel round-off
+with `|grad n|^2 = 0` (on the atoms, once the channels have become equal),
+which ended the loop (`Integral_{Vxc*rho} = nan`); there the flux of the
+potential vanishes with the gradients, and a non-finite `vsigma` of a point
+whose reduced gradient is below 1e-20 is now zero (`V_xc.meta_gga.guard_flat_vsigma`,
+host and device; nothing changes where every value is finite). Si at Gamma
+with spin then converges at h = 0.40 bohr (22 iterations on an A100, 24 on
+the CPU, the energy of the unpolarized loop within 3e-9 Ry); at h = 0.25 the
+spin loop still ends 200 iterations unconverged (an SRE of 1e-3 to 0.18 in
+the last 100 under the defaults, 0.05 to 0.64 with both switches `off`).
 
 ### What is refused
 
@@ -1996,8 +2029,10 @@ devices than sectors.
 | `PARSEC_META_GGA_GRADIENT` | `auto` | `auto`, `orbital` or `density`: the density gradient (see Method) |
 | `PARSEC_META_GGA_ANDERSON` | `weighted` | `weighted` or `plain`: the inner products of Anderson's least squares |
 | `PARSEC_META_GGA_MIXING` | `joint` | `joint` mixes `(V, vtau[, W])`; `output` takes `vtau_out` unmixed and `linear` mixes `vtau` linearly (density form only) |
+| `PARSEC_META_GGA_VTAU_FLOOR` | `auto` | `auto` holds the mixed `vtau` of the next Hamiltonian at or above `min(-1/2, min vtau_out)` of the iteration, so that Anderson's extrapolation cannot turn the kinetic coefficient `1 + vtau` negative (a fixed point is never cut; where it acts the log prints a NOTE); `off` keeps the mixed `vtau` as it is |
 | `PARSEC_META_GGA_FILTER_BOUND` | `gershgorin` | the filter's upper bound with the orbital term: `gershgorin` adds the term's Gershgorin bound to the last bound without it (safe; H2O at h = 0.16-0.20 bohr takes 36-42 % more SCF time than without it, k04 none); `targeted` runs a second short Lanczos recurrence from the term's largest rows; `lanczos` leaves the term out (comparisons only; the filter can fail) |
 | `PARSEC_META_GGA_DENSITY_CUT` | `off` | `low,high` (bohr^-3): below `low` the energy is the functional's own `alpha = 1` GGA limit `e(n, sigma, tau_W + tau_unif)`, between `low` and `high` a quintic switch in `log n`, with exact derivatives |
+| `PARSEC_META_GGA_TAU_REGULARIZATION` | `auto` | a functional of `z = tau_W/tau` (TPSS-type, found by a probe) sees `tau + tau_r exp(-tau/tau_r)`, `tau_r = 3e-3 tau_unif(n)`, where every orbital is flat (`tau < 0.12 tau_unif`, else `tau` exactly), with exact derivatives; a positive number sets the factor; `off` gives `tau` as it is. SCAN and r2SCAN are not affected (see the limitation above) |
 | `PARSEC_SCAN_TAU_FLOOR` | - | `weizsaecker` floors `tau` at `tau_W` for the native SCAN |
 
 ## Spin polarization
@@ -2127,7 +2162,8 @@ in a later step of a relaxation from the potentials of the previous structure,
 as an `off` relaxation, with new subspaces (equal to `off` within the SCF
 tolerance). Forces, outputs and the next steps of a relaxation then use the
 full grid. `auto` keeps the full grid, and says why in `orbital_symmetry`,
-without a point group, with `--symmetry off`, on a CPU backend, with LDA+U,
+without a point group, with `--symmetry off`, on a CPU backend under `PARSEC_CPU_SECTORS=off` (the CPU backends take
+the sectors since 2026-11-28), with LDA+U,
 `Symmetrize_Charge_Density`, `PARSEC_CUPY_RITZ_HANDOVER=triangular` or, in
 one process, `PARSEC_CUPY_DISTRIBUTED_FILTER=1` (the ranks of the MPI
 full-SCF runner keep the sectors with it since 2026-11-22). A restart (`Restart_Run`) of a
@@ -2336,6 +2372,48 @@ functions only, so the input supplies the rest, as for Fortran PARSEC:
 `Pseudopotential_Format: martins_wang` reads `<Atom_Type>_POTRW.DAT`, which
 names its channels, occupations, ionic charge and local channel itself: the
 input gives only `Core_Cutoff_Radius` and no `Local_Component`.
+`Pseudopotential_Format: upf` (not a format of PARSEC 1.5) reads a
+norm-conserving UPF v2 table, `<Atom_Type>.upf` or `.UPF` (or the file of
+`Pseudopot_File`), scalar-relativistic or fully relativistic, with several
+projectors per channel and their coefficients `D_ij`: the tables of ONCVPSP
+and of the PseudoDojo ([Pseudopotential/upf.py](Pseudopotential/upf.py)).
+The file names its local potential (no `Local_Component`; parsec.out reports
+it as the channel `l_max + 1`), its atomic valence density (as `Read_VCD`)
+and its core density. With `SO_PSP: .true.` a fully relativistic table gives
+its spin-orbit operator `sum D_i |beta_i> P_j <beta_i|` exactly: the n-th
+projectors of `j = l - 1/2` and `j = l + 1/2` of a channel form one pair of
+PARSEC's `vionr`/`vsor` form (a pair of opposite signs two pairs with a zero
+partner), each pair index one set of the eight spin-orbit columns of an atom;
+without `SO_PSP` the average of that operator over the spin directions
+(`sum D_i c_j |beta_i><beta_i|`, `c_j = (l + 1)/(2l + 1)` or `l/(2l + 1)`).
+Projectors up to `l = 2` (the spin-orbit operator holds `l = 1, 2`); forces
+and relaxations take the gradients of every projector. `Double_Grid_Order`
+above 1 and the `Alpha_Filter` filter of PARSEC 1.5 are refused;
+`PARSEC_LOCAL_FILTER` filters the local potential and the projectors as for
+the other tables: each projector of the file once, and the scalar channels
+and spin-orbit pairs are made of the filtered projectors (the filter is
+linear), so that the runs with and without `SO_PSP` take the same projectors
+and the operator keeps the form of the file's. In a wire or slab the
+compensating Gaussian of a UPF species takes the largest projector cutoff of
+the file as `rcore` (a table without projectors the radius from which its
+local potential is `-2Z/r` to 1e-3). The package holds no fully relativistic
+table; the semilocal UPF tables of its libraries (`src/pp_generation/NCPPs`
+and `CoreHole_NCPPs`, next to their POTRE twins) are read through
+`Pseudopot_File` where their channels stop at `l = 2` (those with an f
+channel are refused). Against Quantum ESPRESSO 7.5 with the same tables of
+the PseudoDojo (v0.4, PBE, fully relativistic and scalar-relativistic; 1000 K,
+the same Gamma-centred meshes, grid step 0.17 bohr against 110 to 200 Ry): the
+levels at Gamma with spin-orbit coupling and moments along z of primitive bcc
+Fe, fcc Ni and hcp Co agree within 1.1, 1.4 and 1.8 meV (the 3p levels, split
+by about 1 eV, within 0.6 meV), the z components of the moments within 0.01
+Bohr magnetons, the
+spin-orbit energies `F(SO_PSP) - F(SO_PSP: .false.)` of Fe (-2.502 mRy per
+atom), Ni (-3.476) and Co (-3.052) within 1e-3 mRy, and the free energies
+within 0.8 to 1.5 mRy per atom (Co with the step converged). The filter
+matters for the hard semicore tables: with `PARSEC_LOCAL_FILTER=off` the bcc
+Fe cell of two atoms lies 30 mRy below Quantum ESPRESSO at 0.17 bohr, with
+the filter 1.8 mRy (Ni and Co move by 0.4 and 1.8 mRy); the spin-orbit
+energies agree either way.
 `Pseudopotential_Format: fhipp` reads an FHI98PP `<Atom_Type>_FHIPP.DAT`
 with `Potential_Num`, `Local_Component`, `Core_Cutoff_Radius`,
 `Electron_Per_Orbital` and, for its core density,
@@ -2447,7 +2525,8 @@ Eigensolver and SCF controls (`Input/solver_options.py`, measured in the 1.5 rou
   (the `nscf` output prints the residuals without one).
 - The later-SCF Chebyshev degree may be lowered by one at the end of every iteration after the fourth (PARSEC 1.5's
   `iter > 4`; before 4 November 2026 after the fifth). `Chebyshev_Degree_Decrease_After: 5` (an extension of this port) gives the earlier rule bit
-  for bit; `Convergence_Criterion_Approach` (default 100 x `Convergence_Criterion`; 1.5's is 2 x) sets the SRE below
+  for bit; `Convergence_Criterion_Approach` (default 100 x `Convergence_Criterion`, as PARSEC 1.4; opt-in 10 x
+  and 1.5's 2 x through `PARSEC_APPROACH_CRITERION`) sets the SRE below
   which it happens. 1.5 never raises the degree again within the loop, nor does this port by default; the opt-in
   `PARSEC_FILTER_DEGREE_STALL=auto` (since 23 November 2026) gives a loop that goes twenty iterations without
   halving its weighted SRE after the first drop its starting degree back, which rescues loops that stall there

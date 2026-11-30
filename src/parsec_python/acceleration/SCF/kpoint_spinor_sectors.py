@@ -2096,13 +2096,15 @@ class SpinorSectorKPointSolver:
                 operations.add((int(plan.antiunitary), -1))
         return split[0].cell, sorted(operations)
 
-    def whole_states(self, working: int) -> dict[int, Any]:
+    def whole_states(self, working: int, device: bool = False) -> dict[int, Any]:
         """The Ritz states of the k-points as subspaces of the whole grid of ``working`` columns each, on the host, for
         a solver with one task per k-point (the stability test, :mod:`.noncollinear_stability`): the Ritz pairs of the
         solved sectors and of their Kramers partners, the lowest ``working`` of their union unfolded to whole-grid
         spinors (orthonormal: the sectors are orthogonal), seeded random columns orthogonal to them where the union holds
         fewer; the state of a k-point solved whole as it is.  A k-point whose sectors hold no device Ritz state in the
-        u gauge is left out (its solver then starts afresh)."""
+        u gauge is left out (its solver then starts afresh).  ``device``: each unfolded subspace is moved to the current
+        CuPy device as it is made (a C-ordered copy, as the solver uploads a host block), so that the host holds one
+        k-point at a time (``PARSEC_STABILITY_STATE_STORAGE=auto``)."""
 
         from ..Eigensolvers.chebff_spinor import SpinorEigvalState
 
@@ -2166,6 +2168,10 @@ class SpinorSectorKPointSolver:
                 vectors[:, len(kept):] = np.linalg.qr(extra)[0]
                 values = np.concatenate([values, np.full(working - len(kept), float(np.max(values, initial=0.0)))])
             bounds = [state.filter_lower_bound for state in states.values() if state.filter_lower_bound is not None]
+            if device:
+                import cupy as cp
+
+                vectors = cp.asarray(np.ascontiguousarray(vectors))
             found[k_index] = SpinorEigvalState(
                 vectors=vectors,
                 eigenvalues=values,

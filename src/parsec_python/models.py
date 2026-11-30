@@ -379,10 +379,10 @@ class SpeciesPotential:
         """Validate what the input adds to a pseudopotential file."""
 
         pseudo_format = str(self.pseudopotential_format).strip().lower()
-        if pseudo_format not in {"martins_new", "martins_old", "martins_wang", "fhipp"}:
+        if pseudo_format not in {"martins_new", "martins_old", "martins_wang", "fhipp", "upf"}:
             raise ValueError(
                 "pseudopotential_format must be 'martins_new', 'martins_old', "
-                "'martins_wang' or 'fhipp'"
+                "'martins_wang', 'fhipp' or 'upf'"
             )
         object.__setattr__(self, "pseudopotential_format", pseudo_format)
         if self.nonlinear_core_correction and pseudo_format != "fhipp":
@@ -390,6 +390,17 @@ class SpeciesPotential:
                 "nonlinear_core_correction belongs to an fhipp pseudopotential; "
                 "the other formats say in their file whether the core is corrected"
             )
+        if pseudo_format == "upf":
+            # a norm-conserving UPF table (Pseudopotential.upf): its valence density is the file's PP_RHOATOM (its
+            # PP_CHI need not hold every occupied orbital), its local potential takes the channel l_max + 1
+            if any(value is not None for value in (self.number_of_channels, self.electrons_per_orbital,
+                                                     self.core_cutoff_radius)):
+                raise ValueError(
+                    "number_of_channels, electrons_per_orbital and core_cutoff_radius belong to a martins_old "
+                    "pseudopotential; a upf file holds its own"
+                )
+            object.__setattr__(self, "read_valence_density", True)
+            return
         given = (
             self.number_of_channels,
             self.electrons_per_orbital,
@@ -1605,8 +1616,8 @@ class SCFSettings:
     symmetrize_density: bool = False
     van_der_waals: bool = False
     hirshfeld_cells: tuple[int, int, int] = (0, 0, 0)
-    # ``Convergence_Criterion_Approach`` (Ry): ``None`` is PARSEC's default
-    # ``100 * Convergence_Criterion`` (usrinputfile.F90), see
+    # ``Convergence_Criterion_Approach`` (Ry): ``None`` is the default
+    # multiple of ``Convergence_Criterion`` (``PARSEC_APPROACH_CRITERION``), see
     # :attr:`approach_criterion`.
     convergence_criterion_approach: float | None = None
     ionization_energy_difference: float = 0.0
@@ -1713,14 +1724,19 @@ class SCFSettings:
         beyond the fourth (:attr:`degree_decrease_after`) and the weighted SRE
         (the larger of the spin channels) falls below it, the later-SCF
         Chebyshev degree drops by one per iteration, down to 10.  The default
-        ``100 * vconv`` follows the criterion of this loop
-        (``Relaxation_SCF_Upscale`` replaces it); PARSEC 1.5's default is
-        ``2 * vconv`` (usrinputfile.F90:2596-2601 of 1.5), which an explicit
-        ``Convergence_Criterion_Approach`` gives.
+        follows the criterion of this loop (``Relaxation_SCF_Upscale``
+        replaces it): ``100 * vconv`` (PARSEC 1.4) under
+        ``PARSEC_APPROACH_CRITERION=off``, the default; opt-in ``10 * vconv``
+        under ``auto`` and PARSEC 1.5's ``2 * vconv``
+        (usrinputfile.F90:2596-2601 of 1.5) under ``fortran``
+        (:func:`parsec_python.SCF.filter_degree.approach_factor`); an
+        explicit ``Convergence_Criterion_Approach`` holds under every value.
         """
 
         if self.convergence_criterion_approach is None:
-            return 100.0 * self.convergence_criterion
+            from .SCF.filter_degree import approach_factor
+
+            return approach_factor() * self.convergence_criterion
         return self.convergence_criterion_approach
 
     def __post_init__(self) -> None:
@@ -2375,6 +2391,11 @@ class SinglePointInput:
     kpoint_written_ties: bool = False
     """Whether the ties of ``kpoint_tie_images`` are those of a written ``Kpoint_List``, found up to the precision of
     the input (:func:`~parsec_python.Grid.kpoints.written_tie_images`) instead of to round-off."""
+    kpoint_wedge_list: bool = False
+    """Whether ``kpoints`` is the irreducible wedge of a k-point grid under ``space_group`` (its points stand for
+    their stars), whatever its weights: set by the input reader for the forces of a generalized grid's wedge
+    (``PARSEC_GENERALIZED_FORCE_WEDGE``), whose nonlocal forces are completed over the group
+    (:func:`~parsec_python.Forces.periodic.reduced_kpoint_operations`)."""
     force_space_group: object | None = None
     """The operations the forces and the moved positions are averaged over where they are more than those of
     ``space_group`` (a :class:`~parsec_python.Grid.space_group.SpaceGroup`): the operations that map the grid and the
@@ -2440,6 +2461,7 @@ class SinglePointInput:
             "kpoint_shortest_representatives": not self.kpoint_shortest_representatives,
             "kpoint_tie_images": not self.kpoint_tie_images,
             "kpoint_written_ties": not self.kpoint_written_ties,
+            "kpoint_wedge_list": not self.kpoint_wedge_list,
             "force_space_group": self.force_space_group is None,
             "forces_wanted": not self.forces_wanted,
         }
@@ -2682,7 +2704,10 @@ class HybridMeshRouteRecord:
     ``pairs_partly_filled`` on the ``points`` time-reversal pairs of the mesh.  ``instability`` is the outer iteration
     at which dexx rose tenfold above its smallest earlier value (the state the loop approached was unstable), ``None``
     where it did not; ``start_partly_filled`` the partly filled states of the semilocal start (a metal whose Fock loop
-    ends with every state 0 or 1 has ``partly_filled`` 0).  It is no SCF iteration and carries no levels of its own."""
+    ends with every state 0 or 1 has ``partly_filled`` 0); ``level_change`` the largest change of the density matrix
+    of a k-point of the wedge by the average over the operations its images need at the last inner loop
+    (``PARSEC_HYBRID_WEDGE_LEVELS``, :mod:`parsec_python.SCF.wedge_levels`).  It is no SCF iteration and carries no
+    levels of its own."""
 
     route: str
     points: int
@@ -2695,6 +2720,7 @@ class HybridMeshRouteRecord:
     reason: str = ""
     instability: int | None = None
     start_partly_filled: int = 0
+    level_change: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -3233,6 +3259,10 @@ class SpinPolarizedSinglePointResult:
     meta_gga: object | None = field(default=None, repr=False)
     """A meta-GGA with k-points: the :class:`parsec_python.SCF.meta_gga.MetaGGARecord` of the loop (as
     :class:`SinglePointResult`); ``None`` otherwise."""
+    nonlocal_forces: np.ndarray | None = None
+    """``(atoms, 3)`` nonlocal force of both channels of a k-point loop that keeps no orbitals (the MPI k-point pools,
+    ``compute_forces="fortran"`` of :func:`parsec_python.SCF.kpoints.run_scf_kpoints_spin_polarized`), summed from the
+    orbitals of every task in its last step; ``None`` otherwise."""
 
     @property
     def magnetic_moment(self) -> float:

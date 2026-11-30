@@ -91,7 +91,11 @@ def setup_option_details(problem, selection) -> tuple[tuple[str, str], ...]:
 def hash_pseudopotential_setup(digest, specification: SpeciesPotential) -> None:
     """Add the non-default set-up options of one species to ``digest``."""
 
-    from parsec_python.Pseudopotential.local_filter import local_filter_setting
+    from parsec_python.Pseudopotential.local_filter import (
+        LOCAL_FILTER_MASK_DEFAULT,
+        local_filter_mask_setting,
+        local_filter_setting,
+    )
     from parsec_python.Pseudopotential.radial_quadrature import kb_quadrature_setting
 
     if kb_quadrature_setting() != "trapezoid":
@@ -99,6 +103,9 @@ def hash_pseudopotential_setup(digest, specification: SpeciesPotential) -> None:
     if local_filter_setting() != "off":
         # the local potential tables filtered to the grid (PARSEC_LOCAL_FILTER); off keeps the key of before
         digest.update(f"local-filter-{local_filter_setting()}".encode("utf-8"))
+        if local_filter_mask_setting() != LOCAL_FILTER_MASK_DEFAULT:
+            # PARSEC_LOCAL_FILTER_MASK; the default keeps the key of before
+            digest.update(f"local-filter-mask-{local_filter_mask_setting()}".encode("utf-8"))
     if getattr(specification, "old_interpolation", False):
         digest.update(b"old-interpolation")
     if getattr(specification, "has_fourier_filter", False):

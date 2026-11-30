@@ -489,6 +489,10 @@ def release_system(system) -> None:
 
 
 def _free_device_pools() -> None:
+    import sys
+
+    if "cupy" not in sys.modules:
+        return  # (a run on a CPU backend, which imports no CuPy and creates no CUDA context)
     try:
         from ..backends.cupy import require_cupy
 

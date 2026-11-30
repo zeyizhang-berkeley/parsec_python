@@ -356,7 +356,10 @@ class RefusalTests(unittest.TestCase):
         translation = _translation(write_oxygen(self.folder / "o2_ts", extra=TS))
         with mock.patch.dict(os.environ, {"PARSEC_GAMMA_SPIN_SECTORS": "auto", **_all("on")}):
             self.assertTrue(gamma_spin_on_sector_route(translation, mpi=False, backend_is_cupy=lambda: True))
+            # --mpi: the k-point pools; PARSEC_MPI_GAMMA_SPIN=on: every rank as one process
             self.assertFalse(gamma_spin_on_sector_route(translation, mpi=True, backend_is_cupy=lambda: True))
+            with mock.patch.dict(os.environ, {"PARSEC_MPI_GAMMA_SPIN": "on"}):
+                self.assertTrue(gamma_spin_on_sector_route(translation, mpi=True, backend_is_cupy=lambda: True))
         with mock.patch.dict(os.environ, {"PARSEC_GAMMA_SPIN_SECTORS": "auto", **_all("off")}):
             # the 1x1x1 k-point driver, as before
             self.assertFalse(gamma_spin_on_sector_route(translation, mpi=False, backend_is_cupy=lambda: True))
@@ -530,7 +533,16 @@ class LDAUSpinFullGridTests(unittest.TestCase):
             self.assertFalse(self.route(antiferromagnetic, fits=False))  # the full grid does not fit one device
             self.assertFalse(self.route(antiferromagnetic, symmetry_on=True))  # --symmetry on asks for the sectors
             self.assertFalse(self.route(replace(antiferromagnetic, compute_forces=True)))
-            self.assertFalse(gamma_spin_on_sector_route(antiferromagnetic, mpi=True, backend_is_cupy=lambda: True))
+            # (--mpi: the k-point pools; every rank as one process under PARSEC_MPI_GAMMA_SPIN=on)
+            with mock.patch.dict(gamma_features.MINIMUM_ENTRIES), mock.patch.object(
+                __import__("parsec_python.acceleration.driver", fromlist=["spin_full_grid_plan"]),
+                "spin_full_grid_plan", return_value=mock.Mock(fits_one_device=True),
+            ):
+                self.assertFalse(gamma_spin_on_sector_route(antiferromagnetic, mpi=True, backend_is_cupy=lambda: True))
+                with mock.patch.dict(os.environ, {"PARSEC_MPI_GAMMA_SPIN": "on"}):
+                    self.assertTrue(
+                        gamma_spin_on_sector_route(antiferromagnetic, mpi=True, backend_is_cupy=lambda: True)
+                    )
             self.assertFalse(gamma_spin_on_sector_route(antiferromagnetic, mpi=False, backend_is_cupy=lambda: False))
 
 

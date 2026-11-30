@@ -18,9 +18,12 @@ fails is dropped: the calculation compiles and reports what it needs itself.
 
 The threads load the modules on a device of the process (the first of ``PARSEC_CUPY_DEVICES``) and launch nothing,
 but for the kernels of CuPy's own elementwise, indexing and reduction routines that the generalized Rayleigh-Ritz of
-the k-point solver takes (:func:`..Eigensolvers.chebff_spinor.warm_generalized_ritz`): CuPy compiles those only where
-they are launched, so that task runs the step once on blocks of 64 x 8 elements on a stream of its own that does not
-wait for the default stream, and drops the numbers.
+the k-point solver takes (:func:`..Eigensolvers.chebff_spinor.warm_generalized_ritz`), that the short Lanczos
+bound and the generalized Rayleigh-Ritz of the first solve of a cluster or a Gamma cell take
+(:mod:`..Eigensolvers.warm_first_solve`) and the structure-factor series of the local ionic potential of a cell
+(:func:`..V_ion.periodic_local_device.warm_kernels`): CuPy compiles those only where they are launched, so those
+tasks run the step once on small blocks on a stream of their own that does not wait for the default stream, and
+drop the numbers.
 An MPI rank that sees several devices and has not been given its own does not compile ahead (it could pick a
 device another rank uses).
 """
@@ -197,6 +200,124 @@ def _generalized_ritz_tasks(problem, scf, kpoint_solver: bool) -> list[Task]:
             Task(("generalized_ritz", "real"), _generalized_ritz(False))]
 
 
+def _first_solve(steps: tuple[str, ...]) -> Callable[[Any, int], Any]:
+    # the device steps of the first solve of a cluster or a Gamma cell, one after the other on one thread, in the order
+    # the run takes them: the module of the pseudo-atomic start ("atomic_start", Eigensolvers/atomic_start.py, formed
+    # in the preparation), the short Lanczos bound ("lanczos") and the generalized Rayleigh-Ritz step
+    # ("generalized_ritz") run once on a small block (Eigensolvers/warm_first_solve.py)
+    def run(cp, device_id: int) -> None:
+        from ..Eigensolvers import warm_first_solve
+        from ..Eigensolvers.atomic_start import _module
+
+        for step in steps:
+            if step == "atomic_start":
+                _module(cp)
+            else:
+                getattr(warm_first_solve, f"warm_{step}")(cp)
+
+    return run
+
+
+def _periodic_local(part: str) -> Callable[[Any, int], Any]:
+    # one stage of the structure-factor series, or the short-range kernel, of the local ionic potential of a cell on the
+    # device (V_ion/periodic_local_device.py, PARSEC_PERIODIC_SETUP_DEVICE), run once on a small cell
+    def run(cp, device_id: int) -> None:
+        from ..V_ion.periodic_local_device import warm_kernels
+
+        warm_kernels(cp, part)
+
+    return run
+
+
+def _gamma_alone(problem) -> bool:
+    """Whether ``problem`` samples no k-point but the Gamma point: a cluster, a cell without a mesh or a list, a mesh of
+    one unshifted point or a list of the zero vector alone."""
+
+    import numpy as np
+
+    dimensions = getattr(problem, "monkhorst_pack_dimensions", None)
+    points = getattr(problem, "kpoints", None)
+    if points is not None:
+        found = np.asarray(points, dtype=np.float64)
+        return found.ndim == 2 and found.shape[0] == 1 and not np.any(found[0, :3])
+    if dimensions is None:
+        return True
+    shift = getattr(problem, "monkhorst_pack_shift", None)
+    return all(int(value) == 1 for value in dimensions) and (shift is None or not np.any(np.asarray(shift, dtype=float)))
+
+
+def _first_solve_tasks(problem, scf) -> list[Task]:
+    """The task of the first solve of a cluster or a cell at the Gamma point alone (:func:`_gamma_alone`; a mesh solved
+    as the Gamma point of a supercell is planned when the command line has taken that route), whose first solver is
+    CHEBFF or CHEBDAV and whose orbitals are no spinors (:func:`_first_solve`): the module of the pseudo-atomic start
+    of a CHEBFF first solve unless ``PARSEC_ATOMIC_START`` refuses it (``off``, or a spin-polarized run under
+    ``auto``), the short Lanczos bound of every first solve and SUBSPACE pass, the generalized Rayleigh-Ritz step where
+    ``PARSEC_CUPY_GENERALIZED_RITZ`` lets a basis take it (the cycles of the first solve and the later SUBSPACE
+    passes); else none.
+
+    One task, so that one thread compiles them: CuPy generates the source of each of these kernels on the interpreter
+    lock, and three threads that did so beside the preparation of the run delayed it (A100, first runs of three
+    molecules of a core-level series, three runs each: the steps on three threads 6.8, 7.5 and 12.2 s of program
+    time, on one thread 6.3, 7.2 and 11.0 s, without them 8.5, 8.9 and 13.0 s).
+    """
+
+    method = str(getattr(getattr(problem, "eigensolver", None), "method", "chebff") or "chebff").strip().lower()
+    spinors = bool(getattr(scf, "self_consistent_spin_orbit", False) or getattr(scf, "noncollinear", False))
+    if method not in ("chebff", "chebdav") or spinors or not _gamma_alone(problem):
+        return []
+    steps = []
+    if method == "chebff":
+        from parsec_python.Eigensolvers.atomic_start import atomic_start_setting
+
+        try:
+            setting = atomic_start_setting()
+        except ValueError:  # (refused at the preparation)
+            setting = "off"
+        if setting == "on" or (setting == "auto" and not bool(getattr(scf, "spin_polarized", False))):
+            steps.append("atomic_start")
+    steps.append("lanczos")
+    from ..Eigensolvers.rayleigh_ritz import generalized_ritz_requested
+
+    try:
+        # whether any basis may take it (a work far above the threshold of the policy)
+        generalized = generalized_ritz_requested(1 << 30, 1 << 12)
+    except ValueError:  # (refused at the preparation)
+        generalized = False
+    if generalized:
+        steps.append("generalized_ritz")
+    return [Task(("first_solve", *steps), _first_solve(tuple(steps)))]
+
+
+def _periodic_local_tasks(problem) -> list[Task]:
+    """The tasks of :func:`_periodic_local` where the preparation forms the local ionic potential of the input on the
+    device: a bulk orthorhombic cell (:func:`_device_cell`) of the default routines with atoms, under
+    ``PARSEC_PERIODIC_SETUP_DEVICE=auto``; else none.  The short-ranged kernel always; the three stages of the series,
+    one task each (they compile side by side), where the device sums it (``periodic_local_device.series_on_host``, for
+    the atoms and the grid points that ``Grid_Spacing`` gives the cell).  They are the first thing a periodic
+    preparation compiles."""
+
+    cell = getattr(problem, "periodic_cell", None)
+    if cell is None or not _device_cell(cell) or not getattr(problem, "atoms", None):
+        return []
+    if bool(getattr(getattr(problem, "grid", None), "fortran_routines", False)):
+        return []
+    import numpy as np
+
+    from ..V_ion.periodic_local_device import WARM_PARTS, series_on_host, setup_device_setting
+
+    try:
+        if setup_device_setting() != "auto":
+            return []
+        spacing = float(getattr(problem.grid, "spacing", 0.0) or 0.0)
+        lengths = np.linalg.norm(np.asarray(cell.lattice_vectors, dtype=np.float64), axis=1)
+        points = int(np.prod(np.ceil(lengths / spacing))) if spacing > 0.0 else 0
+        on_host = series_on_host(len(problem.atoms), points)
+    except (ValueError, TypeError, AttributeError):  # (refused or read at the preparation)
+        return []
+    parts = ("short_range",) if on_host else WARM_PARTS
+    return [Task(("periodic_local", part), _periodic_local(part)) for part in parts]
+
+
 def _device_cell(cell) -> bool:
     """A bulk orthorhombic cell, the periodic grid whose functionals the device evaluates (``device_grid_supported``)."""
 
@@ -211,10 +332,12 @@ def _device_cell(cell) -> bool:
 def planned_tasks(problem, *, kpoint_solver: bool = False) -> list[Task]:
     """The compilations ahead for ``problem`` (a ``SinglePointInput``), the largest and earliest needed first.
 
+    A cell whose local ionic potential the device forms takes the kernels of that first (:func:`_periodic_local_tasks`).
     Every device run tests its arrays for finite values (:mod:`.device_checks`), and every cluster builds the
     kernels of its preparation (:data:`_CLUSTER_SETUP`).  Then the semilocal kernels of the functional where the
     device evaluates it: a hybrid's weighted components (and the functional of its start), a GGA or LDA of a
-    cluster or cell, the stencils of a meta-GGA.  Last the generalized Rayleigh-Ritz of the k-point and spinor solver
+    cluster or cell, the stencils of a meta-GGA.  Then the steps of the first solve of a cluster or a Gamma cell
+    (:func:`_first_solve_tasks`).  Last the generalized Rayleigh-Ritz of the k-point and spinor solver
     of one device where the input takes that solver (:func:`_generalized_ritz_tasks`; ``kpoint_solver``: the run keeps
     the k-point mesh of the input).  Only what the input says is
     read: a route the run then does not take leaves its kernels unused.
@@ -234,7 +357,8 @@ def planned_tasks(problem, *, kpoint_solver: bool = False) -> list[Task]:
     hybrid = bool(getattr(scf, "is_hybrid", False))
     libxc = bool(getattr(scf, "is_libxc", False))
     meta = bool(getattr(scf, "is_meta_gga", False))
-    tasks: list[Task] = []
+    # (the local ionic potential of a cell is formed before anything else the preparation compiles)
+    tasks: list[Task] = _periodic_local_tasks(problem) if periodic else []
     if hybrid and not libxc and xc_on_device and device_grid:
         from parsec_python.SCF.hybrid import hybrid_definition, hybrid_functional_of
         from parsec_python.V_xc.semilocal_components import ComponentSemilocal
@@ -253,6 +377,7 @@ def planned_tasks(problem, *, kpoint_solver: bool = False) -> list[Task]:
             tasks.append(Task(("device_xc", start_functional, spin), _device_xc(start_functional, spin)))
         if _isdf_requested():
             tasks.append(Task(("isdf",), _isdf))
+        tasks.extend(_first_solve_tasks(problem, scf))
         tasks.extend(_generalized_ritz_tasks(problem, scf, kpoint_solver))
         return tasks
     tasks.append(checks)
@@ -269,6 +394,7 @@ def planned_tasks(problem, *, kpoint_solver: bool = False) -> list[Task]:
             chosen = False
         if chosen:
             tasks.append(Task(("device_xc", functional, spin), _device_xc(functional, spin)))
+    tasks.extend(_first_solve_tasks(problem, scf))
     tasks.extend(_generalized_ritz_tasks(problem, scf, kpoint_solver))
     return tasks
 

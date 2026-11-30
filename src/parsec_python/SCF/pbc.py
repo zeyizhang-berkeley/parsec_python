@@ -1325,6 +1325,10 @@ def prepare_periodic_single_point(
             "parser does for every input with LDA+U"
         )
     preparation_start = time.perf_counter()
+    from .meta_gga import check_meta_gga_switches
+
+    # PARSEC_META_GGA_VTAU_FLOOR, PARSEC_META_GGA_TAU_REGULARIZATION: an unknown value is refused here
+    check_meta_gga_switches()
     # 1. Geometry, pseudopotentials, and electron count.
     atoms = tuple(problem.atoms)
 

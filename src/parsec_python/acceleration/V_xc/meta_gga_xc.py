@@ -297,6 +297,7 @@ class DeviceMetaGGAOnOrbits:
             MetaGGASpinXCResult,
             MetaGGAXCResult,
             _floored,
+            guard_flat_vsigma,
             tau_floor_options,
             weizsaecker_chain,
             weizsaecker_floor,
@@ -397,6 +398,7 @@ class DeviceMetaGGAOnOrbits:
                 (energy, v_up, v_down, vs_uu, vs_ud, vs_dd, vt_up, vt_down, _, _) = self.evaluator.polarized(
                     up, down, s_uu, s_ud, s_dd, given_up, given_down, None, None
                 )
+                vs_uu, vs_ud, vs_dd = guard_flat_vsigma(cp, up, down, s_uu, s_dd, vs_uu, vs_ud, vs_dd)
                 if floored:
                     v_up, vs_uu, vt_up = weizsaecker_chain(cp, up, s_uu, below_up, v_up, vs_uu, vt_up)
                     v_down, vs_dd, vt_down = weizsaecker_chain(cp, down, s_dd, below_down, v_down, vs_dd, vt_down)

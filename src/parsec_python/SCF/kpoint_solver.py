@@ -25,12 +25,39 @@ other in ``acceleration/tests/test_kpoint_parallel.py``.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator
 
 import numpy as np
 
 from ..Eigensolvers import EigvalSettings, solve_eigval
+
+#: The MPI k-point pool whose ranks are making the Hamiltonian of one of its tasks together (:func:`pool_building`).
+_BUILDING_POOL: ContextVar = ContextVar("parsec_kpoint_pool_building", default=None)
+
+
+@contextmanager
+def pool_building(pool: Any):
+    """Name ``pool`` as the pool whose ranks make the Hamiltonian of a task together, every rank of it the same task
+    at the same point (the solve of :class:`parsec_python.acceleration.SCF.kpoint_pools.MPIPoolKPointSolver`), for the
+    drivers that build the Bloch projectors of a k-point there with the atoms dealt over its ranks
+    (:func:`building_pool`)."""
+
+    token = _BUILDING_POOL.set(pool)
+    try:
+        yield pool
+    finally:
+        _BUILDING_POOL.reset(token)
+
+
+def building_pool() -> Any:
+    """The pool of :func:`pool_building` that is making a Hamiltonian now, or ``None`` (one process, a solver of rows, a
+    call that the ranks of a pool do not make together).  Its ``pool_any(flag)`` and ``projector_builder`` /
+    ``spin_orbit_projector_builder`` are collective over the pool."""
+
+    return _BUILDING_POOL.get()
 
 
 @dataclass
@@ -397,6 +424,7 @@ __all__ = [
     "DEVICE_FIRST_SOLVERS",
     "KPointJob",
     "SerialKPointSolver",
+    "building_pool",
     "device_solver_supports",
     "job_eigval_settings",
     "kept_vectors",
@@ -404,6 +432,7 @@ __all__ = [
     "map_tasks",
     "parallel_backend_report",
     "parallel_backend_uses_device",
+    "pool_building",
     "residual_max",
     "set_parallel_backend",
     "split_pooled",

@@ -613,8 +613,8 @@ class WholeStateTests(unittest.TestCase):
         captured = {}
         original = SpinorSectorKPointSolver.whole_states
 
-        def capture(self, working):
-            found = original(self, working)
+        def capture(self, working, **keywords):
+            found = original(self, working, **keywords)
             captured["states"] = found
             captured["working"] = working
             return found

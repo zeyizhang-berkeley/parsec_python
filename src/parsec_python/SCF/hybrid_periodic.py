@@ -260,13 +260,16 @@ def _split(pooled, blocks) -> list[np.ndarray]:
     return parts
 
 
-def bloch_orbital_sets_of(result, box: GridBox | None = None, stars: MeshStars | None = None) -> tuple[BlochOrbitalSet, ...]:
+def bloch_orbital_sets_of(
+    result, box: GridBox | None = None, stars: MeshStars | None = None, *, changes: list | None = None
+) -> tuple[BlochOrbitalSet, ...]:
     """The Bloch orbital sets of a k-point result: one unpolarized set or the two channels.
 
     ``result`` is one of :func:`parsec_python.SCF.kpoints.run_scf_kpoints`
     (spin weight 2) or :func:`~parsec_python.SCF.kpoints.run_scf_kpoints_spin_polarized`
     (two channels, spin weight 1), with its orbitals kept.  ``stars``: the
-    k-points are an irreducible wedge of the mesh (:func:`hybrid_mesh_stars`).
+    k-points are an irreducible wedge of the mesh (:func:`hybrid_mesh_stars`; ``changes`` receives the change of each
+    channel by :func:`wedge_states`).
     """
 
     if box is None:
@@ -277,11 +280,35 @@ def bloch_orbital_sets_of(result, box: GridBox | None = None, stars: MeshStars |
     k_points = np.asarray(result.k_points, dtype=np.float64)
     weights = np.asarray(result.k_weights, dtype=np.float64)
     if hasattr(result, "occupations_up"):
-        return tuple(
-            bloch_orbital_set(k_points, weights, blocks, _split(pooled, blocks), 1.0, box, stars)
-            for blocks, pooled in zip(vectors, (result.occupations_up, result.occupations_down))
-        )
-    return (bloch_orbital_set(k_points, weights, vectors, _split(result.occupations, vectors), 2.0, box, stars),)
+        sets = []
+        for blocks, pooled in zip(vectors, (result.occupations_up, result.occupations_down)):
+            blocks, values = wedge_states(blocks, pooled, stars, box, changes)
+            sets.append(bloch_orbital_set(k_points, weights, blocks, values, 1.0, box, stars))
+        return tuple(sets)
+    blocks, values = wedge_states(vectors, result.occupations, stars, box, changes)
+    return (bloch_orbital_set(k_points, weights, blocks, values, 2.0, box, stars),)
+
+
+def wedge_states(blocks, pooled, stars, box: GridBox, changes: list | None = None):
+    """``(blocks, occupations)`` of the exchange of one channel of a k-point result: one block (Bloch factors) and one
+    occupation array per k-point of ``blocks`` (``pooled`` their occupations in order).
+
+    On an irreducible wedge (``stars``) of a bulk box under ``PARSEC_HYBRID_WEDGE_LEVELS=auto`` the partly filled
+    states of each representative become the natural orbitals of their density matrix averaged over the operations
+    its images need (:func:`parsec_python.SCF.wedge_levels.averaged_states`; ``changes`` receives the largest change
+    of a density matrix); otherwise the result's blocks and occupations."""
+
+    values = _split(pooled, blocks)
+    if stars is None or getattr(box, "flat", None) is not None:
+        return list(blocks), values
+    from .wedge_levels import averaged_states, wedge_levels_setting
+
+    if wedge_levels_setting() == "off":
+        return list(blocks), values
+    held, values, change = averaged_states(blocks, values, stars, box.shape)
+    if changes is not None:
+        changes.append(float(change))
+    return held, values
 
 
 def hybrid_mesh_stars(system, k_points, k_weights, box: GridBox) -> MeshStars | None:
@@ -840,6 +867,7 @@ class BlochExchange:
                 reason=how,
                 instability=instability,
                 start_partly_filled=started,
+                level_change=float(getattr(self, "_level_change", 0.0) or 0.0) if route == "wedge_partly_filled" else 0.0,
             )
         )
 
@@ -975,7 +1003,11 @@ class BlochExchange:
     # -- the exchange --------------------------------------------------------
 
     def orbital_sets(self, result) -> tuple[BlochOrbitalSet, ...]:
-        return bloch_orbital_sets_of(result, self.box, self.stars)
+        changes: list = []
+        sets = bloch_orbital_sets_of(result, self.box, self.stars, changes=changes)
+        # (the change by the average of the wedge's levels at the last inner loop: BlochExchange.after_loop)
+        self._level_change = max(changes, default=0.0)
+        return sets
 
     def exchange(self, sets, *, columns: str = "occupied", known=None):
         return [
@@ -1224,17 +1256,19 @@ def _any_size_key() -> str | None:
 def _check_kpoint_hybrid_switches() -> None:
     """Read the switches that only the k-point loops of a hybrid read (``PARSEC_KPOINT_SECTOR_LEVELS``,
     ``PARSEC_KPOINT_SECTOR_GUARD_FOCK``, ``PARSEC_HYBRID_KPOINT_SECTORS``, ``PARSEC_HYBRID_IMAGE_PAIRS``,
-    ``PARSEC_HYBRID_WEDGE_SECTOR_STATES``; ``PARSEC_HYBRID_KPOINT_WEDGE`` and ``PARSEC_HYBRID_KPOINT_FORCE_WEDGE``,
-    which the input reader reads for a bulk cell with a Monkhorst-Pack mesh only) before its first loop, so that a bad
-    value is an error before any SCF."""
+    ``PARSEC_HYBRID_WEDGE_SECTOR_STATES``, ``PARSEC_HYBRID_WEDGE_LEVELS``; ``PARSEC_HYBRID_KPOINT_WEDGE`` and
+    ``PARSEC_HYBRID_KPOINT_FORCE_WEDGE``, which the input reader reads for a bulk cell with a Monkhorst-Pack mesh only)
+    before its first loop, so that a bad value is an error before any SCF."""
 
     from ..Grid.kpoints import hybrid_kpoint_force_wedge_setting, hybrid_kpoint_wedge_setting
     from ..V_xc.bloch_exchange import image_pairs_setting
+    from .wedge_levels import wedge_levels_setting
 
     hybrid_kpoint_wedge_setting()
     hybrid_kpoint_force_wedge_setting()
     image_pairs_setting()
     wedge_sector_states_setting()
+    wedge_levels_setting()
     try:
         from ..acceleration.SCF.kpoint_sectors import (
             hybrid_kpoint_sectors_setting,

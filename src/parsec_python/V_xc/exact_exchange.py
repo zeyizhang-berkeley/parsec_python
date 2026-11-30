@@ -87,12 +87,27 @@ ISDF_SETTING = "PARSEC_FOCK_ISDF"
 ISDF_DEFAULT_RANK = 12.0
 
 
+#: The columns of the ACE of the interpolated exchange (``acceleration/Hamiltonian/exchange_isdf.py``): ``auto``
+#: (default) the occupied states and the lowest empty ones of each sector, ``all`` every column, as before.
+ISDF_ACE_SETTING = "PARSEC_FOCK_ISDF_ACE"
+
+
+def isdf_ace_setting() -> str:
+    """``PARSEC_FOCK_ISDF_ACE``: ``auto`` (default) or ``all``; another value is an error."""
+
+    value = os.environ.get(ISDF_ACE_SETTING, "auto").strip().lower() or "auto"
+    if value not in ("auto", "all"):
+        raise ValueError(f"{ISDF_ACE_SETTING} must be auto or all, got {value!r}")
+    return value
+
+
 def fock_isdf_setting() -> float | None:
     """``PARSEC_FOCK_ISDF``: ``None`` for ``off`` (the default), else the rank ``c`` (``on``: :data:`ISDF_DEFAULT_RANK`);
-    another value is an error."""
+    another value is an error.  ``PARSEC_FOCK_ISDF_ACE`` is read and checked here too (:func:`isdf_ace_setting`)."""
 
     import math
 
+    isdf_ace_setting()
     raw = os.environ.get(ISDF_SETTING, "off").strip().lower() or "off"
     if raw == "off":
         return None

@@ -551,6 +551,39 @@ def weizsaecker_chain(xp, density, sigma, below, vrho, vsigma, vtau):
     return vrho, vsigma, vtau
 
 
+#: The reduced gradient ``p`` of the two channels below which a non-finite ``vsigma`` of a polarized meta-GGA is zero.
+FLAT_GRADIENT_P = 1.0e-20
+
+
+def guard_flat_vsigma(xp, up, down, s_uu, s_dd, vs_uu, vs_ud, vs_dd):
+    """``(vs_uu, vs_ud, vs_dd)`` with a non-finite value set to zero where both channels are flat.
+
+    libxc 7.1.2's polarized TPSS correlation returns NaN in all three
+    ``vsigma`` (with a finite energy and ``vrho``) where the gradients of the
+    channels are anti-parallel with ``|grad n|^2 = 0``: ``sigma_ud =
+    -sigma_uu = -sigma_dd`` of round-off (1e-35) at a point where the density
+    is flat by symmetry, the atoms of Si at the Gamma point in a spin loop
+    whose channels have become equal.  There the flux ``2 vsigma grad n`` of
+    the potential vanishes with the gradients, so zero is what the derivative
+    adds; the NaN spread to the neighbours and ended the loop.  The arrays
+    come back untouched where every value is finite (the bits of before), and a
+    non-finite value where the reduced gradient ``p = (sigma_uu + sigma_dd) /
+    (4 (3 pi^2)^(2/3) n^(8/3))`` is at least :data:`FLAT_GRADIENT_P` is left
+    as it is.
+    """
+
+    from .scan import _any
+
+    bad = ~(xp.isfinite(vs_uu) & xp.isfinite(vs_ud) & xp.isfinite(vs_dd))
+    if not _any(bad):
+        return vs_uu, vs_ud, vs_dd
+    density = up + down
+    safe = xp.where(density > 1.0e-30, density, 1.0e-30)
+    reduced = (s_uu + s_dd) / (4.0 * (3.0 * np.pi**2) ** (2.0 / 3.0) * safe ** (8.0 / 3.0))
+    flat = bad & (reduced < FLAT_GRADIENT_P)
+    return tuple(xp.where(flat, 0.0, values) for values in (vs_uu, vs_ud, vs_dd))
+
+
 def tau_floor_options(evaluator) -> dict:
     """The floors an evaluator declares: ``tau_floor = "weizsaecker"`` and ``tau_minimum`` (Hartree, per channel)."""
 
@@ -699,6 +732,7 @@ def meta_gga_xc_spin(
     (energy, v_up, v_down, vs_uu, vs_ud, vs_dd, vt_up, vt_down, vl_up, vl_down) = evaluator.polarized(
         up, down, s_uu, s_ud, s_dd, taus[0], taus[1], laplacians[0], laplacians[1]
     )
+    vs_uu, vs_ud, vs_dd = guard_flat_vsigma(np, up, down, s_uu, s_dd, vs_uu, vs_ud, vs_dd)
     if floored:
         v_up, vs_uu, vt_up = weizsaecker_chain(np, up, s_uu, below_up, v_up, vs_uu, vt_up)
         v_down, vs_dd, vt_down = weizsaecker_chain(np, down, s_dd, below_down, v_down, vs_dd, vt_down)
@@ -933,19 +967,21 @@ def register_meta_gga_provider(provider) -> None:
 def meta_gga_evaluator(scf_settings):
     """The meta-GGA evaluator of an SCF's settings, ``None`` for a functional without ``tau`` or Laplacian."""
 
+    from .tau_regularization import with_tau_regularization
+
     label = getattr(scf_settings, "xc_functional", None)
     factory = NATIVE_META_GGA_FUNCTIONALS.get(label)
     if factory is not None:
-        return _with_density_cut(factory())
+        return with_tau_regularization(_with_density_cut(factory()), key=label)
     known = _PROVIDED.get(label)
     if known is not None:
-        return _with_density_cut(known)
+        return with_tau_regularization(_with_density_cut(known), key=label)
     for provider in _META_GGA_PROVIDERS:
         evaluator = provider(scf_settings)
         if evaluator is not None and getattr(evaluator, "family", None) == "mgga":
             # One evaluator per label and process (a libxc handle is opened once).
             _PROVIDED[label] = evaluator
-            return _with_density_cut(evaluator)
+            return with_tau_regularization(_with_density_cut(evaluator), key=label)
     return None
 
 
@@ -957,12 +993,21 @@ def meta_gga_lines(scf_settings) -> list[str]:
         "scan": " meta-GGA, SCAN of Sun, Ruzsinszky and Perdew (PRL 115, 036402 (2015)), native",
     }
     form, reason = meta_gga_gradient_form(scf_settings)
-    return [
+    lines = [
         f" Exchange-Correlation functional is {label}",
         descriptions.get(label, " meta-GGA"),
         " tau from the orbitals; the first iteration with PBE (vtau = 0)",
         f" density gradient: {form} form ({reason})",
     ]
+    from .tau_regularization import TauRegularizedMetaGGA
+
+    evaluator = meta_gga_evaluator(scf_settings)
+    if isinstance(evaluator, TauRegularizedMetaGGA):
+        lines.append(
+            f" a functional of z = tau_W/tau: tau -> tau + tau_r exp(-tau/tau_r), tau_r = {evaluator.epsilon:g} tau_unif"
+            " (PARSEC_META_GGA_TAU_REGULARIZATION)"
+        )
+    return lines
 
 
 def is_meta_gga(scf_settings) -> bool:

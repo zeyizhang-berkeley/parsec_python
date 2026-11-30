@@ -39,6 +39,32 @@ the AuH spin-orbit cluster at 5e-3 Ry 64 -> 54).  But it lengthens others that c
 the residual histories of 47,297 SCF loops of A100 runs, it would act in 396, of which 181 converged under ``off``.
 Loops whose residual halves within the window (Mn2 antiferromagnetic on one process and on two MPI ranks, Ni32 at
 1000 K, the O2 triplet, C7N, Si8, H2O, CH4) run bit for bit as under ``off``.
+
+``PARSEC_APPROACH_CRITERION`` (:func:`approach_factor`): the default of ``Convergence_Criterion_Approach``, the weighted
+residual below which the degree is lowered, as a multiple of the criterion of the loop (an input that writes the
+label keeps its value under every setting):
+
+* ``off`` (the default): 100 times, the rule of PARSEC 1.4 and of this port before 2026-11-28, bit for bit.  The
+  Fortran reference outputs of the examples come from PARSEC 1.4_DEV, whose headers print the "convergence
+  indicator" at 100 times the criterion; ``PARSEC_FORTRAN_NUMERICS=on`` keeps ``off`` for that reason.
+* ``auto`` (opt-in): 10 times the criterion.
+* ``fortran`` (opt-in): 2 times, PARSEC 1.5's own default (``usrinputfile.F90``).
+
+Under ``off`` a loop at the default criterion of 2e-4 Ry lowers its degree once the residual is below 2e-2 Ry, which a
+magnetic metal may reach within five iterations, long before it converges; the loop that follows depends on the
+subspaces of the lowered filter.  The trade-off of ``auto`` (A100, first runs, one GPU each, 2e-4 Ry unless said):
+bcc Fe2 from antiparallel moments (PBE, 1000 K, 3x3x3 mesh) ends in one of two antiferromagnetic states 29.1 mRy apart
+(free energy) by the round-off of two Rayleigh-Ritz routes equal in exact arithmetic under ``off`` (74 iterations to
+the lower, 126 to the higher; each a self-consistent state, the 2e-4 stops within 6.3e-6 Ry of it), under ``auto``
+both routes take 33 iterations to the higher one, which 1e-5 and 1e-6 Ry reach under ``off``; the bcc Fe2 cube at
+Gamma and 100 K converges in 208 iterations instead of none in 300 (fcc Fe4 and the Fe atom converge under neither);
+XPS final states 3 to 5 % faster (C 1s 7.78 -> 7.41 s, water 16.21 -> 15.75 s), a hBN sheet with PBE and a 6x6x1 mesh
+21 -> 15 iterations (PBE0 37 -> 32); but nanodiamonds with the later degree 15 2 to 9 % slower (C795H300 to C2455H636:
++3.0, +3.5, +2.4, +8.8 %), no state change and the same time in 64 runs of 16 magnetic inputs at 2e-4 and 1e-6 Ry,
+and 158 of the 262 stored example outputs would take another degree schedule.  It is not an accuracy fix (both ends of
+the Fe2 case are self-consistent; every 2e-4 stop of 40 inputs lies within 8.7e-6 Ry of the converged end of its
+path), so it stays opt-in.  ``PARSEC_FILTER_DEGREE_STALL=auto`` measures its decade against the approach criterion:
+under ``auto`` or ``fortran`` its window moves with it.
 """
 
 from __future__ import annotations
@@ -70,6 +96,34 @@ def filter_degree_stall_setting() -> str:
     if value not in ("auto", "off"):
         raise ValueError(f"{SWITCH} must be auto or off, got {value!r}")
     return value
+
+
+APPROACH_SWITCH = "PARSEC_APPROACH_CRITERION"
+#: The value without the variable.
+APPROACH_DEFAULT = "off"
+#: ``Convergence_Criterion_Approach`` of a loop that does not write it, in units of the loop's criterion.
+APPROACH_FACTORS = {"off": 100.0, "auto": 10.0, "fortran": 2.0}
+
+
+def approach_criterion_setting() -> str:
+    """The value of ``PARSEC_APPROACH_CRITERION`` (``off``, ``auto`` or ``fortran``); any other value is an error.
+    Read through :func:`~parsec_python.fortran_numerics.switch_value`: ``PARSEC_FORTRAN_NUMERICS=on`` gives ``off``
+    (the 100 times of PARSEC 1.4_DEV, whose outputs are the Fortran references of the examples) where the variable is
+    not set."""
+
+    from ..fortran_numerics import switch_value
+
+    value = switch_value(APPROACH_SWITCH, APPROACH_DEFAULT) or APPROACH_DEFAULT
+    if value not in APPROACH_FACTORS:
+        raise ValueError(f"{APPROACH_SWITCH} must be auto, off or fortran, got {value!r}")
+    return value
+
+
+def approach_factor() -> float:
+    """The default ``Convergence_Criterion_Approach`` of a loop as a multiple of its criterion (module docstring):
+    100 (``off``, the default), 10 (``auto``) or 2 (``fortran``)."""
+
+    return APPROACH_FACTORS[approach_criterion_setting()]
 
 
 @dataclass
@@ -104,8 +158,10 @@ class LaterFilterDegree:
 
     @classmethod
     def for_loop(cls, degree: int, minimum: int) -> "LaterFilterDegree":
-        """The schedule of a loop that starts at ``degree`` and lowers it to ``minimum`` (the switch read here)."""
+        """The schedule of a loop that starts at ``degree`` and lowers it to ``minimum`` (the switch read here, and
+        ``PARSEC_APPROACH_CRITERION`` validated, so that a loop built through the API refuses an unknown value too)."""
 
+        approach_criterion_setting()
         return cls(degree=degree, minimum=minimum, restore=filter_degree_stall_setting() == "auto")
 
     def after_iteration(self, iteration: int, residual: float, approach: float, decrease_after: int) -> int:
@@ -173,11 +229,16 @@ class LaterFilterDegree:
 
 
 __all__ = [
+    "APPROACH_DEFAULT",
+    "APPROACH_FACTORS",
+    "APPROACH_SWITCH",
     "DEFAULT",
     "LaterFilterDegree",
     "STALL_DECADE",
     "STALL_PROGRESS",
     "STALL_WINDOW",
     "SWITCH",
+    "approach_criterion_setting",
+    "approach_factor",
     "filter_degree_stall_setting",
 ]

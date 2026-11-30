@@ -295,6 +295,19 @@ class MetallicWedgeNoteTests(unittest.TestCase):
         self.assertIn("a metal, held in the state of the wedge", text)
         self.assertIn("On the time-reversal pairs of the mesh its Fock loop may fill", text)
         self.assertNotIn("became unstable", text)
+        self.assertEqual(record.level_change, 0.0)
+        self.assertNotIn("the average over the operations the images need changed", text)
+        # the average of the wedge's levels changed a density matrix at the last inner loop (PARSEC_HYBRID_WEDGE_LEVELS)
+        engine._level_change = 2.0e-3
+        engine.after_loop(None, metal, callback=records.append)
+        record = records.pop()
+        self.assertEqual(record.level_change, 2.0e-3)
+        text = "\n".join(hybrid_mesh_route_lines(record))
+        self.assertIn("the average over the operations the images need changed a density matrix of a k-point by 2.00E-03", text)
+        self.assertIn("a localized level breaks for real", text)
+        with mock.patch.dict(os.environ, {"PARSEC_HYBRID_WEDGE_LEVELS": "off"}):
+            self.assertNotIn("the images need changed", "\n".join(hybrid_mesh_route_lines(record)))
+        engine._level_change = 0.0
         # the wedge that auto took after an insulating start, or that a relaxation carried
         for how in ("start", "carried"):
             engine._wedge_taken = (how, 8, 8, 16)

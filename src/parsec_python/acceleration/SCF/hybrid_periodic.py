@@ -42,6 +42,7 @@ from parsec_python.SCF.hybrid_periodic import (
     BlochChannelExchange,
     BlochExchange,
     PeriodicFockOperator,
+    wedge_states,
 )
 from parsec_python.V_xc.bloch_exchange import BlochOrbitalSet, time_reversal_partners
 
@@ -297,12 +298,19 @@ class DeviceBlochExchange(BlochExchange):
         vectors = getattr(result, "k_wavefunctions", None)
         if vectors is None:
             raise ValueError("the k-point result holds no orbitals (keep_wavefunctions)")
+        # (on a wedge the partly filled states of a representative take the average of their density matrix over the
+        # operations its images need, PARSEC_HYBRID_WEDGE_LEVELS; the change at the last inner loop: after_loop)
+        changes: list = []
         if hasattr(result, "occupations_up"):
-            return tuple(
-                self._set(blocks, _split(pooled, blocks), 1.0, spin)
-                for spin, (blocks, pooled) in enumerate(zip(vectors, (result.occupations_up, result.occupations_down)))
-            )
-        return (self._set(vectors, _split(result.occupations, vectors), 2.0, 0),)
+            sets = []
+            for spin, (blocks, pooled) in enumerate(zip(vectors, (result.occupations_up, result.occupations_down))):
+                blocks, values = wedge_states(blocks, pooled, self.stars, self.box, changes)
+                sets.append(self._set(blocks, values, 1.0, spin))
+            self._level_change = max(changes, default=0.0)
+            return tuple(sets)
+        blocks, values = wedge_states(vectors, result.occupations, self.stars, self.box, changes)
+        self._level_change = max(changes, default=0.0)
+        return (self._set(blocks, values, 2.0, 0),)
 
     def _channel(self, orbital_set, spin: int = 0):
         """The device channel of a set, made once (an application and its completion share it).

@@ -65,16 +65,18 @@ class RuleTests(unittest.TestCase):
             first_solve_locking_setting()
 
     def test_auto_locks_band_stages_from_the_floor(self) -> None:
-        from parsec_python.Eigensolvers.eigval import ConvergedFirstSolveSettings
+        from parsec_python.Eigensolvers.eigval import BandStageSettings, ConvergedFirstSolveSettings
 
-        band = ConvergedFirstSolveSettings()
         scf = EigvalSettings(initial_method="chebdav")
+        # the converged CHEBFF cycles of a band stage, and the band stage of Eigensolver: chebdav (the SCF's values)
+        stages = (ConvergedFirstSolveSettings(), BandStageSettings(initial_method="chebdav"))
         for value, small, large in (("off", False, False), ("auto", False, True), ("on", True, True)):
             with mock.patch.dict(os.environ, {LOCKING_SWITCH: value}):
-                self.assertEqual(first_solve_locks(LOCKING_FLOOR - 1, 1, band), small)
-                self.assertEqual(first_solve_locks(1, LOCKING_FLOOR, band), large)
-                self.assertEqual(first_solve_locks(200, LOCKING_FLOOR // 200 + 1, band), large)
-                self.assertEqual(first_solve_locks(200, LOCKING_FLOOR // 200 - 1, band), small)
+                for band in stages:
+                    self.assertEqual(first_solve_locks(LOCKING_FLOOR - 1, 1, band), small)
+                    self.assertEqual(first_solve_locks(1, LOCKING_FLOOR, band), large)
+                    self.assertEqual(first_solve_locks(200, LOCKING_FLOOR // 200 + 1, band), large)
+                    self.assertEqual(first_solve_locks(200, LOCKING_FLOOR // 200 - 1, band), small)
                 # the first solve of an SCF (chebdav): only under on
                 self.assertEqual(first_solve_locks(200, LOCKING_FLOOR, scf), value == "on")
                 self.assertEqual(first_solve_locks(200, LOCKING_FLOOR, None), value == "on")
@@ -152,6 +154,30 @@ class SpinorLockingTests(unittest.TestCase):
             scf_off = self._solve("off")
             scf_auto = self._solve("auto")
         self.assertGreater(floor.stats["locked_columns"], 0)
+        self.assertNotIn("locked_columns", scf_auto.stats)
+        np.testing.assert_array_equal(scf_off.eigenvalues, scf_auto.eigenvalues)
+
+    def test_auto_locks_the_band_stage_of_chebdav(self) -> None:
+        import dataclasses
+
+        from parsec_python.Eigensolvers.eigval import BandStageSettings
+
+        # Eigensolver: chebdav: the band stage keeps the values of the SCF (SCF/bands.py converged_band_settings),
+        # whose device first solve converges as the CHEBFF cycles of a band stage do
+        scf = dataclasses.replace(self.settings, initial_method="chebdav")
+        band = BandStageSettings(**{item.name: getattr(scf, item.name) for item in dataclasses.fields(EigvalSettings)})
+        off = self._solve("off", settings=band)
+        below = self._solve("auto", settings=band)
+        self.assertNotIn("locked_columns", below.stats)
+        np.testing.assert_array_equal(off.eigenvalues, below.eigenvalues)
+        with mock.patch("parsec_python.Eigensolvers.filter_plan.LOCKING_FLOOR", 48 * 14**3):
+            floor = self._solve("auto", settings=band)
+            scf_off = self._solve("off", settings=scf)
+            scf_auto = self._solve("auto", settings=scf)
+        self.assertGreater(floor.stats["locked_columns"], 0)
+        self.assertLess(floor.stats["application_columns"], off.stats["application_columns"])
+        np.testing.assert_allclose(floor.eigenvalues, self.exact[:40], rtol=0, atol=1.0e-9)
+        # the first solve of a chebdav SCF: not locked under auto, bit for bit off
         self.assertNotIn("locked_columns", scf_auto.stats)
         np.testing.assert_array_equal(scf_off.eigenvalues, scf_auto.eigenvalues)
 

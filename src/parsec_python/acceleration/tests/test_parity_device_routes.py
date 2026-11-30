@@ -201,8 +201,39 @@ class MPIRoutingTests(unittest.TestCase):
                                         routines=SimpleNamespace(fortran=fortran))
                         )
                     self.assertEqual(found, [])
+            # collinear spin with k-points: the Fortran-derived routines sum the nonlocal force of their columns on the
+            # pools (compute_forces "fortran"); the default routines refuse it in one process too
+            spin = SimpleNamespace(noncollinear=False, spin_polarized=True)
+            fortran = translation(problem(scf=spin), compute_forces=True, routines=SimpleNamespace(fortran=True))
+            self.assertEqual(_mpi_unsupported_features(fortran), [])
+            self.assertEqual(
+                _mpi_unsupported_features(
+                    translation(problem(scf=spin), compute_forces=True, routines=SimpleNamespace(fortran=False))
+                )[0][:6],
+                "forces",
+            )
+            # (spin-orbit species, perturbative: their forces come from the spinor drivers)
+            soc_species = problem(scf=spin, pseudopotentials={"Au": SimpleNamespace(has_hubbard=False, spin_orbit=True)})
+            self.assertEqual(
+                len(_mpi_unsupported_features(
+                    translation(soc_species, compute_forces=True, routines=SimpleNamespace(fortran=True))
+                )),
+                1,
+            )
         with mock.patch.object(accelerated_cli, "_gamma_point_only", lambda problem: True):
             self.assertEqual(len(_mpi_unsupported_features(translation(problem(), compute_forces=True))), 1)
+        # collinear spin at the Gamma point on the Fortran-derived routines: the 1x1x1 k-point run where
+        # PARSEC_SPIN_IONIC_KPOINT takes it (parsec_python.cli.spin_ionic_kpoint_sampling), refused otherwise
+        import parsec_python.cli as reference_cli
+
+        gamma = translation(
+            problem(scf=SimpleNamespace(noncollinear=False, spin_polarized=True), has_kpoint_sampling=False),
+            compute_forces=True, routines=SimpleNamespace(fortran=True),
+        )
+        for sampling, expected in (((np.zeros((1, 3)), np.ones(1)), 0), (None, 1)):
+            with mock.patch.object(reference_cli, "spin_ionic_kpoint_sampling", lambda *a, **k: sampling), \
+                    mock.patch.object(accelerated_cli, "_gamma_point_only", lambda problem: True):
+                self.assertEqual(len(_mpi_unsupported_features(gamma)), expected)
         # a cluster's forces do not run through the distributed k-point solver
         cluster = problem(periodic_cell=None, has_kpoint_sampling=False)
         self.assertEqual(_mpi_unsupported_features(translation(cluster, compute_forces=True)), [])

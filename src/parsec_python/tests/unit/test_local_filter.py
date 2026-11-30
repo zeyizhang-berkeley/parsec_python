@@ -285,6 +285,118 @@ class ProjectorTests(unittest.TestCase):
             self.assertIn("why", lines[1])
 
 
+def _mask(value):
+    return mock.patch.dict(os.environ, {local_filter.LOCAL_FILTER_MASK_ENV: value})
+
+
+class LocalMaskTests(unittest.TestCase):
+    """``PARSEC_LOCAL_FILTER_MASK``: ``wide`` (the default, the tables of before) and ``narrow`` (opt-in)."""
+
+    def setUp(self) -> None:
+        patcher = mock.patch.object(local_filter, "_TABLES", type(local_filter._TABLES)())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_values(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(local_filter.LOCAL_FILTER_MASK_ENV, None)
+            self.assertEqual(local_filter.local_filter_mask_setting(), "wide")
+        for value in ("wide", " Narrow "):
+            with _mask(value):
+                self.assertEqual(local_filter.local_filter_mask_setting(), value.strip().lower())
+        with _mask("tight"):
+            with self.assertRaises(ValueError):
+                local_filter.local_filter_mask_setting()
+
+    def test_unknown_value_refused_when_the_tables_are_read(self) -> None:
+        from parsec_python.V_ion.ionic_potential import load_pseudopotentials
+
+        with _mask("tight"):
+            with self.assertRaises(ValueError):
+                load_pseudopotentials({})
+
+    def test_wide_is_the_table_of_before(self) -> None:
+        potential = _oxygen()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(local_filter.LOCAL_FILTER_MASK_ENV, None)
+            unset = filtered_local_table(potential, 1, 0.3, 6)
+        with _mask("wide"):
+            wide = filtered_local_table(potential, 1, 0.3, 6)
+        with _mask("narrow"):
+            narrow = filtered_local_table(potential, 1, 0.3, 6)
+        np.testing.assert_array_equal(wide, unset)
+        self.assertGreater(np.max(np.abs(narrow - wide)), 1e-3)
+
+    def test_narrow_band_and_coulomb_tail(self) -> None:
+        for potential, local_l in ((_oxygen(), 1), (_silicon(), 2)):
+            charge = float(potential.ionic_charge)
+            for step in (0.16, 0.3):
+                with _mask("narrow"):
+                    table = filtered_local_table(potential, local_l, step, 6)
+                q0 = np.pi / step
+                raw = potential.channel_potentials[local_l]
+                low = np.array([0.2, 0.4, 0.6]) * q0
+                # erfc((0.6 - 1.2)/0.1)/2 = 1 - 1e-17: the components well below q0 are kept
+                np.testing.assert_allclose(
+                    _radial_transform(potential, table, low, charge), _radial_transform(potential, raw, low, charge),
+                    rtol=2e-5, atol=1e-6 * np.abs(_radial_transform(potential, raw, low, charge)).max(),
+                )
+                # erfc((1.6 - 1.2)/0.1)/2 = 8e-9: the band between 1.5 q0 and 2 q0 the wide mask keeps in part goes
+                high = np.array([1.6, 1.8, 2.0]) * q0
+                removed = _radial_transform(potential, table, high, charge)
+                before = _radial_transform(potential, raw, high, charge)
+                self.assertLess(np.abs(removed).max(), 1e-3 * np.abs(before).max() + 1e-7)
+                filtered = replace(potential, filtered_local_potentials={local_l: table})
+                onset = coulomb_onset_radius(filtered, local_l)
+                self.assertTrue(_coulomb_to_round_off(filtered, local_l))
+                beyond = potential.radii > onset
+                np.testing.assert_allclose(table[beyond] * potential.radii[beyond], -2.0 * charge, rtol=0, atol=1e-13)
+
+    def test_the_projectors_keep_the_wide_mask(self) -> None:
+        from parsec_python.Pseudopotential.local_filter import filtered_projector_tables
+
+        potential = _oxygen()
+        with _mask("wide"):
+            wide = filtered_projector_tables(potential, 1, 0.3, 6)
+        with _mask("narrow"):
+            narrow = filtered_projector_tables(potential, 1, 0.3, 6)
+        for channel in wide[0]:
+            np.testing.assert_array_equal(narrow[0][channel], wide[0][channel])
+            np.testing.assert_array_equal(narrow[1][channel], wide[1][channel])
+        self.assertEqual(narrow[2], wide[2])
+
+    def test_parsec_out_names_the_narrow_mask(self) -> None:
+        from parsec_python.Output.parsec_output import local_filter_lines
+
+        oxygen = _oxygen()
+        local = replace(oxygen, filtered_local_potentials={1: filtered_local_table(oxygen, 1, 0.3, 6)})
+        with _setting("all"):
+            with _mask("wide"):
+                self.assertNotIn("mask", local_filter_lines(local)[0])
+            with _mask("narrow"):
+                self.assertIn("narrow mask", local_filter_lines(local)[0])
+                self.assertEqual(local_filter_lines(replace(oxygen, local_filter_note="why"))[0].count("mask"), 0)
+
+    def test_set_up_key(self) -> None:
+        import hashlib
+
+        from parsec_python.acceleration.V_ion.setup_options import hash_pseudopotential_setup
+
+        specification = mock.Mock(old_interpolation=False, has_fourier_filter=False)
+        keys = {}
+        for value in ("wide", "narrow"):
+            digest = hashlib.sha256()
+            with _setting("all"), _mask(value):
+                hash_pseudopotential_setup(digest, specification)
+            keys[value] = digest.hexdigest()
+        digest = hashlib.sha256()
+        with _setting("all"), mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(local_filter.LOCAL_FILTER_MASK_ENV, None)
+            hash_pseudopotential_setup(digest, specification)
+        self.assertEqual(digest.hexdigest(), keys["wide"])
+        self.assertNotEqual(keys["narrow"], keys["wide"])
+
+
 class CoarseGridNoteTests(unittest.TestCase):
     def test_the_note_fires_where_the_grid_is_coarse_for_the_species(self) -> None:
         from types import SimpleNamespace

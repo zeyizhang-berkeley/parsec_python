@@ -41,7 +41,9 @@ occupations of ``occup.in`` and a ``Restart_Run``.  (A single point with LDA+U b
 the full grid of one device of this driver only on request, as it can reach another magnetic state:
 ``PARSEC_LDAU_SPIN_FULL_GRID``, default ``off``, :func:`.gamma_features.ldau_spin_full_grid`.)  The command line
 (:func:`gamma_spin_on_sector_route`) also keeps
-``--mpi`` (the k-point pools of ``main.py``) and a backend that does not resolve to CuPy on that route.  Andrew
+a backend that does not resolve to CuPy on that route, and ``--mpi`` (the k-point pools of ``main.py``); under the
+opt-in ``PARSEC_MPI_GAMMA_SPIN=on`` (since 2026-11-28) every rank runs the single point of such a cell on this route,
+as one process does, its forces and moves keeping the pools (:func:`mpi_gamma_spin_setting`).  Andrew
 Grieder's slab (``Boundary_Conditions: slab`` on the default routines, a 3-D grid with
 ``PeriodicCell.dimensions = 2``) passes these refusals as its unpolarized twin does, and since this route exists its
 spin single point runs on the accelerated driver, on the full grid of one device (its symmetry detection refuses a
@@ -82,6 +84,7 @@ __all__ = [
     "gamma_spin_sector_refusal",
     "gamma_spin_sector_setting",
     "gamma_spin_on_sector_route",
+    "mpi_gamma_spin_setting",
     "spin_sector_forces_setting",
 ]
 
@@ -103,6 +106,76 @@ def spin_sector_forces_setting() -> str:
     if value not in ("auto", "off"):
         raise ValueError(f"PARSEC_SPIN_SECTOR_FORCES must be auto or off, not {value!r}")
     return value
+
+
+MPI_GAMMA_SPIN_ENV = "PARSEC_MPI_GAMMA_SPIN"
+
+
+def mpi_gamma_spin_setting() -> str:
+    """``PARSEC_MPI_GAMMA_SPIN``: ``off`` (the default; also ``0``, ``false``, ``no``) or ``on`` (opt-in, since
+    2026-11-28; also ``1``, ``true``, ``yes``).
+
+    ``off``: under ``--mpi`` a collinear spin-polarized bulk cell at the Gamma point runs on the reference CLI's 1x1x1
+    k-point driver on the k-point pools (the two channels dealt to the pools), as before: the k-point loop that one
+    process runs under ``PARSEC_GAMMA_SPIN_SECTORS=off`` (and for the forces of such a cell on the Fortran-derived
+    routines), to round-off.  That loop and the route of the Gamma sectors of one process are different drivers (the
+    start: one polarization fraction, ``PARSEC_SPIN_START``, against PARSEC 1.5's channels of ``initchrg.f90`` in
+    ``run_spin_scf``; the mixing, the eigensolver, the guard of the sectors and its full-grid fallback), so a cell with
+    several SCF states can end in different ones on the two (a bcc Fe2 cube at 100 K: the pools 124.7 mRy above one
+    process; from the same start the two part after the third step there and end 69 mRy apart).
+    ``on``: the single point that one process solves on the route of the Gamma sectors
+    (:func:`gamma_spin_on_sector_route` without MPI) takes that route on every rank (rank 0 writes the log and the
+    files): the calculation of one process, its state, not divided over the ranks.  The ranks of a node share its GPUs
+    as the k-point solvers do (:func:`rank_device_share`): each takes its block of the GPUs the process would use, or
+    one of them where a node has more ranks than GPUs.  Not the default because it is slower: the pools of 2 ranks
+    against one process on one GPU, A100, first runs, 200 SCF steps unconverged at 1e-6 Ry on both: bcc Fe 2x2x2 35.7
+    against 51.8 s, Fe 3x3x3 139.6 against 474.3 s.  The state of one process is lower or higher (the Fe2 cube at
+    100 K 124.7 mRy lower, Fe 2x2x2 37.7 mRy lower, Fe 3x3x3 397 mRy higher after those 200 steps): ``on`` buys the
+    result of one process, not a better one.  Forces, relaxations and dynamics keep their routes under ``--mpi``
+    with either value.
+    """
+
+    value = os.environ.get(MPI_GAMMA_SPIN_ENV, "off").strip().lower() or "off"
+    if value in {"0", "false", "no"}:
+        value = "off"
+    if value in {"1", "true", "yes"}:
+        value = "on"
+    if value not in ("on", "off"):
+        raise ValueError(f"{MPI_GAMMA_SPIN_ENV} must be on or off, not {value!r}")
+    return value
+
+
+def rank_device_share(device_ids, local_rank: int, ranks_per_node: int) -> tuple[int, ...]:
+    """The GPUs of one MPI rank among ``device_ids``, those the process would use, shared by the ``ranks_per_node``
+    ranks of its node: with as many GPUs as ranks or more each takes a block of ``len // ranks_per_node`` of them
+    (block ``local_rank``; the rest stay idle), with fewer the GPU ``local_rank % len`` (the rule of the k-point
+    solvers, ``device_ids[local_rank % len]``); one rank per node keeps them all."""
+
+    ids = tuple(int(value) for value in device_ids)
+    ranks = max(1, int(ranks_per_node))
+    if ranks == 1 or not ids:
+        return ids
+    rank = int(local_rank) % ranks
+    if len(ids) >= ranks:
+        width = len(ids) // ranks
+        return ids[rank * width : (rank + 1) * width]
+    return (ids[rank % len(ids)],)
+
+
+def rank_devices_setting_for(context, visible: int, setting: str | None) -> str | None:
+    """The value of ``PARSEC_CUPY_DEVICES`` that gives this rank its share (:func:`rank_device_share`) of the GPUs of
+    ``setting`` (that variable's value for the process: ``auto`` or empty for every one of the ``visible`` GPUs, or a
+    list of indices), or ``None`` where the rank keeps them (one rank per node, or ``current``)."""
+
+    text = (setting or "auto").strip().lower()
+    if text in {"current", "off"} or context is None or int(getattr(context, "ranks_per_node", 1)) <= 1:
+        return None
+    if text in {"", "auto"}:
+        ids = tuple(range(int(visible)))
+    else:
+        ids = tuple(dict.fromkeys(int(value) for value in text.split(",") if value.strip()))
+    share = rank_device_share(ids, int(context.local_rank), int(context.ranks_per_node))
+    return None if share == ids else ",".join(str(value) for value in share)
 
 
 def gamma_spin_sector_setting() -> str:
@@ -213,7 +286,9 @@ def gamma_spin_on_sector_route(
 
     A single point of a collinear spin-polarized bulk cell at the Gamma point that the route of the sectors takes
     (:func:`parsec_python.acceleration.driver.periodic_sector_refusal` returns ``None``), without ``Restart_Run``, a
-    band structure or a polarizability loop, in one process (``mpi`` false), on a backend that resolves to CuPy
+    band structure or a polarizability loop, in one process (``mpi`` false) or, under ``--mpi`` (``mpi`` true) and
+    the opt-in ``PARSEC_MPI_GAMMA_SPIN=on``, on every rank as in one process (:func:`mpi_gamma_spin_setting`; not its
+    forces and moves), on a backend that resolves to CuPy
     (``backend_is_cupy()``, called last).  Under ``PARSEC_SPIN_SECTOR_FORCES=auto`` also its forces and its
     relaxation by an optimizer where the forces of an unpolarized cell keep the sectors
     (:func:`parsec_python.acceleration.cli.periodic_sector_forces_refusal` returns ``None``), and its molecular
@@ -236,7 +311,12 @@ def gamma_spin_on_sector_route(
 
     # (read in every spin run, also those that leave here, so that a value it does not know is refused)
     ldau_spin_full_grid_setting()
-    if mpi or gamma_spin_sector_setting() == "off":
+    # --mpi: the k-point pools of before; under PARSEC_MPI_GAMMA_SPIN=on the single point takes the route of one
+    # process on every rank, its forces and moves the pools (read in every spin run)
+    mpi_route = mpi_gamma_spin_setting()
+    if mpi and (mpi_route == "off" or _moves_or_forces(translation)):
+        return False
+    if gamma_spin_sector_setting() == "off":
         return False
     # (read in every spin run, so that a value it does not know is refused)
     forces_setting = spin_sector_forces_setting()

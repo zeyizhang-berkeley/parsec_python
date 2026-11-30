@@ -276,11 +276,12 @@ level of the hydronium oxygen relative to the water molecule of the 2022 set:
 The stored energies and times are from first calculations (no cache, no
 restart, an empty kernel cache for every run) in double precision on A100 GPUs
 with 80 GB (Perlmutter, one run per GPU, four side by side on a node, solver
-defaults). 198 of them were made with the code of 28 November 2026, the other
-26 (the 16 atoms, and BBr3, ClCN, CS2 and SO2 in their symmetry sectors) with
-the code of 24 November 2026, whose totals the later code gives in all eight
-printed decimals; the atoms ran two side by side on one node. The 224 runs
-took 11.4 GPU hours:
+defaults). 182 of them were made with the code of 28 November 2026 and 16
+(eight molecules of the 2022 set in two symmetry sectors, see below) with that
+of 29 November 2026, the other 26 (the 16 atoms, and BBr3, ClCN, CS2 and SO2 in
+their symmetry sectors) with the code of 24 November 2026, whose totals the
+later code gives in all eight printed decimals; the atoms ran two side by side
+on one node. The 224 runs took 11.4 GPU hours:
 
 | set | runs | all runs | median run | shortest | longest |
 |---|---:|---:|---:|---:|---:|
@@ -294,8 +295,9 @@ cycles solve the Rayleigh-Ritz problem of the filtered basis directly
 (`PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ=1`), wherever the basis has at least
 1e8 rows times columns squared: on the full grid of every input and in the
 two sectors of 27 inputs. In 154 of them this left the totals in all eight
-printed decimals and the number of SCF steps as they were. In the other 44
-the pseudo-atomic orbitals of the potentials fill the first basis
+printed decimals and the number of SCF steps as they were (16 of them changed
+on 29 November 2026, see the next paragraph). In the other 44 the
+pseudo-atomic orbitals of the potentials fill the first basis
 (`PARSEC_ATOMIC_START=auto`; the protonated clusters from n = 8 on except
 n = 10, B(CH2CH3)3, B(OC2H5)3, CCl4, Cl3CCN, P(CF3)3, P(OCH3)3, POCl3,
 PSCl3 and S8). These runs take 24 instead of 44 SCF steps (median; 14 to 37
@@ -311,11 +313,34 @@ keep the random start: their atomic levels leave a group of levels within
 PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ=0` gives the totals of 24 November 2026 in
 all eight printed decimals (checked on six runs).
 
+Since 29 November 2026 a symmetry sector whose atomic functions give fewer
+Ritz pairs than its first basis holds puts all of them in front of the random
+columns of that basis, where a sector of the run reaches the size floor of the
+start (1e7 rows times states); before, such a sector started from random
+vectors alone. This reaches 16 runs: BCl3, BF3, NH2CHO (C, N and O 1s), COCl2
+and COF2 (C and O 1s), each with and without the hole, in two sectors of 22
+states and 0.52 to 0.64 million rows, whose functions give 3 to 21 pairs. The
+sectors of the other 21 molecular runs in sectors and of the atoms stay below
+the floor, and the first SCF step of these 37 runs and of the 44 runs above
+is the same in all printed digits. Against the random start run side by side
+on the same node (`PARSEC_ATOMIC_START=off`, which gives the totals of
+28 November 2026 in all eight printed decimals in all 16 runs), these runs
+take 24 instead of 34 SCF steps (median; 19 to 36 instead of 24 to 44, BCl3
+without the hole 36 instead of 29), 78 instead of 85 s of SCF in all and up
+to 0.3 GiB more host memory. Their PBE totals lie within 4.7e-5 Ry and their
+refined totals within 4.2e-5 Ry of those of the random start (BCl3 without the
+hole), the binding energies within 0.5 meV (BCl3, PBE); three shifts in
+`jctc2022_1s/RESULTS.md` moved by 0.001 eV. To 1e-7 Ry the two starts give
+totals within 4e-8 Ry (BCl3 with and without the hole, NH2CHO, COCl2), and
+the largest change is one of the random start: BCl3 without the hole ended
+4.7e-5 Ry above its PBE total at 1e-7 Ry, the partial start 7e-8 Ry.
+
 37 of the molecular inputs run in symmetry sectors (`PARSEC_MOVING_SECTORS`:
 28 of the 2022 set, 9 of the 2024 set), the others and the water clusters on
 the full grid. At the SCF criterion of the inputs, 5e-5 Ry, the two routes
-give totals up to 6.4e-5 Ry apart; at 2e-7 Ry they agree within 1.3e-7 Ry on
-the four initial states checked.
+give totals up to 5.1e-5 Ry apart (BBr3, refined; the full grid with
+`PARSEC_MOVING_SECTORS=off`, code of 29 November 2026); at 2e-7 Ry they agree
+within 1.3e-7 Ry on the four initial states checked.
 
 The projectors of the potentials are zero beyond the largest cutoff radius of
 their channels (`PARSEC_PROJECTOR_TAIL=auto`, the default since 22 November

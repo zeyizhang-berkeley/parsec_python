@@ -43,8 +43,9 @@ CHEBFF cycles until the residuals of the requested pairs pass CHEBDAV's relative
 that; ``on`` keeps a requested pair whose residual passed the test of a cycle, with all the requested pairs below it,
 as it is in the next one (the locking of ChASE and of CHEBDAV's contiguous prefix), on the device solver of the
 k-points (``acceleration/Eigensolvers/chebff_spinor.py``), the k-point pools (``chebff_columns.py``) and the reference
-solver (``chebff.py``); ``auto`` (the default) does so in the band and nscf stages only (no SCF follows them), on a
-basis of at least :data:`LOCKING_FLOOR` entries (rows x columns, :func:`first_solve_locks`).  The test, and so what
+solver (``chebff.py``); ``auto`` (the default) does so in the band and nscf stages only (no SCF follows them; the
+CHEBFF cycles and the device first solve of ``Eigensolver: chebdav`` alike), on a basis of at least
+:data:`LOCKING_FLOOR` entries (rows x columns, :func:`first_solve_locks`).  The test, and so what
 the band levels are converged to, is the same; the first solve of an SCF is not locked under ``auto``: the locked
 columns stay at the tolerance of the test, which the SCF of a magnetic metal amplified (fcc Co4 with 3x3x3 k-points
 went to a state 58 mRy higher at 1e-6, bcc Fe16 with 2x2x2 k-points took 116 steps instead of 34).
@@ -336,14 +337,17 @@ def first_solve_locking_setting() -> str:
 def first_solve_locks(working: int, rows: int, settings: Any = None) -> bool:
     """Whether a converged first solve of ``working`` columns of ``rows`` rows (those of the whole operator) under the
     eigensolver ``settings`` locks its converged leading columns: ``on`` always; ``auto`` in a band or nscf stage
-    (``settings`` a :class:`~parsec_python.Eigensolvers.eigval.ConvergedFirstSolveSettings`, which only those stages
-    use) from :data:`LOCKING_FLOOR` entries, not in the first solve of an SCF (module docstring); ``off`` never.  The
-    same on every rank of a basis (the rows and columns of the whole basis, the settings of the stage)."""
+    (``settings`` a :class:`~parsec_python.Eigensolvers.eigval.BandStageSettings`, which only those stages use: the
+    converged CHEBFF cycles of :class:`~parsec_python.Eigensolvers.eigval.ConvergedFirstSolveSettings` and the device
+    first solve of ``Eigensolver: chebdav``) from :data:`LOCKING_FLOOR` entries, not in the first solve of an SCF
+    (module docstring); ``off`` never.  The same on every rank of a basis (the rows and columns of the whole basis,
+    the settings of the stage)."""
 
     value = first_solve_locking_setting()
     if value != "auto":
         return value == "on"
-    return bool(getattr(settings, "converge_first_solve", False)) and int(working) * int(rows) >= LOCKING_FLOOR
+    band_stage = bool(getattr(settings, "converge_first_solve", False) or getattr(settings, "band_stage", False))
+    return band_stage and int(working) * int(rows) >= LOCKING_FLOOR
 
 
 def converged_solve_degrees(residuals: Any, tolerance: float, working: int, degree: int) -> np.ndarray | None:

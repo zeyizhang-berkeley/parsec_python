@@ -20,6 +20,7 @@ from parsec_python.Eigensolvers import EigvalSettings, solve_eigval
 from parsec_python.Eigensolvers.chebdav import ChebDavSettings
 from parsec_python.Eigensolvers.chebff import ChebFFSettings
 from parsec_python.Eigensolvers.eigval import (
+    BandStageSettings,
     ConvergedFirstSolveSettings,
     first_solve_converges,
     first_solve_extra_cycles,
@@ -204,15 +205,24 @@ class SwitchTests(unittest.TestCase):
             # replace keeps the type (the CHEBDAV attempts of SCF/bands.py)
             self.assertIsInstance(dataclasses.replace(converged, safety_buffer=2), ConvergedFirstSolveSettings)
             chebdav = dataclasses.replace(chebff, initial_method="chebdav")
-            self.assertIs(converged_band_settings(chebdav), chebdav)
-            self.assertIs(converged_band_settings(chebff, False), chebff)
+            # CHEBDAV and the fixed cycles keep the values, marked as a band stage (PARSEC_FIRST_SOLVE_LOCKING)
+            for source, converge in ((chebdav, None), (chebff, False)):
+                kept = converged_band_settings(source, converge)
+                self.assertIs(type(kept), BandStageSettings)
+                self.assertTrue(kept.band_stage)
+                for item in dataclasses.fields(EigvalSettings):
+                    self.assertEqual(getattr(kept, item.name), getattr(source, item.name), item.name)
+            self.assertTrue(first_solve_converges(converged_band_settings(chebdav)))
+            self.assertFalse(first_solve_converges(converged_band_settings(chebff, False)))
+            self.assertTrue(converged.band_stage)
         with mock.patch.dict(os.environ, {BAND_CONVERGENCE_SWITCH: "off"}):
-            self.assertIs(converged_band_settings(chebff), chebff)
+            self.assertIs(type(converged_band_settings(chebff)), BandStageSettings)
             self.assertIsInstance(converged_band_settings(chebff, True), ConvergedFirstSolveSettings)
         self.assertFalse(first_solve_converges(chebff))
         self.assertTrue(first_solve_converges(dataclasses.replace(chebff, initial_method="chebdav")))
         # the text of the settings of an SCF is that of before
         self.assertNotIn("converge_first_solve", repr(chebff))
+        self.assertNotIn("band_stage", repr(chebff))
 
     def test_the_tolerance_of_the_input(self) -> None:
         # a CHEBFF SCF carries CHEBDAV's default tolerance; the band k-points take Diag_Tolerance
@@ -228,8 +238,10 @@ class SwitchTests(unittest.TestCase):
         self.assertEqual(converged_band_settings(chebff, True, tolerance=1.0e-4).chebdav, chebff.chebdav)
         self.assertEqual(converged_band_settings(chebff, True).chebdav, chebff.chebdav)
         self.assertEqual(converged_band_settings(chebff, True, tolerance=-1.0).chebdav, chebff.chebdav)
-        # off, or CHEBDAV, keeps the settings
-        self.assertIs(converged_band_settings(chebff, False, tolerance=1.0e-7), chebff)
+        # off, or CHEBDAV, keeps the values of the settings
+        kept = converged_band_settings(chebff, False, tolerance=1.0e-7)
+        self.assertEqual(kept.chebdav, chebff.chebdav)
+        self.assertNotIsInstance(kept, ConvergedFirstSolveSettings)
 
     def test_extra_cycles(self) -> None:
         from parsec_python.SCF.bands import validate_band_settings

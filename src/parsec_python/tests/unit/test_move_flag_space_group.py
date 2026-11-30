@@ -271,19 +271,23 @@ class ParserTests(_Folder):
         with self.assertRaisesRegex(UnsupportedParsecOptionError, "Move_Flag fixes atoms"):
             self.h2(weighted)
 
-    def test_collinear_spin_takes_the_subgroup_and_spinors_keep_the_route_of_before(self) -> None:
+    def test_collinear_spin_and_magnetic_spinors_take_the_subgroup(self) -> None:
         spin = self.h2("Spin_Polarization: .true.\nMinimization: bfgs\n" + _SHIFTED_MESH)
         self.assertTrue(spin.routines.fortran)  # a spin-polarized cell with k-points
         self.assertEqual(spin.problem.space_group.order, 8)
         self.assertEqual(len(kpoint_sampling(spin.problem)[0]), 3)
-        # non-collinear magnetism: the refusal of the Fortran-derived routines, the whole mesh of the default ones
+        # non-collinear magnetism: the refusal of the Fortran-derived routines; on the default ones the wedge of the
+        # magnetic group of its moments (zero here: with time reversal) of the elements that keep fixed and movable
+        # atoms apart (PARSEC_MAGNETIC_KPOINT_FORCE_WEDGE, since 2026-11-28), whose off value keeps the whole mesh
         with self.assertRaisesRegex(UnsupportedParsecOptionError, "Move_Flag fixes atoms"):
             self.h2("Non_Collinear_magnetism: .true.\nMinimization: bfgs\n" + _SHIFTED_MESH)
-        default = self.h2(
-            "Use_Fortran_Routines: .false.\nNon_Collinear_magnetism: .true.\nMinimization: bfgs\n" + _SHIFTED_MESH
-        ).problem
-        self.assertIsNone(default.space_group)
-        self.assertEqual(len(kpoint_sampling(default)[0]), 9)
+        magnetic = "Use_Fortran_Routines: .false.\nNon_Collinear_magnetism: .true.\nMinimization: bfgs\n" + _SHIFTED_MESH
+        default = self.h2(magnetic).problem
+        self.assertEqual((default.space_group.element_count, default.space_group.time_reversal), (8, True))
+        self.assertEqual(len(kpoint_sampling(default)[0]), 3)
+        before = self.h2(magnetic, environment={"PARSEC_MAGNETIC_KPOINT_FORCE_WEDGE": "off"}).problem
+        self.assertIsNone(before.space_group)
+        self.assertEqual(len(kpoint_sampling(before)[0]), 9)
 
     def test_hybrids_on_a_mesh_keep_the_route_of_before(self) -> None:
         # a hybrid keeps the time-reversal pairs of its mesh, so the subgroup saves no point, and its density

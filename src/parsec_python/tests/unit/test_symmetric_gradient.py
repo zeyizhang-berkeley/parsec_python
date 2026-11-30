@@ -285,7 +285,10 @@ class WedgeTests(unittest.TestCase):
             self.assertAlmostEqual(float(np.sum(weights)), 1.0, places=12)
             return problem, longer
 
-        problem, longer = mesh("", _OFF)
+        # (PARSEC 1.5's representatives: PARSEC_FORTRAN_MESH_WEDGE takes the shortest ones of these unrequested
+        # routines by default, test_fortran_mesh_wedge)
+        parsec15 = {"PARSEC_FORTRAN_MESH_WEDGE": "off"}
+        problem, longer = mesh("", {**_OFF, **parsec15})
         self.assertEqual(longer, 2)
         self.assertFalse(getattr(problem, "kpoint_shortest_representatives", False))
         problem, longer = mesh("", _ON)
@@ -295,7 +298,7 @@ class WedgeTests(unittest.TestCase):
         self.assertEqual(int(problem.space_group.order), 48)
         for extra, environment in (
             ("Use_Fortran_Routines: .true.\n", _ON),
-            ("", {**_ON, "PARSEC_KPOINT_MESH_GUARD": "off"}),
+            ("", {**_ON, **parsec15, "PARSEC_KPOINT_MESH_GUARD": "off"}),
         ):
             with self.subTest(extra=extra, environment=environment):
                 problem, longer = mesh(extra, environment)

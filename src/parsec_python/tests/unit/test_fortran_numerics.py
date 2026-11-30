@@ -41,7 +41,7 @@ def _settings():
     from parsec_python.Pseudopotential.potre import projector_tail_setting, spline_coulomb_tail_setting
     from parsec_python.Pseudopotential.radial_derivatives import spline_force_center_setting
     from parsec_python.Pseudopotential.radial_quadrature import kb_quadrature_setting
-    from parsec_python.SCF.filter_degree import filter_degree_stall_setting
+    from parsec_python.SCF.filter_degree import approach_criterion_setting, filter_degree_stall_setting
     from parsec_python.SCF.spin_residual import spin_sre_test_setting
     from parsec_python.SCF.bands import band_buffer_setting, band_convergence_setting
     from parsec_python.SCF.wire_slab import gaussian_solve_setting
@@ -49,6 +49,8 @@ def _settings():
     from parsec_python.V_xc.ca_lda import ca_continuity_setting
     from parsec_python.V_xc.noncollinear import noncollinear_gga_frame_setting
     from parsec_python.V_xc.nuclear_gradient import nuclear_gradient_setting
+    from parsec_python.SCF.meta_gga import meta_gga_vtau_floor
+    from parsec_python.V_xc.tau_regularization import DEFAULT_EPSILON, tau_regularization
 
     table = {
         "PARSEC_CUBIC_SPLINE_DEFAULT": (cubic_spline_default_setting, "on"),
@@ -67,6 +69,7 @@ def _settings():
         "PARSEC_FERMI_GAP_ROOT": (fermi_gap_root_setting, "on"),
         "PARSEC_FHI_ORIGIN": (fhi_origin_setting, "auto"),
         "PARSEC_FILTER_DEGREE_STALL": (filter_degree_stall_setting, "off"),
+        "PARSEC_APPROACH_CRITERION": (approach_criterion_setting, "off"),
         "PARSEC_SPLINE_COULOMB_TAIL": (spline_coulomb_tail_setting, "auto"),
         "PARSEC_LOCAL_FILTER": (local_filter_setting, "all"),
         # ldau_smooth_projectors_fraction returns the width of the taper, 0.0 for off
@@ -76,6 +79,9 @@ def _settings():
         "PARSEC_NONCOLLINEAR_GGA_FRAME": (noncollinear_gga_frame_setting, "auto"),
         "PARSEC_SPIN_SRE_TEST": (spin_sre_test_setting, "joined"),
         "PARSEC_ATOMIC_START": (atomic_start_setting, "auto"),
+        "PARSEC_META_GGA_VTAU_FLOOR": (meta_gga_vtau_floor, "auto"),
+        # tau_regularization returns the eps of auto, None for off
+        "PARSEC_META_GGA_TAU_REGULARIZATION": (tau_regularization, DEFAULT_EPSILON),
     }
     return table
 
@@ -114,7 +120,10 @@ class UmbrellaSettingTests(unittest.TestCase):
                     self.assertEqual(setting(), default)
                 with _environment(PARSEC_FORTRAN_NUMERICS="on"):
                     value = setting()
-                    expected = {"PARSEC_BAND_BUFFER": None, "PARSEC_LDAU_SMOOTH_PROJECTORS": 0.0}.get(
+                    expected = {
+                        "PARSEC_BAND_BUFFER": None, "PARSEC_LDAU_SMOOTH_PROJECTORS": 0.0,
+                        "PARSEC_META_GGA_TAU_REGULARIZATION": None,
+                    }.get(
                         name, FORTRAN_NUMERICS_VALUES[name]
                     )
                     self.assertEqual(value, expected)

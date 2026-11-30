@@ -327,6 +327,11 @@ def materialize_wavefunctions(system, result) -> None:
     result.  An ionic loop leaves it to the end of the last structure.
     """
 
+    if getattr(system.backend, "symmetry_eigensolver", None) is not None and system.backend_info.selected != "cupy":
+        # the sector orbitals of a CPU backend (PARSEC_CPU_SECTORS), on the host
+        from ..Eigensolvers.host_sectors import materialize_host_wavefunctions
+
+        materialize_host_wavefunctions(system, result)
     if system.backend_info.selected == "cupy":
         from time import perf_counter
 

@@ -520,11 +520,15 @@ def _solve(case: dict, mode: str | None, *, forces: bool = False):
 
 @unittest.skipUnless(cupy_available() and native_available(), "CUDA runtime or native extension is unavailable")
 class DeviceSCFTests(unittest.TestCase):
-    def assert_same_run(self, left, right, *, energy=1.0e-9, level=1.0e-8) -> None:
+    def assert_same_run(self, left, right, *, energy=1.0e-9, level=1.0e-8, components=None) -> None:
+        """``energy`` for the total, ``components`` (default ``energy``) for the terms of it, which are first order in
+        the error of the density where the SCF stops (the total is second order)."""
+
         self.assertTrue(left.converged and right.converged)
         for field in ("total", "exchange_correlation", "integral_vxc_rho", "hartree", "eigenvalue"):
             self.assertAlmostEqual(
-                getattr(left.energies, field), getattr(right.energies, field), delta=energy, msg=field
+                getattr(left.energies, field), getattr(right.energies, field),
+                delta=energy if field == "total" or components is None else components, msg=field
             )
         left_levels, right_levels = result_levels(left), result_levels(right)
         for channel, values in left_levels.items():
@@ -616,7 +620,14 @@ class DeviceSCFTests(unittest.TestCase):
             device, label, device_forces = _solve(case, "auto", forces=True)
             self.assertTrue(label.startswith("CuPy float64"), label)
             host, _, host_forces = _solve(case, "off", forces=True)
-            self.assert_same_run(device, host)
+            # The terms of the two routes differ by the rounding of their sums: the fixed point itself depends on the
+            # summation order of the host's BLAS (its thread count) and of the device route, by about 5e-10 Ry in the
+            # Hartree energy of unpolarized PW91 even at residuals of 1e-14 (A100: 5.2e-10 Ry at a criterion of
+            # 1e-13, the total 3.6e-11 Ry, the forces 4.3e-12 Ry/bohr), and stopping within Convergence_Criterion
+            # 1e-10 Ry adds about as much again (the host route alone: 17.167574291055 Ry with OPENBLAS_NUM_THREADS
+            # unset, 17.167574289768 Ry with 4 threads).  The terms take 1e-8 Ry; the total, second order in the
+            # error of the density, keeps 1e-9 Ry.
+            self.assert_same_run(device, host, components=1.0e-8)
             np.testing.assert_allclose(device_forces, host_forces, rtol=0, atol=1.0e-8)
 
     def test_periodic_cell(self) -> None:

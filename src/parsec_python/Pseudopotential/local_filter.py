@@ -62,6 +62,18 @@ not always, smaller.  Five rigid placements without re-centring, error of the me
 -2.8e-3 -> -9.2e-3).  On a grid far too coarse for a species the filter can expose an error that the aliasing of the
 file's tables was cancelling (an H2 slab at Gamma and X at ``h = 0.6``, 0.2 Ry); parsec.out notes such grids
 (:func:`core_departure`, :data:`COARSE_NOTE_LIMIT`).
+
+What the mask leaves (``PARSEC_LOCAL_FILTER_MASK``, :func:`local_filter_mask_setting`).  The egg-box effect of a single
+atom under the default mask is mostly the first harmonic of its position, ``c sum_d cos(2 pi t_d)`` (``t`` the
+position in grid steps): the band of the local table between ``q0`` and ``1.7 q0`` that the mask keeps times the
+density's components near ``q0/2`` gives the reciprocal vectors ``2 q0`` of the grid.  The opt-in ``narrow`` mask of the
+local table (centre ``1.2 q0``, width ``0.1 q0``) removes most of that band and keeps every component up to ``q0``
+(to 2.3e-3).  The egg-box term is 1 to 10 times smaller by species and grid, not always (the soft C and H tables of
+the nanodiamond example at their h 0.378: their small term grows up to 1.8 times; none for Na, whose term is not in
+the local table).  On coarse grids the narrow mask moves the mean over placements by -1.7e-3 to +1.6e-4 Ry per atom,
+mostly downward (the row of ``PARSEC_LOCAL_FILTER_MASK`` in ``acceleration/README.md`` names the cases).  At a nucleus
+on a grid point the band also makes the nucleus a local maximum of the sampled table (the Cu table of the NCPP library at ``h = 0.29``: -16.12 Ry there,
+-16.63 one step away; the file -17.23 and -16.58, the narrow mask -16.92 and -16.47).
 """
 
 from __future__ import annotations
@@ -76,6 +88,7 @@ from scipy.fft import dst
 from scipy.special import erf, erfc, spherical_jn
 
 from .potre import ParsecPseudopotential
+from .upf import UpfPseudopotential
 from .radial_spline import ParsecRadialSpline
 
 LOCAL_FILTER_ENV = "PARSEC_LOCAL_FILTER"
@@ -101,6 +114,12 @@ PROJECTOR_SUPPORT_FACTOR = 1.5
 #: than this inside the support radius (Ry, the ``r^2``-weighted root mean square of :func:`core_departure`).
 COARSE_NOTE_LIMIT = 0.05
 
+LOCAL_FILTER_MASK_ENV = "PARSEC_LOCAL_FILTER_MASK"
+LOCAL_FILTER_MASK_DEFAULT = "wide"
+#: Centre and width (units of ``q0``) of the mask of the local potential under each value of
+#: ``PARSEC_LOCAL_FILTER_MASK`` (:func:`local_filter_mask_setting`); the projectors take ``wide`` under both.
+LOCAL_MASKS = {"wide": (MASK_CENTRE, MASK_WIDTH), "narrow": (1.2, 0.1)}
+
 _TABLES: OrderedDict = OrderedDict()
 _TABLES_LOCK = Lock()
 _TABLES_SIZE = 64
@@ -120,6 +139,24 @@ def local_filter_setting() -> str:
     return value
 
 
+def local_filter_mask_setting() -> str:
+    """``PARSEC_LOCAL_FILTER_MASK``: the mask of the local potential under ``PARSEC_LOCAL_FILTER`` ``on`` and ``all``.
+    ``wide`` (the default): ``F(q) = erfc((q/q0 - 1.5)/0.2)/2``, the mask of the projectors too, the bits of before.
+    ``narrow`` (opt-in): ``erfc((q/q0 - 1.2)/0.1)/2`` for the local potential (1 - 2.3e-3 at ``q0``, 1/2 at
+    ``1.2 q0``, 2.3e-3 at ``1.4 q0``); the projectors keep the wide mask.  The components of the local table between
+    ``q0`` and ``2 q0`` that the wide mask keeps alias on the grid (the module docstring).  Also read through
+    ``PARSEC_FORTRAN_NUMERICS``, whose ``PARSEC_LOCAL_FILTER=off`` makes it moot.  An unknown value is an error."""
+
+    from ..fortran_numerics import switch_value
+
+    value = switch_value(LOCAL_FILTER_MASK_ENV, LOCAL_FILTER_MASK_DEFAULT)
+    if value not in LOCAL_MASKS:
+        raise ValueError(
+            f"{LOCAL_FILTER_MASK_ENV} must be one of {', '.join(LOCAL_MASKS)}, not {value!r}"
+        )
+    return value
+
+
 def filter_step(grid) -> float:
     """The longest grid step of ``grid`` (bohr): ``max |s_m|`` of its step vectors, or the spacing of a cluster grid."""
 
@@ -129,20 +166,26 @@ def filter_step(grid) -> float:
     return float(grid.spacing)
 
 
-def filter_mask(q: np.ndarray, step: float) -> np.ndarray:
-    """``F(q)`` of the module docstring for the grid step ``step``."""
+def filter_mask(q: np.ndarray, step: float, centre: float = MASK_CENTRE, width: float = MASK_WIDTH) -> np.ndarray:
+    """``F(q)`` of the module docstring for the grid step ``step`` (``centre`` and ``width`` in units of ``q0``)."""
 
     q0 = np.pi / float(step)
-    return 0.5 * erfc((np.asarray(q, dtype=np.float64) / q0 - MASK_CENTRE) / MASK_WIDTH)
+    return 0.5 * erfc((np.asarray(q, dtype=np.float64) / q0 - centre) / width)
 
 
-def _mesh_length(onset: float, step: float) -> float:
+def local_mask() -> tuple[float, float]:
+    """Centre and width of the mask of the local potential (:func:`local_filter_mask_setting`)."""
+
+    return LOCAL_MASKS[local_filter_mask_setting()]
+
+
+def _mesh_length(onset: float, step: float, width: float = MASK_WIDTH) -> float:
     """Length of the uniform radial mesh: the short-ranged part (the Coulomb onset of the table and six widths of the
     Gaussian charge), the decay of the mask's ringing (``14/(w q0)`` beyond them, where ``exp(-(w q0 r)^2/4)`` is
     below 1e-21), and as much again so that the odd periodic continuation of the sine transform stays away."""
 
     reach = max(float(onset), 6.0 * SPLIT_STEPS * step)
-    ringing = 14.0 / (MASK_WIDTH * np.pi / step)
+    ringing = 14.0 / (width * np.pi / step)
     return 2.0 * (reach + ringing) + 1.0
 
 
@@ -163,7 +206,8 @@ def filtered_local_table(
         potential = replace(potential, filtered_local_potentials={})
     values = np.asarray(potential.channel_potentials[local_l], dtype=np.float64)
     radii = np.asarray(potential.radii, dtype=np.float64)
-    key = (radii.tobytes(), values.tobytes(), float(potential.ionic_charge), step, int(padding))
+    centre, width = local_mask()
+    key = (radii.tobytes(), values.tobytes(), float(potential.ionic_charge), step, int(padding), centre, width)
     with _TABLES_LOCK:
         cached = _TABLES.get(key)
     if cached is not None:
@@ -172,7 +216,7 @@ def filtered_local_table(
     charge = 2.0 * float(potential.ionic_charge)
     split = SPLIT_STEPS * step
     onset = coulomb_onset_radius(potential, local_l)
-    length = _mesh_length(onset, step)
+    length = _mesh_length(onset, step, width)
     spacing = min(MESH_STEPS * step, MESH_LARGEST)
     count = int(np.ceil(length / spacing))
     spacing = length / count
@@ -185,7 +229,7 @@ def filtered_local_table(
     # the sine transform of r V_s at q_k = k pi/length (trapezoid; r V_s vanishes at 0 and at length)
     transform = spacing * dst(short, type=1) / 2.0
     q = (np.pi / length) * np.arange(1, count)
-    mask = filter_mask(q, step)
+    mask = filter_mask(q, step, centre, width)
     kept = mask > MASK_FLOOR
     weights = (2.0 / length) * transform[kept] * mask[kept]  # (2/pi) dq G(q) F(q), dq = pi/length
     q = q[kept]
@@ -273,12 +317,9 @@ def filtered_projector_tables(
     mask = projector_mask_function(x)
     # d m/dr = m * (-2 x / (1 - x^2)^2) / R0
     mask_slope = mask * (-2.0 * x / (1.0 - x * x) ** 2) / outer
-    projectors: dict[int, np.ndarray] = {}
-    slopes: dict[int, np.ndarray] = {}
-    for channel in sorted(potential.radial_wavefunctions):
-        if channel == local_l or channel not in potential.channel_potentials:
-            continue
-        table, _ = potential.radial_projector(channel, local_l)
+    projectors: dict[object, np.ndarray] = {}
+    slopes: dict[object, np.ndarray] = {}
+    for key, channel, table in _filter_channels(potential, local_l):
         spline = ParsecRadialSpline.from_positive_grid(radii, table, int(padding))
         values = spline(np.maximum(mesh, radii[0])) / mask_mesh
         transform = 4.0 * np.pi * (spherical_jn(channel, np.outer(q, mesh)) @ (weights * mesh * mesh * values))
@@ -292,9 +333,27 @@ def filtered_projector_tables(
         slope[inside] = mask * smooth_slope + mask_slope * smooth
         if not (np.all(np.isfinite(filtered)) and np.all(np.isfinite(slope))):
             raise ValueError(f"the filtered projector l={channel} of {potential.source} is not finite")
-        projectors[channel] = filtered
-        slopes[channel] = slope
+        projectors[key] = filtered
+        slopes[key] = slope
     return projectors, slopes, outer
+
+
+def _filter_channels(potential: ParsecPseudopotential, local_l: int) -> list[tuple[object, int, np.ndarray]]:
+    """``(key, l, table)`` of the projectors :func:`filtered_projector_tables` filters: the channels of
+    :meth:`~.potre.ParsecPseudopotential.radial_projector` (key ``l``), every projector of a UPF table (key
+    ``("projector", i)``: its scalar channels and spin-orbit pairs are linear combinations of them, so that both take
+    the filtered projectors)."""
+
+    if isinstance(potential, UpfPseudopotential):
+        return [
+            (("projector", index), projector.angular_momentum, projector.scaled)
+            for index, projector in enumerate(potential.upf_projectors)
+        ]
+    return [
+        (channel, channel, potential.radial_projector(channel, local_l)[0])
+        for channel in sorted(potential.radial_wavefunctions)
+        if channel != local_l and channel in potential.channel_potentials
+    ]
 
 
 def projector_support_fits(potential: ParsecPseudopotential) -> bool:
@@ -309,6 +368,8 @@ def projector_support_fits(potential: ParsecPseudopotential) -> bool:
 def nonlocal_channels(potential: ParsecPseudopotential, local_l: int) -> list[int]:
     """The channels of ``potential`` that have a Kleinman-Bylander projector with the local channel ``local_l``."""
 
+    if isinstance(potential, UpfPseudopotential):
+        return sorted({channel.angular_momentum for channel in potential.separable_channels(local_l)})
     return [l for l in sorted(potential.radial_wavefunctions) if l != local_l and l in potential.channel_potentials]
 
 
@@ -397,6 +458,9 @@ def apply_local_filters(
 __all__ = [
     "LOCAL_FILTER_DEFAULT",
     "LOCAL_FILTER_ENV",
+    "LOCAL_FILTER_MASK_DEFAULT",
+    "LOCAL_FILTER_MASK_ENV",
+    "LOCAL_MASKS",
     "apply_local_filters",
     "core_departure",
     "nonlocal_channels",
@@ -407,5 +471,7 @@ __all__ = [
     "filtered_local_table",
     "filtered_projector_tables",
     "projector_mask_function",
+    "local_filter_mask_setting",
     "local_filter_setting",
+    "local_mask",
 ]

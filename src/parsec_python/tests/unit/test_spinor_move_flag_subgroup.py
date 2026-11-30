@@ -122,13 +122,23 @@ class ParserTests(_Directory):
         with self.assertRaisesRegex(UnsupportedParsecOptionError, "Move_Flag fixes atoms"):
             self.parse(_text(fortran=True), {_SWITCH: "off"})
 
-    def test_magnetic_spinors_keep_their_routes(self) -> None:
-        # non-collinear magnetism keeps the whole mesh on the default routines, whatever the switch
+    def test_magnetic_spinors_take_their_wedge(self) -> None:
+        # non-collinear magnetism (here from zero moments) takes the wedge of its magnetic group on the default
+        # routines, of the elements that keep fixed and movable atoms apart, whatever this switch
+        # (PARSEC_MAGNETIC_KPOINT_FORCE_WEDGE, since 2026-11-28); its off value keeps the whole mesh, as before
+        from parsec_python.Grid.magnetic_group import MagneticSpaceGroup
+
         for environment in ({}, {_SWITCH: "off"}):
             with self.subTest(environment=environment):
                 translation = self.parse(_text(extra="\nNon_Collinear_Magnetism: .true."), environment)
-                self.assertIsNone(translation.problem.space_group)
-                self.assertEqual(len(kpoint_sampling(translation.problem)[0]), 8)
+                group = translation.problem.space_group
+                self.assertIsInstance(group, MagneticSpaceGroup)
+                self.assertEqual((group.element_count, group.time_reversal), (6, True))
+                self.assertEqual(len(kpoint_sampling(translation.problem)[0]), 4)
+        translation = self.parse(_text(extra="\nNon_Collinear_Magnetism: .true."),
+                                 {"PARSEC_MAGNETIC_KPOINT_FORCE_WEDGE": "off"})
+        self.assertIsNone(translation.problem.space_group)
+        self.assertEqual(len(kpoint_sampling(translation.problem)[0]), 8)
 
     def test_moving_atoms_that_keep_the_group_are_unchanged(self) -> None:
         # every atom movable: the wedge of the whole group under both values

@@ -3069,6 +3069,8 @@ def detect_point_group_reduction(
     lattice_tolerance: float = 1.0e-10,
     sector_cost: float = 0.0,
     irreps: str | None = None,
+    supercell: bool = False,
+    supercell_cost: float = 0.0,
 ) -> AxisReflectionReduction:
     """``abelian`` (the reduction of before), or a :class:`PointGroupReduction` where that solves less.
 
@@ -3093,10 +3095,17 @@ def detect_point_group_reduction(
 
     ``irreps``: the units of ``PARSEC_ORBITAL_IRREPS`` resolved for the calculation (:func:`resolved_orbital_irreps`;
     the driver passes it); ``None`` reads the switch, whose ``auto`` is then ``off`` (no layout known).
+
+    ``supercell`` (the driver's :func:`.supercell_group.supercell_group_wanted`): a bulk cell with pure translations of
+    order four besides the half-cell ones (a 2 x 2 x 2 cell of diamond, rock salt or an fcc metal) takes them and the
+    operations they close into its full group where its plan solves less (:mod:`.supercell_group`,
+    ``PARSEC_PERIODIC_SUPERCELL_GROUP``), with ``supercell_cost`` per solved sector in that comparison
+    (:func:`.supercell_group.supercell_sector_cost`); ``False`` (the default) keeps the group of before.
     """
 
     keywords = dict(atom_tolerance=atom_tolerance, lattice_tolerance=lattice_tolerance, sector_cost=sector_cost,
-                    irreps=resolved_orbital_irreps(irreps))
+                    irreps=resolved_orbital_irreps(irreps), supercell=bool(supercell),
+                    supercell_cost=float(supercell_cost))
     if not _general_frame_operations(grid):
         return _detect_point_group_reduction(grid, atoms, abelian, **keywords)[0]
     from .oblique_frame import signed_frame_grid
@@ -3134,10 +3143,12 @@ def _detect_point_group_reduction(
     lattice_tolerance: float = 1.0e-10,
     sector_cost: float = 0.0,
     irreps: str = "off",
+    supercell: bool = False,
+    supercell_cost: float = 0.0,
 ) -> tuple[AxisReflectionReduction, float | None]:
     """:func:`detect_point_group_reduction` on ``grid`` as it is, with the cost of the sectors taken (the rows times
     states of the chosen plan plus ``sector_cost`` per solved sector; ``None`` where ``abelian`` is returned);
-    ``irreps`` the resolved units of ``PARSEC_ORBITAL_IRREPS``."""
+    ``irreps`` the resolved units of ``PARSEC_ORBITAL_IRREPS``; ``supercell``: see :func:`detect_point_group_reduction`."""
 
     if orbital_group_policy() == "abelian" or not atoms:
         return abelian, None
@@ -3201,6 +3212,17 @@ def _detect_point_group_reduction(
     plan = orbital_group_plan(elements, modulus=modulus, required=required,
                               units=None if irreps == "off" else irreps,
                               **({} if sector_cost <= 0.0 else {"sector_cost": sector_cost}))
+    if supercell and shifts is not None:
+        # a supercell's pure translations of order four and the operations they close (PARSEC_PERIODIC_SUPERCELL_GROUP)
+        from .supercell_group import extended_plan
+
+        larger = extended_plan(
+            grid, atoms, candidates, shifts, plan, atom_tolerance=atom_tolerance,
+            lattice_tolerance=lattice_tolerance, units=None if irreps == "off" else irreps, sector_cost=sector_cost,
+            comparison_cost=supercell_cost,
+        )
+        if larger is not None:
+            candidates, shifts, group_table, plan = larger
     # Taken where it solves at most PARSEC_ORBITAL_GROUP_MAX_COST of what the abelian group does (Td, Oh, T, Th: a
     # half to a quarter; D4h, D2d, D4, C4v: three quarters, the partner sectors of their E levels merged); a smaller
     # gain keeps the group of before.  ``abelian`` is the group about the origin; a cell refused here takes its

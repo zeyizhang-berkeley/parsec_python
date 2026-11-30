@@ -76,11 +76,26 @@ Each log names what it did under "Correlation data".
   curvature; the functional has a kink at tau_W)"), so that all their components see `z = tau_W/tau <= 1`.
   `LibXC_Enforce_FHC: .false.` evaluates them at the `tau` of the orbitals, `.true.` floors any libxc meta-GGA. libxc's
   own clamp (`sigma -> 8 n tau`, not carried into the derivatives) is never used; Quantum ESPRESSO switches it off as
-  well. The native SCAN has no floor (`PARSEC_SCAN_TAU_FLOOR=weizsaecker` adds the `tau_W` one).
+  well. The native SCAN has no floor (`PARSEC_SCAN_TAU_FLOOR=weizsaecker` adds the `tau_W` one). The functionals of
+  `z = tau_W/tau` (TPSS, TPSSh) see in addition the smooth floor `tau + tau_r exp(-tau/tau_r)`, `tau_r = 3e-3
+  tau_unif(n)` ("a functional of z = tau_W/tau: tau -> tau + tau_r exp(-tau/tau_r), tau_r = 0.003 tau_unif"), which
+  differs from `tau` only where `tau < 0.12 tau_unif`, at points where every occupied orbital is flat
+  (`PARSEC_META_GGA_TAU_REGULARIZATION`; `off`: `tau` as it is). Against the logs of 24 November 2026, made before this
+  default, the TPSS logs of H2O, N2, CO and O2 and the TPSSh logs of H2O, N2 and CO repeat every printed number but
+  the times, those of CH4 and NH3 TPSS and NH3 TPSSh differ in the last digits of some iteration lines, and the Fock
+  loop of CH4 TPSSh takes 10 instead of 8 inner iterations in its last outer step (the total to the printed digits,
+  `a_x E_x` 1e-8 Ry and the HOMO 0.006 meV apart).
 - **First iteration and mixing.** The first iteration is PBE of the start density (`vtau = 0`), as PARSEC 1.5 starts
   its libxc meta-GGAs; the mixer mixes `(V, vtau[, W])` of all channels jointly with Anderson's least squares
   weighted by the density (`PARSEC_META_GGA_ANDERSON=weighted`; `plain` for PARSEC's metric). The filter's upper bound
-  takes in Gershgorin's bound of the orbital term (`PARSEC_META_GGA_FILTER_BOUND=gershgorin`).
+  takes in Gershgorin's bound of the orbital term (`PARSEC_META_GGA_FILTER_BOUND=gershgorin`). The mixed `vtau` of each
+  channel is held at or above `min(-1/2, min vtau_out)` of the iteration, so that the extrapolation cannot turn the
+  kinetic coefficient `1 + vtau` of the next Hamiltonian negative (`PARSEC_META_GGA_VTAU_FLOOR=auto`; `off`: the mixed
+  `vtau` as it is); a self-consistent `vtau` lies above that floor, and where it acts a NOTE at the end of the log
+  counts the values it held. Here it acts in SCAN of H2O (8 values: the iteration lines part from those of the log of
+  24 November 2026 at iteration 14, with the same 45 iterations, total and HOMO) and of NH3 (97 values: the excursion
+  of the weighted residual to 3.4 at iteration 15 of that log is gone; 200 iterations either way, the same total and
+  HOMO), and in SCAN of H2O at h = 0.13 bohr ("SCAN" below).
 - **Meta-GGA hybrids** run the Fock loop of the hybrids (PBE start, ACE, `Exx_*` keywords) with meta-GGA SCFs as
   inner loops; libxc gives the exact-exchange fraction (TPSSh 0.10, r2SCAN0 0.25).
 
@@ -101,7 +116,10 @@ QE at 300 Ry (N2, CO: 150 Ry); HOMO in eV (O2: up / down channel).
 
 The PBE inputs equal those of `../0d_hybrid_functionals`, whose section "PBE level" gives QE's converged totals and
 the totals of these inputs from h = 0.20 to 0.08 bohr (within 6.6e-5 Ry of QE at every h). The logs are of 24 November
-2026, made at the defaults of that day. Against the logs of 23 November 2026 they differ by the Fourier filter of the
+2026, made at the defaults of that day, but for the 13 logs of TPSS, TPSSh and SCAN of H2O and NH3, which are of
+29 November 2026, made at the two meta-GGA defaults of that date ("Defaults and how to switch them" above); at the
+defaults of 29 November 2026 the other 27 inputs repeat every printed number of their logs but the times. Against the
+logs of 23 November 2026 the logs of 24 November 2026 differ by the Fourier filter of the
 local potential and the projectors, a default since 23 November 2026 (`PARSEC_LOCAL_FILTER=all`;
 `src/parsec_python/acceleration/README.md`, row `PARSEC_LOCAL_FILTER`): a table sampled at the grid points holds
 Fourier components beyond the resolution of the grid, which made the total depend on where the atoms, oxygen above
@@ -123,16 +141,23 @@ without it (H2O and O2 at h = 0.16, 0.12 and 0.10 bohr, within 1e-7 Ry). With th
 the placement error of oxygen in these inputs at h = 0.16 bohr; with the filter, where the placement no longer
 matters, it puts H2O and O2 that much above QE at every h (1.6e-4 and 2.4e-4 Ry above QE's converged totals at
 h = 0.12 and 0.10 bohr). `PARSEC_FORTRAN_NUMERICS=on` (PARSEC 1.5's numerics: the trapezoid, the tables of the files
-and the other values of `src/parsec_python/fortran_numerics.py`) with `PARSEC_ORBITAL_GROUP_META_GGA=off` gives the
-totals, SCF iterations, Fock-loop counts, HOMOs and forces of the logs of 20 November 2026 to the printed digits, and
-so do `PARSEC_LOCAL_FILTER=off`, `PARSEC_KB_QUADRATURE=trapezoid`, `PARSEC_FHI_ORIGIN=off`, `PARSEC_CA_CONTINUITY=off`,
-`PARSEC_FERMI_GAP_ROOT=off`, `PARSEC_SPLINE_COULOMB_TAIL=off` and `PARSEC_ORBITAL_GROUP_META_GGA=off` together
-(checked on eight inputs: H2O PBE and r2SCAN, CH4 TPSSh, N2 SCAN, O2 TPSS, CO r2SCAN0, O2 PBE at h = 0.13 bohr and the
-distorted water with r2SCAN; the umbrella adds a NOTE on the boundary values of its Hartree solve).
-`PARSEC_LOCAL_FILTER=off` alone gives the totals of the logs of 23 November 2026 to the printed digits for the
+and the other values of `src/parsec_python/fortran_numerics.py`, among them both meta-GGA floors off) with
+`PARSEC_ORBITAL_GROUP_META_GGA=off` gives the totals, SCF iterations, Fock-loop counts, HOMOs and forces of the logs of
+20 November 2026 to the printed digits, and so do `PARSEC_LOCAL_FILTER=off`, `PARSEC_KB_QUADRATURE=trapezoid`,
+`PARSEC_FHI_ORIGIN=off`, `PARSEC_CA_CONTINUITY=off`, `PARSEC_FERMI_GAP_ROOT=off`, `PARSEC_SPLINE_COULOMB_TAIL=off` and
+`PARSEC_ORBITAL_GROUP_META_GGA=off` together (checked on eight inputs: H2O PBE and r2SCAN, CH4 TPSSh, N2 SCAN, O2 TPSS,
+CO r2SCAN0, O2 PBE at h = 0.13 bohr and the distorted water with r2SCAN; the umbrella adds a NOTE on the boundary
+values of its Hartree solve; A100, 29 November 2026). Under the umbrella CH4 TPSSh repeats every printed line of that
+log but the times, the iteration lines of its Fock loop included (with `PARSEC_DEVICE_META_GGA_ORBITS` at its default
+or off alike). The list of switches leaves the meta-GGA defaults of 29 November 2026 on, whose floors put the HOMO of
+CH4 TPSSh 4e-8 eV from that log and the iteration lines of its Fock loop in their last digits, with the same
+iterations and totals; with `PARSEC_META_GGA_TAU_REGULARIZATION=off`, `PARSEC_META_GGA_VTAU_FLOOR=off` and
+`PARSEC_DEVICE_META_GGA_ORBITS=off` added, the eight inputs repeat the iteration lines of the logs of 20 November 2026
+as well.
+`PARSEC_LOCAL_FILTER=off` alone gave the totals of the logs of 23 November 2026 to the printed digits for the
 meta-GGAs of CH4, N2, CO and O2, and those of the other inputs, whose logs of that day were made before the exact
 Coulomb tail of the spline of the local tables (`PARSEC_SPLINE_COULOMB_TAIL`, a default of the same date), within 3e-8
-to 2.1e-7 Ry (all 40 inputs).
+to 2.1e-7 Ry (all 40 inputs, 24 November 2026, before the meta-GGA defaults of 29 November 2026).
 
 CH4, N2, CO and O2 have the point groups Td, D4h, C4v and D4h on the grid, and a PBE run solves the weighted
 one-dimensional sectors of a larger subgroup (D2d for Td, a subgroup of order 8 or 4 for D4h and C4v) instead of the
@@ -144,7 +169,8 @@ sectors too (`PARSEC_ORBITAL_GROUP_META_GGA`; `src/parsec_python/acceleration/RE
 device"); their hybrids keep the abelian group. The total energies are those of the abelian route
 (`PARSEC_ORBITAL_GROUP_META_GGA=off`) to the printed digits (CO r2SCAN within 1e-8 Ry) and the HOMOs within 0.1 meV
 (N2 r2SCAN 0.094 meV), while the SCF iteration counts change either way (CO TPSS 30 against 43, N2 SCAN 47 against 64,
-N2 r2SCAN 35 against 25; CH4 and CO SCAN stop at `Max_Iter` on both routes; A100, 24 November 2026).
+N2 r2SCAN 35 against 25; CH4 and CO SCAN stop at `Max_Iter` on both routes; A100, 24 November 2026, the TPSS runs of
+both routes again on 29 November 2026 with the same totals and iteration counts, the HOMOs within 0.07 meV).
 
 ## Meta-GGAs against QE
 
@@ -218,7 +244,7 @@ final orbitals (TPSSh 0.10, r2SCAN0 0.25 of E_x^HF). QE 7.5 gives no O2 TPSSh or
 |---|---|---|---|---|---|---|---|---|---|---|---|
 | H2O | TPSSh | -8.107 | -8.186 | +0.079 | -0.78721461 | -0.78721403 | -0.001 | -8.0324 | -8.0323 | -0.1 | [6, 9, 16] |
 | H2O | r2SCAN0 | +11.277 | +11.303 | -0.026 | -1.97347719 | -1.97347758 | +0.000 | -9.2899 | -9.2906 | +0.7 | [11, 11, 14, 7] |
-| CH4 | TPSSh | -41.475 | -41.426 | -0.049 | -0.59343233 | -0.59342921 | -0.003 | -10.2562 | -10.2556 | -0.6 | [12, 10, 20, 8] |
+| CH4 | TPSSh | -41.475 | -41.426 | -0.049 | -0.59343232 | -0.59342921 | -0.003 | -10.2561 | -10.2556 | -0.5 | [12, 10, 20, 10] |
 | CH4 | r2SCAN0 | -3.794 | -3.745 | -0.049 | -1.48112817 | -1.48112872 | +0.001 | -11.2309 | -11.2306 | -0.3 | [7, 14, 9, 7] |
 | NH3 | TPSSh | -16.870 | -16.873 | +0.003 | -0.67180098 | -0.67180198 | +0.001 | -6.8438 | -6.8434 | -0.4 | [7, 15, 19] |
 | NH3 | r2SCAN0 | +11.187 | +11.158 | +0.030 | -1.68126858 | -1.68127045 | +0.002 | -7.9245 | -7.9234 | -1.1 | [12, 19, 14, 8] |
@@ -257,34 +283,39 @@ above.
 ## SCAN
 
 - **Residual floor.** The SCAN runs of CH4, NH3 and CO stop at `Max_Iter` 200 ("Maximum SCF iterations reached
-  without convergence") with the total energy settled to the printed 1e-8 Ry from iteration 24, 51 and 28 on, while
-  the weighted residual of the last 100 iterations stays between 2.3e-6 and 1.5e-4: points of density 1e-5 to 1e-3,
+  without convergence") with the total energy settled to the printed 1e-8 Ry from iteration 24, 44 and 28 on, while
+  the weighted residual of the last 100 iterations stays between 2.3e-6 and 2.3e-4: points of density 1e-5 to 1e-3,
   where SCAN's switching function in `alpha` amplifies the last digits of `tau - tau_W`. r2SCAN, built to remove that
   sensitivity, converges as a GGA does. For SCAN energies, `Convergence_Criterion: 1e-4 Ry` stops these runs after 41,
-  35 and 61 iterations with the energies above within 1e-8 Ry (CH4, CO) and 1.3e-6 Ry (NH3).
+  38 and 61 iterations with the energies above within 1e-8 Ry (CH4, CO) and 3.7e-7 Ry (NH3).
 - **Fine grids.** The density-weighted Anderson mixer lets the low-density values of `vtau` and `W` drift; on fine
-  grids that can produce states localized on a few points (SCAN H2O at h = 0.13 bohr: two passing excursions of the
-  weighted residual, to 3.2 and 3.6 at iterations 16 and 18, and 86 iterations to convergence).
-  `PARSEC_META_GGA_ANDERSON=plain` converges it in 48 iterations to the same energy; r2SCAN converges with either
-  mixer (46 iterations with the default).
+  grids that could produce states localized on a few points: SCAN H2O at h = 0.13 bohr had two passing excursions of
+  the weighted residual, to 3.2 and 3.6 at iterations 16 and 18, and took 86 iterations to convergence (A100,
+  24 November 2026, before the floor of the mixed `vtau`). With that floor (`PARSEC_META_GGA_VTAU_FLOOR=auto`, which
+  held 578 values over the iterations) the weighted residual stays below 0.05 after the third iteration and the run
+  converges in 58 iterations to the same energy; `PARSEC_META_GGA_ANDERSON=plain` converges it in 48 iterations (the
+  floor does not act there), and r2SCAN converges with either mixer (46 iterations with the default).
 
 ## Costs
 
 `main.py` on one A100: program wall time (setup included, one process per input) / SCF iterations (hybrids: the PBE
 start + the inner iterations of the Fock loop) / peak device memory of the process. The logs of 24 November 2026:
 four inputs side by side, one per GPU, in the node's kernel cache after three discarded runs on each GPU (H2O r2SCAN0,
-CH4 r2SCAN and O2 SCAN at h = 0.30 bohr). Grid: 1.4 to 1.8 million points at h = 0.16 bohr (H2O 1,568,208), 3 million
+CH4 r2SCAN and O2 SCAN at h = 0.30 bohr). The 13 logs of 29 November 2026 (TPSS, TPSSh, SCAN of H2O and NH3) come from
+a run of all 40 inputs made the same way, in kernel caches of CuPy and CUDA that started empty on the node's local
+disk before the three discarded runs. Grid: 1.4 to 1.8 million points at h = 0.16 bohr (H2O 1,568,208), 3 million
 at 0.13. The abelian route of CH4, N2, CO and O2 (`PARSEC_ORBITAL_GROUP=abelian` for PBE,
 `PARSEC_ORBITAL_GROUP_META_GGA=off` for the meta-GGAs) and the 40 inputs with the tables of the files
-(`PARSEC_LOCAL_FILTER=off`) were timed in the same way on the same day.
+(`PARSEC_LOCAL_FILTER=off`) were timed in the same way on the same day, the abelian TPSS runs again on 29 November
+2026.
 
 | input | PBE | SCAN | r2SCAN | TPSS | TPSSh | r2SCAN0 |
 |---|---|---|---|---|---|---|
-| H2O, h 0.16 | 7 s / 33 / 1.2 GiB | 30 s / 45 / 3.0 GiB | 25 s / 31 / 2.7 GiB | 21 s / 30 / 2.5 GiB | 30 s / 19 + 31 / 3.0 GiB | 47 s / 19 + 43 / 3.3 GiB |
-| CH4, h 0.16 | 5 s / 37 / 0.9 GiB | 54 s / 200 (Max_Iter) / 1.9 GiB | 19 s / 26 / 1.9 GiB | 17 s / 28 / 1.7 GiB | 34 s / 13 + 50 / 3.5 GiB | 46 s / 13 + 37 / 3.8 GiB |
-| NH3, h 0.16 | 19 s / 64 / 2.2 GiB | 145 s / 200 (Max_Iter) / 4.5 GiB | 51 s / 56 / 3.7 GiB | 34 s / 46 / 3.7 GiB | 48 s / 38 + 41 / 4.5 GiB | 74 s / 38 + 53 / 4.6 GiB |
-| N2, h 0.16 | 5 s / 24 / 0.8 GiB | 22 s / 47 / 1.9 GiB | 20 s / 35 / 1.9 GiB | 16 s / 27 / 1.7 GiB | 20 s / 14 + 21 / 2.6 GiB | 29 s / 14 + 36 / 2.8 GiB |
-| CO, h 0.16 | 6 s / 35 / 1.2 GiB | 77 s / 200 (Max_Iter) / 2.1 GiB | 22 s / 33 / 2.1 GiB | 17 s / 30 / 2.0 GiB | 26 s / 27 + 24 / 2.8 GiB | 41 s / 27 + 53 / 3.0 GiB |
+| H2O, h 0.16 | 7 s / 33 / 1.2 GiB | 30 s / 45 / 3.0 GiB | 25 s / 31 / 2.7 GiB | 20 s / 30 / 2.5 GiB | 30 s / 19 + 31 / 3.1 GiB | 47 s / 19 + 43 / 3.3 GiB |
+| CH4, h 0.16 | 5 s / 37 / 0.9 GiB | 54 s / 200 (Max_Iter) / 1.9 GiB | 19 s / 26 / 1.9 GiB | 16 s / 28 / 1.7 GiB | 35 s / 13 + 52 / 3.5 GiB | 46 s / 13 + 37 / 3.8 GiB |
+| NH3, h 0.16 | 19 s / 64 / 2.2 GiB | 145 s / 200 (Max_Iter) / 4.5 GiB | 51 s / 56 / 3.7 GiB | 34 s / 46 / 3.7 GiB | 48 s / 38 + 41 / 4.2 GiB | 74 s / 38 + 53 / 4.6 GiB |
+| N2, h 0.16 | 5 s / 24 / 0.8 GiB | 22 s / 47 / 1.9 GiB | 20 s / 35 / 1.9 GiB | 15 s / 27 / 1.7 GiB | 20 s / 14 + 21 / 2.6 GiB | 29 s / 14 + 36 / 2.8 GiB |
+| CO, h 0.16 | 6 s / 35 / 1.2 GiB | 77 s / 200 (Max_Iter) / 2.1 GiB | 22 s / 33 / 2.1 GiB | 16 s / 30 / 2.1 GiB | 25 s / 27 + 24 / 2.8 GiB | 41 s / 27 + 53 / 3.0 GiB |
 | O2, h 0.16 | 10 s / 25 / 1.1 GiB | 36 s / 41 / 3.2 GiB | 28 s / 26 / 2.1 GiB | 26 s / 34 / 2.0 GiB |  |  |
 | H2O, h 0.13 | 18 s / 49 / 1.8 GiB |  | 58 s / 46 / 4.7 GiB |  |  |  |
 | O2, h 0.13 | 19 s / 43 / 1.6 GiB |  | 62 s / 36 / 3.7 GiB |  |  |  |
@@ -293,16 +324,16 @@ at 0.13. The abelian route of CH4, N2, CO and O2 (`PARSEC_ORBITAL_GROUP=abelian`
 A meta-GGA run takes 1.8 to 4.6 times the time of PBE on the same route here (the SCAN runs that stop at `Max_Iter`
 more); the PBE runs of CH4, N2, CO and O2 in their weighted sectors (above) took 4.9 to 9.8 s against 5.2 to 11.1 s on
 the abelian route (CH4 8.4 -> 5.4 s), and O2 at h = 0.13 bohr 18.9 against 20.3 s. The meta-GGAs gain more from the
-weighted sectors: CH4 (Td) SCAN 109 -> 54 s, r2SCAN 27 -> 19 s and TPSS 23 -> 17 s against the abelian route, GPU
+weighted sectors: CH4 (Td) SCAN 109 -> 54 s, r2SCAN 27 -> 19 s and TPSS 23 -> 16 s against the abelian route, GPU
 peak 3.0-3.6 -> 1.7-1.9 GiB, an SCF iteration 45 to 56 % cheaper; N2, CO and O2 (D4h and C4v, whose subgroups of 8
-and 4 have the order of their abelian groups) save 7 to 24 % per iteration and 0.3 to 0.6 GiB, with whole runs from
+and 4 have the order of their abelian groups) save 7 to 28 % per iteration and 0.3 to 0.6 GiB, with whole runs from
 23 % shorter (N2 SCAN 29 -> 22 s, 47 iterations against 64) to 13 % longer (CO r2SCAN 20 -> 22 s, 33 iterations
 against 25) as the iteration counts change. An SCF iteration (SCF wall time over iterations) costs 1.5 to 3.3 times as
 much as with PBE on the same route (`tau` of the orbitals, the orbital term `-div(vtau grad)` in every Hamiltonian
-application and the wider Chebyshev interval it brings: H2O 0.18 s per iteration with PBE, 0.37 s with TPSS,
+application and the wider Chebyshev interval it brings: H2O 0.18 s per iteration with PBE, 0.36 s with TPSS,
 0.46-0.49 s with SCAN and r2SCAN), and the set-up before the SCF ("Pre-SCF setup/reporting wall time" of the log)
 takes 8 to 11 s for a meta-GGA against 1.1 to 1.7 s for PBE (16 to 17 s at h = 0.13 bohr). The meta-GGA hybrids,
-which keep the abelian group, add 4 to 23 s to the semilocal meta-GGA run on the abelian route and 3 to 27 s to the
-run of the default route. The Fourier filter costs no measurable time here: with the tables of the files the 40
-inputs took 1297 s together against 1306 s, and an SCF iteration of the default is 3 % dearer in the median, within
-the spread of single runs (-22 to +16 %).
+which keep the abelian group, add 3 to 23 s to the semilocal meta-GGA run on the abelian route and 4 to 27 s to the
+run of the default route. The Fourier filter costs no measurable time here: on 24 November 2026 the 40 inputs took
+1297 s together with the tables of the files against 1306 s with the filter, and an SCF iteration of the default was
+3 % dearer in the median, within the spread of single runs (-22 to +16 %).

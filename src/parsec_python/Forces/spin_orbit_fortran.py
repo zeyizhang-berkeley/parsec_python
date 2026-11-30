@@ -57,6 +57,7 @@ import numpy as np
 from ..Eigensolvers.perturbative_soc import (
     _SOC_ANGULAR_MOMENTA,
     AtomSpinOrbitProjectors,
+    _pair_set_channels,
     build_spin_orbit_projectors,
     spin_orbit_radial_functions,
 )
@@ -146,6 +147,8 @@ class SpinOrbitProjectorGradients:
     atom_index: int
     support_rows: np.ndarray
     gradients: np.ndarray
+    # the set of spin-orbit pairs (AtomSpinOrbitProjectors.pair_index): 0 for a POTRE table
+    pair_index: int = 0
 
 
 def _projector_center_setting() -> str:
@@ -251,48 +254,63 @@ def build_spin_orbit_projector_gradients(
         if not images:
             continue
         union = np.unique(np.concatenate([image[0] for image in images]))
-        gradients = np.zeros((3, union.size, 16), dtype=complex)
         column_by_l = {1: 0, 2: 3}
-        for angular_momentum in _SOC_ANGULAR_MOMENTA:
-            if angular_momentum not in potential.spin_orbit_channel_potentials:
-                continue
-            width = 2 * angular_momentum + 1
-            column = column_by_l[angular_momentum]
-            # the tables the Hamiltonian samples: linear, or PARSEC's spline under Cubic_Spline
-            # (perturbative_soc.spin_orbit_radial_functions, PARSEC_SOC_PROJECTOR_SPLINE)
-            radial_ion, radial_so, _ = spin_orbit_radial_functions(potential, angular_momentum, specification, grid)
-            for rows, relative, radius, phase in images:
-                # the centre radius of the harmonics (PARSEC_PROJECTOR_CENTER, Forces.periodic._projector_inverse_radius)
-                sampled, inverse, inside = _projector_gradient_samples(radius, potential, center_setting)
-                unit = relative * inverse[:, None]
-                harmonics, harmonic_gradients = complex_harmonics_with_gradients(
-                    angular_momentum, unit, inverse, inside=inside
-                )
-                local_rows = np.searchsorted(union, rows)
-                phase_column = phase if np.isscalar(phase) else phase[:, None]
-                for offset, function in ((0, radial_ion), (8, radial_so)):
-                    if function.spline is None:
-                        radial = function.table
-                        value = np.interp(
-                            sampled, potential.radii, radial, left=radial[0], right=0.0
-                        )
-                        slope = _interpolant_slope(sampled, potential.radii, radial)
-                    else:
-                        value = function.values(sampled)
-                        slope = function.slopes(sampled)
-                    for component in range(3):
-                        gradients[
-                            component, local_rows, offset + column : offset + column + width
-                        ] += phase_column * sqrt_dv * (
-                            (slope * unit[:, component])[:, None] * harmonics
-                            + value[:, None] * harmonic_gradients[:, :, component]
-                        )
-        result.append(
-            SpinOrbitProjectorGradients(
-                atom_index=atom_index, support_rows=union, gradients=gradients
+        for pair_index, pair_set in enumerate(_pair_set_channels(potential, local_l)):
+            gradients = _pair_set_gradients(
+                potential, specification, grid, pair_index, pair_set, images, union, center_setting, sqrt_dv,
+                column_by_l,
             )
-        )
+            result.append(
+                SpinOrbitProjectorGradients(
+                    atom_index=atom_index, support_rows=union, gradients=gradients, pair_index=pair_index
+                )
+            )
     return result
+
+
+def _pair_set_gradients(
+    potential, specification, grid, pair_index, pair_set, images, union, center_setting, sqrt_dv, column_by_l
+) -> np.ndarray:
+    """The gradients ``(3, rows, 16)`` of one set of spin-orbit pairs of an atom (``pair_set``: its channels)."""
+
+    gradients = np.zeros((3, union.size, 16), dtype=complex)
+    for angular_momentum in _SOC_ANGULAR_MOMENTA:
+        if angular_momentum not in pair_set:
+            continue
+        width = 2 * angular_momentum + 1
+        column = column_by_l[angular_momentum]
+        # the tables the Hamiltonian samples: linear, or PARSEC's spline under Cubic_Spline
+        # (perturbative_soc.spin_orbit_radial_functions, PARSEC_SOC_PROJECTOR_SPLINE)
+        radial_ion, radial_so, _ = spin_orbit_radial_functions(
+            potential, angular_momentum, specification, grid, pair_index
+        )
+        for rows, relative, radius, phase in images:
+            # the centre radius of the harmonics (PARSEC_PROJECTOR_CENTER, Forces.periodic._projector_inverse_radius)
+            sampled, inverse, inside = _projector_gradient_samples(radius, potential, center_setting)
+            unit = relative * inverse[:, None]
+            harmonics, harmonic_gradients = complex_harmonics_with_gradients(
+                angular_momentum, unit, inverse, inside=inside
+            )
+            local_rows = np.searchsorted(union, rows)
+            phase_column = phase if np.isscalar(phase) else phase[:, None]
+            for offset, function in ((0, radial_ion), (8, radial_so)):
+                if function.spline is None:
+                    radial = function.table
+                    value = np.interp(
+                        sampled, potential.radii, radial, left=radial[0], right=0.0
+                    )
+                    slope = _interpolant_slope(sampled, potential.radii, radial)
+                else:
+                    value = function.values(sampled)
+                    slope = function.slopes(sampled)
+                for component in range(3):
+                    gradients[
+                        component, local_rows, offset + column : offset + column + width
+                    ] += phase_column * sqrt_dv * (
+                        (slope * unit[:, component])[:, None] * harmonics
+                        + value[:, None] * harmonic_gradients[:, :, component]
+                    )
+    return gradients
 
 
 def _double_grid_spin_orbit_projector_gradients(
@@ -461,9 +479,9 @@ def spin_orbit_forces(
     spinors = np.asarray(spinors)[:, occupied]
     weights = occupations[occupied]
     n_grid = spinors.shape[0] // 2
-    by_atom = {item.atom_index: item for item in gradients}
+    by_atom = {(item.atom_index, item.pair_index): item for item in gradients}
     for atom in projectors:
-        gradient = by_atom[atom.atom_index]
+        gradient = by_atom[(atom.atom_index, atom.pair_index)]
         if not np.array_equal(gradient.support_rows, atom.support_rows):
             raise ValueError("spin-orbit projectors and gradients do not share their rows")
         rows = atom.support_rows

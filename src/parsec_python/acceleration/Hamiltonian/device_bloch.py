@@ -38,6 +38,31 @@ from scipy.sparse.linalg import LinearOperator
 
 BACKEND_ENV = "PARSEC_KPOINT_BACKEND"  # explicit override: cpu | cupy | auto | numpy-device
 DEVICES_ENV = "PARSEC_CUPY_DEVICES"  # auto | current | 0,1,...
+HOST_MEMORY_ENV = "PARSEC_KPOINT_HOST_MEMORY"
+#: The bytes from which a host array goes to the device by a direct copy under ``PARSEC_KPOINT_HOST_MEMORY=auto``.
+DIRECT_UPLOAD_BYTES = 1 << 20
+
+
+def kpoint_host_memory_setting() -> str:
+    """``PARSEC_KPOINT_HOST_MEMORY``: ``auto`` (the default) or ``off``; any other value is an error.
+
+    ``auto``: a host array of at least :data:`DIRECT_UPLOAD_BYTES` that a k-point worker sends to its device (the
+    subspace of a task kept on the host between its solves, ``PARSEC_KPOINT_STATE_STORAGE``) is copied there directly
+    from its own pages, a pooled k-point solver that is closed drops the subspaces of its workers at once
+    (:meth:`..SCF.kpoint_parallel.PooledKPointSolver.close`), and the band stage drops the sector operators of a
+    chunk's k-points with its solver (:meth:`..SCF.kpoint_sectors.KPointSectors.release_operators`).
+    ``cupy.asarray`` copies a host array into a block of CuPy's pinned pool and from there to the device; the pool
+    rounds a request up to a power of two and keeps the block for later uploads, page-locked; the sector operators
+    waited for the garbage collector in reference cycles.  A band stage of a 1,728-atom diamond cube with its
+    subspaces on the host held 16.2 GB of host memory after its last chunk (10.7 GB of them in the pinned pool, 3.1 GB
+    of cyclic garbage) and peaked at 39.0 GB for 23.2 GB of subspaces.  The values copied are the same either way.
+    ``off``: every upload through ``cupy.asarray`` and the subspaces and operators left to the interpreter, as before.
+    """
+
+    value = os.environ.get(HOST_MEMORY_ENV, "auto").strip().lower() or "auto"
+    if value not in ("auto", "off"):
+        raise ValueError(f"{HOST_MEMORY_ENV} must be auto or off, not {value!r}")
+    return value
 
 
 # ---------------------------------------------------------------- array backends
@@ -101,7 +126,14 @@ class CupyArrayBackend:
         return ordered_device_matrix(self.cpsparse.csr_matrix(_cast_matrix(host_matrix, dtype)))
 
     def asarray(self, host_array):
-        return self.cp.asarray(np.ascontiguousarray(host_array))
+        host = np.ascontiguousarray(host_array)
+        if host.nbytes >= DIRECT_UPLOAD_BYTES and kpoint_host_memory_setting() == "auto":
+            # PARSEC_KPOINT_HOST_MEMORY=auto: copied from the host array's own pages, on the current stream (a pageable
+            # source is staged by the driver before the call returns), with no block of CuPy's pinned pool
+            device = self.cp.empty(host.shape, dtype=host.dtype)
+            device.set(host, stream=self.cp.cuda.get_current_stream())
+            return device
+        return self.cp.asarray(host)
 
     def asnumpy(self, array) -> np.ndarray:
         return self.cp.asnumpy(array)
@@ -1345,6 +1377,9 @@ def resolve_kpoint_backend(requested: str | None = None) -> KPointBackend:
     runs the device code on the host (a test double).
     """
     name = (requested or os.environ.get(BACKEND_ENV, "cpu")).strip().lower()
+    # PARSEC_KPOINT_HOST_MEMORY, read where the k-point solvers are made, so that a value it does not know stops the
+    # run before its first solve
+    kpoint_host_memory_setting()
     if name == "cpu":
         return KPointBackend("cpu")
     if name == "numpy-device":
@@ -1365,7 +1400,9 @@ __all__ = [
     "DEVICES_ENV",
     "DeviceBlochConverter",
     "DeviceBlochOperator",
+    "HOST_MEMORY_ENV",
     "KPointBackend",
     "NumpyArrayBackend",
+    "kpoint_host_memory_setting",
     "resolve_kpoint_backend",
 ]

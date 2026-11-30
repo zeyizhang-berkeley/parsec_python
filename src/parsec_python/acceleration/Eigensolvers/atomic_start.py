@@ -611,6 +611,9 @@ class DeviceAtomicStart:
     # the projector of a unit of irreducible representations on the rows of its sector (``irrep_projection`` of its
     # operator): the start's span is ``P B``, its columns ``P B C``
     projection: Any = None
+    # the start of a sector whose functions give fewer pairs than its basis, beside the starts of the others: its
+    # columns lead a basis of random columns (operator_atomic_start, chebff.run_chebff)
+    partial: bool = False
 
     def columns(self, start: int, stop: int, device: int | None = None):
         """The start columns ``start:stop`` (``B C[:, start:stop]``, projected by :attr:`projection`), a C-ordered
@@ -1466,6 +1469,12 @@ class _SectorBlocks:
             self.note(int(block.shape[1]))
         return block
 
+    def usable(self) -> int | None:
+        """The columns that a start of this sector can fill (:meth:`note`), ``None`` before any block."""
+
+        known = self._known().get(self._key())
+        return None if known is None else int(known[1])
+
     def note(self, usable: int) -> None:
         """At most ``usable`` columns of a start fill a basis of this sector."""
 
@@ -1477,13 +1486,34 @@ class _SectorBlocks:
 
     def gated(self):
         """``(found, start)``: whether :func:`gate_sector_starts` decided this sector, and its staged start (``None``:
-        the random start).  Taken once."""
+        the random start).  Taken once; the staged start stays for a growth of the first solve (:meth:`regrown`)
+        until :meth:`release_kept`."""
 
         with self.source._lock:
             gate = self.source.__dict__.get("gated_starts")
             if gate is None or self._key() not in gate:
                 return False, None
-            return True, gate.pop(self._key())[1]
+            staged = gate.pop(self._key())[1]
+            self._kept = staged
+            return True, staged
+
+    def regrown(self):
+        """``(found, start)`` of a growth of the first solve: the staged start of the gate (all the Ritz pairs of the
+        functions of this sector, on the host), ``(False, None)`` where the gate staged none."""
+
+        staged = getattr(self, "_kept", None)
+        return (False, None) if staged is None else (True, staged)
+
+    def kept_count(self) -> int | None:
+        """The Ritz pairs of the staged start a growth of the first solve can take, ``None`` without one."""
+
+        staged = getattr(self, "_kept", None)
+        return None if staged is None else int(staged.count)
+
+    def release_kept(self) -> None:
+        """Drop the staged start (after the first SCF step, when no growth of the first solve can follow)."""
+
+        self._kept = None
 
 
 def _note_usable(source: Any, usable: int) -> None:
@@ -1572,28 +1602,45 @@ def operator_atomic_start(operator: Any, wanted: int) -> DeviceAtomicStart | Non
     source = getattr(operator, "atomic_start", None)
     if source is None:
         return None
+    # a sector that grows in the spectral bracket of its first solve, which took the start (the gate decided it):
+    # the start of the larger count from the same functions (CuPyEigvalSolver.allow_atomic_regrow), the gate's
+    # staged Ritz pairs where it kept them
+    regrow = bool(getattr(operator, "atomic_start_regrow", False))
     cp, _ = require_cupy()
     stats = getattr(operator, "timing_stats", None)
     guarded = isinstance(source, _SectorBlocks) and atomic_start_setting() == "auto"
-    if guarded and not _large_enough(int(operator.shape[0]), int(wanted)):
-        return None
     started = time.perf_counter()
     start = block = None
-    found, staged = source.gated() if isinstance(source, _SectorBlocks) else (False, None)
-    if guarded and not found and source.decomposition is not None:
-        # a sector whose levels the gate did not check with the others (a first solve that the gate does not precede:
-        # the CHEBFF fallback of a CHEBDAV first solve): the random start
-        return None
+    if isinstance(source, _SectorBlocks):
+        found, staged = source.regrown() if regrow else source.gated()
+    else:
+        found, staged = False, None
+    if guarded and not found:
+        # (a sector the gate decided takes its start whatever its size: the gate runs where a sector of the run
+        # reaches the floor, and the other sectors' starts are formed by then)
+        if not _large_enough(int(operator.shape[0]), int(wanted)):
+            return None
+        if source.decomposition is not None and not regrow:
+            # a sector whose levels the gate did not check with the others (a first solve that the gate does not
+            # precede: the CHEBFF fallback of a CHEBDAV first solve): the random start
+            return None
     if found:
         # the sectors' starts formed together and the levels of all of them checked (gate_sector_starts)
         try:
             start = None if staged is None else staged.start(cp, int(wanted))
+            if start is None and staged is not None and not regrow and 0 < int(staged.count) < int(wanted):
+                # fewer pairs than the basis of the first solve, the other sectors started: all of them lead its
+                # random columns, so that its lowest levels are those of the start as in the other sectors
+                start = staged.start(cp, int(staged.count))
+                if start is not None:
+                    start.partial = True
         except cp.cuda.memory.OutOfMemoryError:
             start = None
             cp.get_default_memory_pool().free_all_blocks()
-        if staged is not None and start is None:
+        if staged is not None and (start is None or start.partial):
             _note_usable(source, staged.count)
-        return _recorded(operator, start, 0.0 if staged is None else staged.build_seconds)
+        # (the orbitals of a growth's start were built and counted for its first solve)
+        return _recorded(operator, start, 0.0 if staged is None or regrow else staged.build_seconds)
     try:
         block = source(int(wanted))
         cp.cuda.get_current_stream().synchronize()
@@ -1630,8 +1677,10 @@ def gate_sector_starts(solver: Any, counts) -> None:
     the abelian sectors split, a level of a weighted sector), or where the levels of a unit are not known (the pairs
     filled into the others would end above the Fermi level: the two units of weight 3 of a Td nanodiamond hold three
     quarters of its states), every sector keeps the random start, bit for bit; else each sector takes its start
-    (staged on the host meanwhile) where it fills the basis and the basis reaches ``PARSEC_ATOMIC_START_MIN_SIZE``.
-    Nothing is formed where no sector reaches that floor.  Once per solver, before a CHEBFF first solve only
+    (staged on the host meanwhile) where it fills the basis, a sector below ``PARSEC_ATOMIC_START_MIN_SIZE`` as
+    well; nothing is formed where no sector reaches that floor.  The staged start of a sector stays on the host for
+    a growth of its first solve (:meth:`_SectorBlocks.regrown`) until the first later pass.  Once per solver, before
+    a CHEBFF first solve only
     (``symmetry.py``; :func:`operator_atomic_start` refuses a sector the gate did not decide under ``auto``).
     """
 
@@ -1685,6 +1734,8 @@ def gate_sector_starts(solver: Any, counts) -> None:
                         start = device_atomic_start(operator, block, int(block.shape[1]))
                     del block
                     if start is not None:
+                        # (the Ritz pairs of all the functions: what a growth of the first solve can fill)
+                        source.note(int(start.count))
                         staged = _StagedStart(cp, start, build)
                     del start
                 except cp.cuda.memory.OutOfMemoryError:
@@ -1725,9 +1776,9 @@ def gate_sector_starts(solver: Any, counts) -> None:
             stats.atomic_start_host_seconds += sum(found[index].build_seconds + found[index].seconds for index in held)
     gate = {}
     for index, source in enumerate(sources):
+        # (a sector below the floor takes its start too: the starts of all the sectors are formed by now, and a run
+        # that mixed random sectors with started ones grew its random ones again later, Au20 shifted off its centre)
         staged = None if reason is not None else found[index]
-        if staged is not None and not _large_enough(rows_of(index), counts[index]):
-            staged = None
         # (the decomposition is held with the start, so that its id is not taken by another one meanwhile)
         gate[source._key()] = (source.decomposition, staged)
     for holder in {id(source.source): source.source for source in sources}.values():

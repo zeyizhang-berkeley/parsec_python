@@ -46,9 +46,14 @@ non-collinear k-point sectors does (:mod:`.noncollinear_stability`, ``PARSEC_NON
 * The NOTE of a continued state gives the moments of the atoms by label before and after, and says where they no
   longer follow the signs of the start polarizations of the labels (:func:`labelled_moments`).
 * With LDA+U (the opt-in spin sectors of ``PARSEC_LDAU_SPIN_SECTORS``) the occupation matrices of both channels follow
-  the potentials in the input of a step (:class:`CombinedSymmetry`, :class:`HubbardAverage`); no line search is made,
-  so an unstable state is not continued, and the response to the perturbations that keep the group is measured as
-  well (:class:`WithinSymmetry`, reported in the NOTE).
+  the potentials in the input of a step (:class:`CombinedSymmetry`, :class:`HubbardAverage`), and the response to the
+  perturbations that keep the group is measured as well (:class:`WithinSymmetry`, reported in the NOTE).  Under
+  ``PARSEC_SPIN_STABILITY_LDAU=auto`` (:func:`spin_stability_ldau_setting`, the default) an unstable state is followed
+  as without LDA+U: the free energy of one step counts the term of the occupation matrices of its orbitals
+  (:meth:`FullGridSpinStep.hubbard_energy`), a flip pattern exchanges the matrices of the two channels on the atoms it
+  turns over (:func:`combined_flip_pattern`), and the loop on the full grid continues with the matrices of the lowest
+  point in the input of its first iteration (``SCFWarmStart.hubbard_occupations``); ``off``: no line search, an
+  unstable state is kept with a NOTE, as before.
 
 ``off`` (the default): tests 1 and 3 send the run to the full grid and the note keeps a doublet, bit for bit as
 before.  The driver side is :meth:`parsec_python.acceleration.driver._SpinSectorFallback.run`.
@@ -117,11 +122,50 @@ def spin_sector_stability_setting() -> str:
     the full grid where tests 1 or 3 of the guard would leave them, where the doublet note would be printed, or where
     the species start with polarizations of opposite sign, and continues on the full grid from an unstable state (this
     module); ``off`` (the default) keeps the guard as before, bit for bit.  Another value is an error before the
-    SCF."""
+    SCF (this also checks :data:`LDAU_SWITCH` and ``PARSEC_SPIN_STABILITY_KPOINTS``)."""
 
     text = os.environ.get(SWITCH, DEFAULT).strip().lower() or DEFAULT
     if text not in _SETTINGS:
         raise ValueError(f"{SWITCH} must be auto or off, not {text!r}")
+    spin_stability_ldau_setting()
+    from .kpoint_spin_stability import spin_stability_kpoints_setting
+
+    spin_stability_kpoints_setting()
+    return text
+
+
+#: Whether the stability tests of the collinear spin loops follow an unstable state with LDA+U (line search, flip
+#: patterns, continuation with the occupation matrices) and whether the test of the full grid takes LDA+U runs.
+LDAU_SWITCH = "PARSEC_SPIN_STABILITY_LDAU"
+LDAU_DEFAULT = "auto"
+
+
+def hubbard_line_search(projectors) -> bool:
+    """Whether the tests follow an unstable state of the LDA+U ``projectors`` (``HubbardProjectors``; ``None``: no
+    LDA+U) with the line search, the flip patterns and the continuation: under ``PARSEC_SPIN_STABILITY_LDAU=auto`` and
+    where every ``J`` is zero.  With ``J`` the energy of the term (``hubbard_terms``, ``calcden.f90z`` of PARSEC 1.5) is
+    not the integral of its potential matrices (NiO-like ``U`` 6.4 eV, ``J`` 0.9 eV: ``dE_U/dN - D`` up to 0.057 Ry), so
+    the free energy of one step is not stationary at a self-consistent state and its line would gain to first order."""
+
+    if projectors is None:
+        return True
+    if spin_stability_ldau_setting() != "auto":
+        return False
+    return not bool(np.any(np.asarray(getattr(projectors, "hubbard_j", 0.0), dtype=np.float64) != 0.0))
+
+
+def spin_stability_ldau_setting() -> str:
+    """``PARSEC_SPIN_STABILITY_LDAU``: what the opt-in stability tests of the collinear spin loops
+    (``PARSEC_SPIN_SECTOR_STABILITY``, ``PARSEC_SPIN_FULL_GRID_STABILITY``) do with LDA+U.  ``auto`` (the default; it
+    acts only where one of those tests runs): an unstable state with LDA+U gets the line search and flip patterns and is
+    continued as one without it, the occupation matrices of both channels in the input of every step and of the first
+    iteration of the continuation, and the test of the full grid takes LDA+U runs (:mod:`.full_grid_stability`).
+    ``off``: the test of the sectors makes no line search with LDA+U (an unstable state is kept with a NOTE) and the
+    test of the full grid declines LDA+U, as before.  Another value is an error before the SCF."""
+
+    text = os.environ.get(LDAU_SWITCH, LDAU_DEFAULT).strip().lower() or LDAU_DEFAULT
+    if text not in _SETTINGS:
+        raise ValueError(f"{LDAU_SWITCH} must be auto or off, not {text!r}")
     return text
 
 
@@ -465,6 +509,30 @@ def flip_pattern(centre: np.ndarray, vector: np.ndarray, labels: np.ndarray, ato
     return np.concatenate([potential + field, potential - field]), flipped
 
 
+def combined_flip_pattern(centre: np.ndarray, vector: np.ndarray, labels: np.ndarray, atoms: int, points: int,
+                          hubbard_atoms=None):
+    """:func:`flip_pattern` of an input that holds the LDA+U occupation matrices ``(2, atoms, 5, 5)`` of both channels
+    after the two channel potentials of ``points`` points (the layout of :class:`CombinedSymmetry`): the potentials as
+    there, and the matrices of the two channels exchanged on every LDA+U atom it turns over (``hubbard_atoms[k]``: the
+    atom of the ``k``-th LDA+U atom, ``HubbardProjectors.atom_indices``).  Without matrices (``hubbard_atoms`` ``None``)
+    :func:`flip_pattern` itself."""
+
+    centre = np.asarray(centre, dtype=np.float64).reshape(-1)
+    vector = np.asarray(vector, dtype=np.float64).reshape(-1)
+    if hubbard_atoms is None:
+        return flip_pattern(centre, vector, labels, atoms)
+    cut = 2 * int(points)
+    found = flip_pattern(centre[:cut], vector[:cut], labels, atoms)
+    if found is None:
+        return None
+    start, flipped = found
+    matrices = centre[cut:].reshape(2, len(hubbard_atoms), 5, 5).copy()
+    for index, atom in enumerate(hubbard_atoms):
+        if bool(flipped[int(atom)]):
+            matrices[:, index] = matrices[::-1, index].copy()
+    return np.concatenate([start, matrices.reshape(-1)]), flipped
+
+
 def labelled_moments(coordinates, positions, labels, starts, densities, volume_element: float, lattice_vectors=None,
                      threshold: float = MOMENT_THRESHOLD) -> tuple[str, bool]:
     """The moments of the atoms (bohr magnetons: ``up - down`` summed over the grid points nearest to each atom,
@@ -624,6 +692,24 @@ class FullGridSpinStep:
         matrices = np.asarray(combined, dtype=np.float64).reshape(-1)[2 * self.points:]
         matrices = matrices.reshape(2, -1, HUBBARD_ORBITALS, HUBBARD_ORBITALS)
         return hubbard_terms(self.hubbard, [matrices[0], matrices[1]])
+
+    def hubbard_energy(self, terms, matrices) -> float:
+        """The LDA+U part of the free energy of the density matrix of one step: ``E_U[N_out] - Tr(D_in N_out)``, with
+        ``N_out`` the occupation matrices of its orbitals (``matrices``, one ``(atoms, 5, 5)`` per channel) and ``D_in``
+        the potential matrices of its input (``terms``), whose term the levels of the step hold (their band energy
+        counts ``Tr(D_in N_out)``).  ``HubbardTerms.energy`` is ``E_U[N] - Tr(D[N] N)`` (``etot_plusu``), so ``E_U[N_out]``
+        is the energy of the terms of ``N_out`` plus their ``band_energy``; at a self-consistent state the sum is the
+        loop's ``etot_plusu``."""
+
+        from parsec_python.Hamiltonian.hubbard import hubbard_terms
+
+        found = hubbard_terms(self.hubbard, [np.asarray(item, dtype=np.float64) for item in matrices])
+        applied = 0.0
+        if terms is not None:
+            applied = float(
+                2.0 / found.spin_count * np.einsum("samk,samk->", terms.potentials, found.occupations)
+            )
+        return float(found.energy + found.band_energy - applied)
 
     def _channel_solver(self, spin: int):
         """The persistent eigensolver of channel ``spin`` (made here before its first solve)."""
@@ -801,22 +887,26 @@ class FullGridSpinStep:
         hartree = self.system.solve_hartree(densities[0] + densities[1], initial_potential=self.hartree_potential)
         xc = self.system.evaluate_spin_xc(densities[0], densities[1])
         outputs = [self.ionic_potential + hartree.potential + xc.potentials[spin] for spin in range(2)]
+        hubbard_out = None
         if self.hubbard is not None:
             # (the occupation matrices of the orbitals of this step: the term of the next)
-            outputs += [
+            hubbard_out = [
                 np.asarray(self.hubbard_device.occupation_matrices(vectors[spin], occupations[spin]),
-                           dtype=np.float64).reshape(-1)
+                           dtype=np.float64)
                 for spin in range(2)
             ]
+            outputs += [matrices.reshape(-1) for matrices in hubbard_out]
         free = None
-        if energy and self.hubbard is not None:
-            raise NotImplementedError("the free energy of one SCF step with LDA+U")
         if energy:
+            extra = {}
+            if getattr(self.system, "alpha_z_energy", 0.0):
+                extra["alpha_z_energy"] = self.system.alpha_z_energy
+            if hubbard_out is not None:
+                # (PARSEC_SPIN_STABILITY_LDAU=auto: the term of the occupation matrices of these orbitals)
+                extra["hubbard_energy"] = self.hubbard_energy(terms, hubbard_out)
             energies = spin_total_energy(
                 levels, occupations, densities, [combined[0], combined[1]], self.ionic_potential, hartree.potential,
-                list(xc.potentials), xc.total_energy, self.system.ion_ion_energy, self.volume_element,
-                **({"alpha_z_energy": self.system.alpha_z_energy}
-                   if getattr(self.system, "alpha_z_energy", 0.0) else {}),
+                list(xc.potentials), xc.total_energy, self.system.ion_ion_energy, self.volume_element, **extra,
             )
             free = spin_free_energy(energies.total, occupations, self.temperature)
         self.last = (levels, occupations, float(filled.fermi_level))
@@ -837,6 +927,9 @@ class StabilityOutcome:
     setup: float = 0.0
     # (with LDA+U: the response to the perturbations that keep the group, :class:`WithinSymmetry`)
     within: SpinStabilityReport | None = None
+    # (with LDA+U under PARSEC_SPIN_STABILITY_LDAU=auto: the occupation matrices (2, atoms, 5, 5) of the start of a
+    # continuation, the input of its first iteration)
+    hubbard_start: np.ndarray | None = None
 
     @property
     def continues(self) -> bool:
@@ -844,7 +937,8 @@ class StabilityOutcome:
 
 
 def test_sector_state(step: FullGridSpinStep, symmetry: OrbitSymmetry, centre, densities, orbitals, levels,
-                      fermi_level: float, labels=None, *, search: bool = True, hubbard=None) -> StabilityOutcome:
+                      fermi_level: float, labels=None, *, search: bool = True, hubbard=None,
+                      within: bool = True) -> StabilityOutcome:
     """The stability test of the converged state of the sectors (the module text) with ``step`` on the full grid:
     ``centre`` the input ``(V_up, V_down)`` of the last step of the sectors, ``densities`` their channel densities,
     ``orbitals`` and ``levels`` their orbitals (full grid) and levels per channel, ``labels()`` the nearest atom of
@@ -852,14 +946,22 @@ def test_sector_state(step: FullGridSpinStep, symmetry: OrbitSymmetry, centre, d
     false: no line search of an unstable state.
 
     ``hubbard``: the occupation matrices ``(2, atoms, 5, 5)`` of the sectors' last step with LDA+U (``symmetry`` a
-    :class:`CombinedSymmetry`): they follow the potentials in the input of the steps, no line search is made, and the
-    response to the perturbations that keep the group is measured too (:class:`WithinSymmetry`, ``outcome.within``)."""
+    :class:`CombinedSymmetry`): they follow the potentials in the input of the steps, and the response to the
+    perturbations that keep the group is measured too (:class:`WithinSymmetry`, ``outcome.within``; ``within`` false:
+    not, the test of the full grid, whose group is the identity).  The line search and the flip patterns
+    (:func:`combined_flip_pattern`) take them along under ``PARSEC_SPIN_STABILITY_LDAU=auto``, and the start of a
+    continuation holds them (``outcome.hubbard_start``); ``off``: no line search."""
 
     started = time.perf_counter()
     parts = [np.asarray(item, dtype=np.float64).reshape(-1) for item in centre]
+    hubbard_atoms = None
     if hubbard is not None:
         parts.append(np.asarray(hubbard, dtype=np.float64).reshape(-1))
-        search = False
+        if hubbard_line_search(step.hubbard):
+            hubbard_atoms = tuple(int(atom) for atom in step.hubbard.atom_indices)
+        else:
+            # (PARSEC_SPIN_STABILITY_LDAU=off, or a J of LDA+U: no line search)
+            search = False
     base = symmetry.symmetric(np.concatenate(parts))
     points = step.points if hubbard is not None else base.size // 2
     pair = base[: 2 * points].reshape(2, -1)
@@ -894,11 +996,11 @@ def test_sector_state(step: FullGridSpinStep, symmetry: OrbitSymmetry, centre, d
     report = response_stability(output, base, symmetry, start, reference=reference)
     report.centre_deviation = deviation
     outcome = StabilityOutcome(report=report, setup=setup)
-    if hubbard is not None:
+    if hubbard is not None and within:
         # (the response within the symmetry of the sectors: the seeded field of the first direction kept symmetric)
-        within = within_direction(symmetry.orbit, densities)
-        within = np.concatenate([within, np.zeros(extra)])
-        outcome.within = response_stability(output, base, WithinSymmetry(symmetry), within, reference=reference)
+        inside = within_direction(symmetry.orbit, densities)
+        inside = np.concatenate([inside, np.zeros(extra)])
+        outcome.within = response_stability(output, base, WithinSymmetry(symmetry), inside, reference=reference)
     if search and report.unstable and report.vector is not None:
         direction = np.asarray(report.vector, dtype=np.float64)
 
@@ -917,7 +1019,8 @@ def test_sector_state(step: FullGridSpinStep, symmetry: OrbitSymmetry, centre, d
             partition, atoms = labels()
             patterns = []
             for candidate in (direction, *report.others):
-                found_pattern = flip_pattern(report.centre, candidate, partition, atoms)
+                found_pattern = combined_flip_pattern(report.centre, candidate, partition, atoms, points,
+                                                      hubbard_atoms)
                 if found_pattern is not None and not any(
                     np.array_equal(found_pattern[1], other[1]) for other in patterns
                 ):
@@ -939,8 +1042,11 @@ def test_sector_state(step: FullGridSpinStep, symmetry: OrbitSymmetry, centre, d
         outcome.line = line
         if line.pays:
             start = line.start if line.from_pattern else report.centre + line.shift * direction
-            start = np.asarray(start, dtype=np.float64).reshape(2, -1)
-            outcome.start = (start[0].copy(), start[1].copy())
+            start = np.asarray(start, dtype=np.float64).reshape(-1)
+            outcome.start = (start[:points].copy(), start[points:2 * points].copy())
+            if hubbard is not None:
+                # (the occupation matrices of that point: the input of the first iteration of the continuation)
+                outcome.hubbard_start = start[2 * points:].reshape(2, -1, 5, 5).copy()
             outcome.states = best_states
     outcome.seconds = time.perf_counter() - started
     return outcome
@@ -957,6 +1063,7 @@ __all__ = [
     "FullGridSpinStep",
     "GAIN",
     "LINE_FIRST",
+    "LDAU_SWITCH",
     "LINE_LARGEST",
     "LineReport",
     "MOMENT_THRESHOLD",
@@ -966,14 +1073,17 @@ __all__ = [
     "SpinStabilityReport",
     "StabilityOutcome",
     "adopt_states",
+    "combined_flip_pattern",
     "first_direction",
     "host_states",
     "flip_pattern",
+    "hubbard_line_search",
     "labelled_moments",
     "line_search",
     "nearest_atoms",
     "response_stability",
     "spin_free_energy",
     "spin_sector_stability_setting",
+    "spin_stability_ldau_setting",
     "test_sector_state",
 ]

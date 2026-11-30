@@ -486,8 +486,11 @@ class ParserTests(_Directory):
 
     def test_the_fortran_routines_keep_their_points(self) -> None:
         text = _text(cell="fcc", shift=_ZERO_SHIFT, **_SCALAR)
-        new = self.parse(text)
-        old = self.parse(text, _OLD)
+        # (PARSEC 1.5's wedge: PARSEC_FORTRAN_MESH_WEDGE takes the exact wedge of these unrequested routines by
+        # default, test_fortran_mesh_wedge)
+        wedge = {"PARSEC_FORTRAN_MESH_WEDGE": "off"}
+        new = self.parse(text, wedge)
+        old = self.parse(text, {**_OLD, **wedge})
         self.assertTrue(new.routines.fortran)
         self.assertFalse(new.problem.kpoint_shortest_representatives)
         self.assertFalse(new.problem.kpoint_tie_images)

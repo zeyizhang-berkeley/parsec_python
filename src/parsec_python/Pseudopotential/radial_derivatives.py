@@ -321,6 +321,41 @@ def radial_projector_with_derivative(
     return projector, derivative, sign
 
 
+def separable_channel_slopes(potential, local_l: int) -> list[tuple["SeparableChannel", np.ndarray]]:
+    """Every separable channel of a species (:meth:`ParsecPseudopotential.separable_channels`) with the radial
+    derivative of its table, in column order.
+
+    A PARSEC table: :func:`radial_projector_with_derivative` of each channel (``dvw`` of ``pseudo.f90``, or ``dfint``
+    of a filtered channel).  A UPF table (several projectors per channel): the same combinations of the derivatives of the
+    projectors ``PARSEC_LOCAL_FILTER=all`` filtered (``UpfPseudopotential.filtered_channel_slopes``), else the stencil of
+    ``pseudo.f90`` on its logarithmic mesh (:func:`log_grid_derivative`), the samples below Fortran index ``2*mor``
+    taking the derivative there as for a PARSEC table."""
+
+    from .potre import SeparableChannel
+    from .upf import UpfPseudopotential
+
+    if not isinstance(potential, UpfPseudopotential):
+        result = []
+        for angular_momentum in sorted(potential.radial_wavefunctions):
+            if angular_momentum == local_l:
+                continue
+            table, slope, sign = radial_projector_with_derivative(potential, angular_momentum, local_l)
+            result.append((SeparableChannel(angular_momentum, angular_momentum, 0, table, sign), slope))
+        return result
+    constant_through = 2 * DERIVATIVE_HALF_WIDTH - 2
+    channels = potential.separable_channels(local_l)
+    filtered = potential.filtered_channel_slopes(local_l)
+    if filtered is not None:
+        return list(zip(channels, filtered))
+    result = []
+    for channel in channels:
+        slope = log_grid_derivative(potential, channel.table, first=constant_through)
+        if slope.size > constant_through:
+            slope[:constant_through] = slope[constant_through]
+        result.append((channel, slope))
+    return result
+
+
 def tail_start_radius(potential: ParsecPseudopotential) -> float:
     """Radius from which ``forcloc.f90`` uses the analytic Coulomb tail.
 
@@ -637,6 +672,7 @@ def evaluate_density_derivative(
 
 __all__ = [
     "DERIVATIVE_HALF_WIDTH",
+    "separable_channel_slopes",
     "FIRST_DERIVATIVE_WEIGHTS",
     "SMOOTH_CENTER_TABLE_LIMIT",
     "SPLINE_FORCE_CENTER_ENV",

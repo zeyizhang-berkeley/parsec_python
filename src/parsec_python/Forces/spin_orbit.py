@@ -40,7 +40,11 @@ from typing import Mapping, Sequence
 import numpy as np
 import scipy.sparse as sp
 
-from ..Eigensolvers.perturbative_soc import AtomSpinOrbitProjectors, spin_orbit_radial_functions
+from ..Eigensolvers.perturbative_soc import (
+    AtomSpinOrbitProjectors,
+    _pair_set_channels,
+    spin_orbit_radial_functions,
+)
 from ..Hamiltonian.spinor_operator import (
     _LADDER_FROM_DOWN,
     _LADDER_FROM_UP,
@@ -182,10 +186,14 @@ def build_spin_orbit_projector_gradients(
         seen: list[np.ndarray] = []
         # the tables the Hamiltonian samples: linear, or PARSEC's spline under Cubic_Spline
         # (perturbative_soc.spin_orbit_radial_functions, PARSEC_SOC_PROJECTOR_SPLINE)
+        # (the set of pairs of this entry: one per atom for a POTRE table, several for a UPF table)
+        channels = _pair_set_channels(potential, local_l)[atom_projectors.pair_index]
         radial = {
-            l: spin_orbit_radial_functions(potential, l, specifications[atom.symbol], grid)[:2]
+            l: spin_orbit_radial_functions(
+                potential, l, specifications[atom.symbol], grid, atom_projectors.pair_index
+            )[:2]
             for l in _COLUMN_OF_L
-            if l in potential.spin_orbit_channel_potentials
+            if l in channels
         }
         for translation in translations:
             relative = grid.coordinates - (position + translation)

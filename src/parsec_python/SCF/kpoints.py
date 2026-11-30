@@ -97,7 +97,7 @@ from .meta_gga_periodic import bloch_orbital_fields, kpoint_meta_gga_loop, symme
 from .kpoints_soc import _eigval_settings
 from .orbital_density import weighted_square_sum
 from .stage_timer import StageTimer, solver_residual_max
-from .filter_degree import LaterFilterDegree
+from .filter_degree import LaterFilterDegree, approach_criterion_setting, approach_factor
 from ..models import (
     RunTimings,
     SCFIteration,
@@ -321,7 +321,11 @@ def run_scf_kpoints(
     run are not kept, so after the last SCF step each k-point's contribution
     ``4 w_k sum_n f_nk sum_q s_q Re[conj(<beta_q|u_nk>) <grad beta_q|u_nk>]`` is computed from them and summed.
     (``warm_start``, ``convergence_criterion`` and ``compute_forces`` are Andrew Grieder's ionic loops;
-    ``initial_potential`` and ``keep_wavefunctions`` those of the Fortran-derived routines.)
+    ``initial_potential`` and ``keep_wavefunctions`` those of the Fortran-derived routines.)  ``compute_forces="fortran"``
+    sums instead the nonlocal force of the Fortran-derived routines
+    (:class:`parsec_python.Forces.periodic.KPointNonlocalForceTerms`), which their forces take where the result keeps
+    no orbitals, and keeps the input potential of the last step (``scf_input_potential``): their ionic loops on the
+    MPI k-point pools, which gather no orbitals.
 
     The inner loops of the Fock loop of a hybrid functional
     (:mod:`parsec_python.SCF.hybrid_periodic`) add: ``exchange_term``, the fixed
@@ -598,10 +602,11 @@ def run_scf_kpoints(
             "exchange_cross_scale": None
             if exchange_term is None
             else (lambda task: 0.5 * float(exchange_term.spin_weight) * weighting.of_k(task)),
-            # the nonlocal force takes ``atoms=`` (those of some orbits only, turned onto the others by the sectors)
-            "force_atoms": True,
+            # the nonlocal force takes ``atoms=`` (those of some orbits only, turned onto the others by the sectors);
+            # not that of the Fortran-derived routines (compute_forces "fortran"), which takes every atom
+            "force_atoms": compute_forces != "fortran",
             # what the nonlocal force reads, for the worker processes of the sectors (kpoint_nonlocal_force)
-            "force_parts": nonlocal_force_parts if compute_forces else None,
+            "force_parts": nonlocal_force_parts if compute_forces and compute_forces != "fortran" else None,
         }
         if meta is not None:
             # tau = w_k (2/2h^3) sum_n f_n |(G + ik) u_n|^2 (and g of the orbital form) of the states of a sector
@@ -616,6 +621,13 @@ def run_scf_kpoints(
             # the occupation matrices of the states of a sector, with the LDA+U projectors reduced to its rows
             sector_geometry["hubbard_part"] = SectorHubbardPart(hubbard, lambda task: ("hubbard", weighting.of_k(task)))
             sector_geometry["hubbard_projectors"] = hubbard.projectors
+    # compute_forces "fortran": the nonlocal force of the Fortran-derived routines (Forces/periodic.py), summed by
+    # columns on a solver that keeps no orbitals (the MPI k-point pools)
+    force_terms = None
+    if compute_forces == "fortran":
+        from ..Forces.periodic import KPointNonlocalForceTerms
+
+        force_terms = KPointNonlocalForceTerms(system, k_points, weights, degeneracy=2.0)
     with timer.stage("solver_setup"):
         solver = make_kpoint_solver(
             KPointJob(
@@ -626,7 +638,7 @@ def run_scf_kpoints(
                 ),
                 make_hamiltonian,
                 accumulate,
-                extras=kpoint_nonlocal_force if compute_forces else None,
+                extras=(force_terms or kpoint_nonlocal_force) if compute_forces else None,
                 geometry=sector_geometry,
                 extras_by_columns=bool(compute_forces),
             ),
@@ -922,11 +934,11 @@ def run_scf_kpoints(
                 metrics.weighted,
                 (
                     # A loop criterion of the ionic loop (Relaxation_SCF_Upscale) gives
-                    # 100 times that criterion, unless the input writes
-                    # Convergence_Criterion_Approach, which holds as in every other loop.
+                    # the multiple of that criterion of PARSEC_APPROACH_CRITERION (SCF/filter_degree.py), unless the
+                    # input writes Convergence_Criterion_Approach, which holds as in every other loop.
                     settings.approach_criterion
                     if convergence_criterion is None or settings.convergence_criterion_approach is not None
-                    else 100.0 * criterion
+                    else approach_factor() * criterion
                 ),
                 settings.degree_decrease_after,
             )
@@ -942,8 +954,12 @@ def run_scf_kpoints(
         if compute_forces:
             # the eigenvectors and occupations of the last step belong together
             final_occupations.update(enumerate(split_pooled(pooled_occupations, eigenvalues_by_k)))
+            if force_terms is not None:
+                force_terms.set_occupations(split_pooled(pooled_occupations, eigenvalues_by_k))
             nonlocal_force = np.sum(solver.extras(), axis=0)
             force_cache.clear()
+            if force_terms is not None:
+                force_terms.clear()
         timings = _run_timings(system, timer, solver, started, levels)
         kept = (
             {
@@ -956,6 +972,9 @@ def run_scf_kpoints(
                 "scf_input_potential": last_input_potential,
             }
             if keep_wavefunctions
+            # compute_forces "fortran": the input potential of the last step for the local terms, without orbitals
+            else {"scf_input_potential": last_input_potential}
+            if force_terms is not None
             else {}
         )
         if keep_states:
@@ -1056,6 +1075,7 @@ def run_scf_kpoints_spin_polarized(
     projector_cache: dict | None = None,
     initial_spin_densities: tuple | None = None,
     meta_gga_start=None,
+    compute_forces: bool | str = False,
 ) -> SpinPolarizedSinglePointResult:
     """K-point-sampled periodic collinear spin-polarized SCF (no spin-orbit): :func:`_spin_kpoint_loop`, whose
     text says what the arguments are, with the symmetry guard of the sectors of its k-points.
@@ -1089,17 +1109,37 @@ def run_scf_kpoints_spin_polarized(
         projector_cache=projector_cache,
         initial_spin_densities=initial_spin_densities,
         meta_gga_start=meta_gga_start,
+        compute_forces=compute_forces,
     )
+    # PARSEC_SPIN_SECTOR_STABILITY / PARSEC_SPIN_FULL_GRID_STABILITY=auto on this loop (PARSEC_SPIN_STABILITY_KPOINTS,
+    # acceleration/SCF/kpoint_spin_stability.py); None under the defaults
+    from ..acceleration.SCF.kpoint_spin_stability import KPointStability
+
+    probe = KPointStability.for_loop(system, arguments, callback)
+
+    def rerun(start, watched, watched_fields):
+        # (the continuation of the tests: one task per k-point from their warm start)
+        return _spin_kpoint_loop(
+            system, k_points, weights, allow_sectors=False,
+            **{**arguments, "warm_start": start, "callback": watched, "iteration_state_callback": watched_fields},
+        )
+
     if projector_cache.get(_SECTORS_ABANDONED_KEY):
-        return _spin_kpoint_loop(system, k_points, weights, allow_sectors=False, **arguments)
+        result = _spin_kpoint_loop(system, k_points, weights, allow_sectors=False, stability_probe=probe, **arguments)
+        return result if probe is None else probe.tested(result, rerun)
     try:
-        return _spin_kpoint_loop(system, k_points, weights, **arguments)
+        result = _spin_kpoint_loop(system, k_points, weights, stability_probe=probe, **arguments)
+        return result if probe is None else probe.tested(result, rerun)
     except KPointSectorsAbandonedInFockLoop:
         # not run again here: the Fock loop starts again from its semilocal start (run_periodic_hybrid_scf)
         raise
     except KPointSectorsAbandoned as error:
         # only the report leaves this block: the frames of the loop in the sectors, and their orbitals, go
         abandoned = (error.stage, error.report, error.passes, error.measured)
+    if probe is not None:
+        # (the guard's route runs as under off from here on: a report put aside earlier in the loop that then left the
+        # sectors by itself, test 2 or test 3 of a loop that did not converge, is not taken a second time)
+        probe.release_deferred()
     stage, report, passes, measured = abandoned
     projector_cache[_SECTORS_ABANDONED_KEY] = True
     if callback is not None:
@@ -1121,12 +1161,16 @@ def run_scf_kpoints_spin_polarized(
                 doublet=bool(getattr(report, "doublet", False)),
             )
         )
-    result = _spin_kpoint_loop(system, k_points, weights, allow_sectors=False, **arguments)
+    result = _spin_kpoint_loop(system, k_points, weights, allow_sectors=False, stability_probe=probe, **arguments)
     detail = getattr(getattr(result, "timings", None), "detail", None)
     if isinstance(detail, dict):
         detail["kpoint_sector_abandoned"] = 1.0
         # what the guard measured in the sectors it left (parsec.out prints it beside the note)
         detail.update({name: float(value) for name, value in measured.items()})
+    if probe is not None:
+        # the guard's route tested as a loop with one task per k-point, then weighed against a continued state of the
+        # test of the sectors that waits for it
+        result = probe.with_candidate(probe.tested(result, rerun, guard_route=True))
     return result
 
 
@@ -1150,9 +1194,14 @@ def _spin_kpoint_loop(
     initial_spin_densities: tuple | None = None,
     meta_gga_start=None,
     allow_sectors: bool = True,
+    compute_forces: bool | str = False,
+    stability_probe=None,
 ) -> SpinPolarizedSinglePointResult:
     """K-point-sampled periodic collinear spin-polarized SCF (no spin-orbit); ``allow_sectors=False`` keeps one
     task per k-point (the fallback of the symmetry guard, :func:`run_scf_kpoints_spin_polarized`).
+    ``stability_probe`` (:class:`parsec_python.acceleration.SCF.kpoint_spin_stability.KPointStability`, the opt-in
+    stability tests): tests 1 and 3 of the guard put their reports aside where it says so, and a converged loop hands
+    it what its test needs; ``None`` (the default): neither.
 
     Needs ``SCFSettings.spin_polarized`` (LSDA or collinear PBE per
     ``xc_functional``).  Each iteration diagonalizes one real-potential
@@ -1204,8 +1253,17 @@ def _spin_kpoint_loop(
     per channel (one electron per state); ``meta_gga_start`` holds the two
     ``vtau`` (and ``W``) that go with ``initial_potentials`` (``warm_start``
     otherwise).
+
+    ``compute_forces="fortran"`` (a solver that keeps no orbitals: the MPI k-point pools) sums the nonlocal force of
+    the Fortran-derived routines (:class:`parsec_python.Forces.periodic.KPointNonlocalForceTerms`, both channels) from
+    the orbitals of every task in the last step into ``result.nonlocal_forces`` and keeps the potentials that
+    ``keep_wavefunctions`` keeps for the local terms and the next ionic step, without the orbitals;
+    :func:`parsec_python.Forces.periodic.compute_periodic_forces` takes that force where the result has no
+    ``k_wavefunctions``.
     """
     settings = system.input.scf
+    if compute_forces not in (False, None, "fortran"):
+        raise ValueError(f"compute_forces of the spin k-point loop must be False or 'fortran', not {compute_forces!r}")
     if not settings.spin_polarized:
         raise ValueError(
             "run_scf_kpoints_spin_polarized requires SCFSettings.spin_polarized=True"
@@ -1409,18 +1467,28 @@ def _spin_kpoint_loop(
 
             sector_geometry["hubbard_part"] = SectorHubbardPart(hubbard, hubbard_labels)
             sector_geometry["hubbard_projectors"] = lambda task: hubbard.projectors(task % n_kpoints)
+    # compute_forces "fortran": the nonlocal force of every task from its columns in the last step (one electron per
+    # state of a channel)
+    force_terms = None
+    if compute_forces == "fortran":
+        from ..Forces.periodic import KPointNonlocalForceTerms
+
+        force_terms = KPointNonlocalForceTerms(system, k_points, weights, degeneracy=1.0)
     with timer.stage("solver_setup"):
-        solver = make_kpoint_solver(
-            KPointJob(
-                2 * n_kpoints,
-                number_of_states,
-                lambda degree, tolerance=None: _eigval_settings(
-                    system, degree, tolerance, occupied_level=degree_schedule.occupied_level
-                ),
-                make_hamiltonian,
-                accumulate,
-                geometry=sector_geometry,
+        job = KPointJob(
+            2 * n_kpoints,
+            number_of_states,
+            lambda degree, tolerance=None: _eigval_settings(
+                system, degree, tolerance, occupied_level=degree_schedule.occupied_level
             ),
+            make_hamiltonian,
+            accumulate,
+            extras=force_terms,
+            geometry=sector_geometry,
+            extras_by_columns=force_terms is not None,
+        )
+        solver = make_kpoint_solver(
+            job,
             problem_size=system.grid.size,
             backend=kpoint_backend(system) if backend is None else backend,
         )
@@ -1458,6 +1526,14 @@ def _spin_kpoint_loop(
     converged = False
     hubbard_state = None
     hubbard_occupations = None
+    if hubbard is not None and getattr(warm_start, "hubbard_occupations", None) is not None:
+        # (the continuation of a stability test: the first iteration takes the term of the occupation matrices of its
+        # start, acceleration/SCF/kpoint_spin_stability.py; PARSEC 1.5's first iteration has none)
+        from ..Hamiltonian.hubbard import hubbard_terms as _hubbard_terms
+
+        hubbard_state = _hubbard_terms(
+            hubbard.template, [np.asarray(item, dtype=np.float64) for item in warm_start.hubbard_occupations]
+        )
     history: list = []
     refining = False
     levels: dict = {}
@@ -1595,6 +1671,17 @@ def _spin_kpoint_loop(
                     while True:
                         report = guard.start_spectrum_report(by_task, occupations_by_task)
                         if report is None:
+                            break
+                        if passes and change <= START_LEVEL_CHANGE and stability_probe is not None and (
+                            stability_probe.defers()
+                        ):
+                            # PARSEC_SPIN_SECTOR_STABILITY=auto: the report put aside, the loop goes on in the
+                            # sectors and its converged state is tested (acceleration/SCF/kpoint_spin_stability.py)
+                            stability_probe.deferred.append((
+                                "the start Hamiltonian", report, passes,
+                                {"kpoint_guard_start_share": float(report.largest),
+                                 "kpoint_guard_start_passes": float(passes)},
+                            ))
                             break
                         if passes and change <= START_LEVEL_CHANGE:
                             raise KPointSectorsAbandoned(
@@ -1891,7 +1978,19 @@ def _spin_kpoint_loop(
             # PARSEC_FILTER_DEGREE_STALL (SCF/filter_degree.py): the degree lowered near convergence, and the
             # starting degree back where the loop stalls after that
             filter_degree = degree_schedule.after_iteration(
-                iteration, metrics.weighted, settings.approach_criterion, settings.degree_decrease_after
+                iteration,
+                metrics.weighted,
+                (
+                    # PARSEC_APPROACH_CRITERION=auto or fortran: the multiple of the criterion of this loop (that of
+                    # Relaxation_SCF_Upscale, of an inner loop of a Fock loop), as the loop without spin; off keeps
+                    # the multiple of the final criterion this loop took before
+                    approach_factor() * criterion
+                    if convergence_criterion is not None
+                    and settings.convergence_criterion_approach is None
+                    and approach_criterion_setting() != "off"
+                    else settings.approach_criterion
+                ),
+                settings.degree_decrease_after,
             )
             # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py): the occupied level of both channels
             degree_schedule.note_levels(pooled, pooled_occupations)
@@ -1920,6 +2019,12 @@ def _spin_kpoint_loop(
                 guard_values["kpoint_guard_fractional_share"] = guard.fractional_measure(by_task, occupations_by_task)
             if report is None and settings.fixed_occupations is None:
                 report = guard.fractional_report(by_task, occupations_by_task)
+                if report is not None and converged and not fock_loop and stability_probe is not None and (
+                    stability_probe.defers()
+                ):
+                    # PARSEC_SPIN_SECTOR_STABILITY=auto: test 3 puts its report aside too (a converged loop)
+                    stability_probe.deferred.append(("the SCF loop", report, 0, dict(guard_values)))
+                    report = None
             if report is None and settings.fixed_occupations is None and not fock_loop:
                 # Fractional degenerate levels of one sector, which test 3 does not count (PARSEC_SPIN_GUARD_DOUBLETS,
                 # as on the abelian sectors of a cluster or a Gamma cell): note keeps the result and says so, stop
@@ -1934,7 +2039,10 @@ def _spin_kpoint_loop(
                 )
                 if found is not None and doublet_mode == "stop":
                     report = found
-                elif found is not None and callback is not None:
+                elif found is not None and stability_probe is not None:
+                    # (the doublet note: a reason of the stability test of the sectors)
+                    stability_probe.doublet = found
+                if found is not None and doublet_mode != "stop" and callback is not None:
                     from ..models import SpinSectorFallbackRecord
 
                     callback(
@@ -1965,6 +2073,12 @@ def _spin_kpoint_loop(
                 raise KPointSectorsAbandonedInFockLoop(
                     "an inner loop of the Fock loop at the final criterion", report, measured=guard_values
                 )
+        nonlocal_force = None
+        if force_terms is not None:
+            # the orbitals and occupations of the last step belong together
+            force_terms.set_occupations(occupations_by_task)
+            nonlocal_force = np.sum(solver.extras(), axis=0)
+            force_terms.clear()
         timings = _run_timings(system, timer, solver, started, levels)
         if guard_values:
             timings.detail.update(guard_values)
@@ -1986,6 +2100,27 @@ def _spin_kpoint_loop(
             else None
         )
         states = solver.export_states() if keep_states else None
+        if stability_probe is not None and converged and not fock_loop:
+            # the opt-in stability tests (acceleration/SCF/kpoint_spin_stability.py): what the test of this state needs,
+            # taken while the solver holds its states (after what the result reads of them)
+            from types import SimpleNamespace
+
+            stability_probe.collect(SimpleNamespace(
+                system=system, solver=solver, job=job, occupy=occupy,
+                # (a loop in the sectors of its k-points whose guard tests an assumed invariance)
+                sectors=callable(getattr(solver, "guarded_tasks", None)) and bool(solver.guarded_tasks()),
+                solver_type=type(solver).__name__,
+                backend=kpoint_backend(system) if backend is None else backend,
+                n_kpoints=n_kpoints, weighting=weighting, filter_degree=filter_degree,
+                tolerance=diagonalization_tolerance if dynamic_tolerance else None,
+                working=number_of_states + int(_eigval_settings(system, filter_degree).safety_buffer),
+                inputs=last_inputs, hartree_potential=hartree_potential, by_task=by_task,
+                occupations_by_task=occupations_by_task, densities=(density_up, density_down),
+                fermi_level=fermi_level, energies=energies, pooled_occupations=pooled_occupations,
+                state_weights=state_weights, hubbard=hubbard, hubbard_state=hubbard_state, callback=callback,
+                density_symmetry=density_symmetry,
+                iteration_state_callback=iteration_state_callback,
+            ))
     # What the forces (Forces.periodic, Forces.wire_slab) and the next ionic
     # step read: the last iteration's input potentials (of the kept orbitals),
     # the mixed potentials, the exchange-correlation and Hartree potentials.
@@ -1996,7 +2131,7 @@ def _spin_kpoint_loop(
             "xc_potentials": (xc.potential_up, xc.potential_down),
             "scf_hartree_potential": electrostatic_hartree(system, hartree_potential),
         }
-        if keep_wavefunctions
+        if keep_wavefunctions or force_terms is not None
         else {}
     )
 
@@ -2035,6 +2170,7 @@ def _spin_kpoint_loop(
         history=history,
         eigensolver_state=states,
         **({} if meta is None else {"meta_gga": meta.record()}),
+        nonlocal_forces=nonlocal_force,
     )
 
 

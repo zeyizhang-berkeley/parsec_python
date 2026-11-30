@@ -264,12 +264,17 @@ ALL_OFF = {
     "PARSEC_FILTER_DEGREE_STALL": "off",
     # after e4ef47d5c: the degree of each column of the later-SCF filter from its Ritz value
     "PARSEC_FILTER_DEGREE_PLAN": "split",
+    # after 897077b81: the residual below which a loop lowers the later-SCF degree (off, the default: 100 x the
+    # criterion)
+    "PARSEC_APPROACH_CRITERION": "off",
     # after e4ef47d5c: the converged columns of a converged first solve (band k-points) kept as they are
     "PARSEC_FIRST_SOLVE_LOCKING": "off",
     # after e4ef47d5c: the later filter of the k-point solvers with the columns of every degree in the same launches
     "PARSEC_KPOINT_FILTER_MERGE": "off",
     # after a6401263f: the local potential and the projectors Fourier-filtered to the grid
     "PARSEC_LOCAL_FILTER": "off",
+    # after 897077b81: the mask of the filtered local table (narrow, opt-in; wide the default and the bits of before)
+    "PARSEC_LOCAL_FILTER_MASK": "wide",
     # after a6401263f: the k-point sectors of meta-GGA loops (off: one task per k-point)
     "PARSEC_KPOINT_SECTOR_META_GGA": "off",
     # defaults changed after 308edad4e: the wedge of a hybrid's Monkhorst-Pack mesh from the semilocal start, metals
@@ -302,6 +307,10 @@ ALL_OFF = {
     # after e4ef47d5c: the wedge of the magnetic group of the moments of non-collinear and spin-polarized spin-orbit
     # meshes (off: the whole mesh)
     "PARSEC_MAGNETIC_KPOINT_WEDGE": "off",
+    # after 897077b81: the forces and relaxations of non-collinear magnetism on that wedge (off: the whole mesh), and
+    # the opt-in stability test of the state of the wedge (off: none)
+    "PARSEC_MAGNETIC_KPOINT_FORCE_WEDGE": "off",
+    "PARSEC_MAGNETIC_WEDGE_STABILITY": "off",
     # after 308edad4e: the weighted sectors of a cluster's hybrid (off: the abelian group)
     "PARSEC_ORBITAL_GROUP_HYBRID": "off",
     # after 308edad4e: the k-point sectors of one process with several GPUs in worker processes (off: the threads, the
@@ -389,6 +398,47 @@ ALL_OFF = {
     # after e4ef47d5c: the residual test of the spin loops that test one norm of the joined channels (max: PARSEC 1.5's
     # larger channel; joined is the default)
     "PARSEC_SPIN_SRE_TEST": "joined",
+    # after 897077b81: the single point of a spin cell at the Gamma point under --mpi on every rank as in one process
+    # (opt-in; off, the default: the k-point pools; inert in one process)
+    "PARSEC_MPI_GAMMA_SPIN": "off",
+    # after 897077b81: the exact wedge (stencil-keeping operations, shortest representatives, shared ties) of a mesh of
+    # an oblique cell on Fortran-derived routines the input did not request (off: PARSEC 1.5's wedge)
+    "PARSEC_FORTRAN_MESH_WEDGE": "off",
+    # after 897077b81: the pure translations of order four of a supercell in the group of its Gamma sectors (off: the
+    # half-cell translations alone, as before)
+    "PARSEC_PERIODIC_SUPERCELL_GROUP": "off",
+    # after 897077b81: the forces and relaxations of a generalized k grid on its wedge (off: the whole grid)
+    "PARSEC_GENERALIZED_FORCE_WEDGE": "off",
+    # after 897077b81: the floor of the mixed vtau of a meta-GGA (off: the Anderson-mixed vtau as it is), and the smooth
+    # floor of tau of the functionals of z = tau_W/tau where every orbital is flat (off: tau as it is)
+    "PARSEC_META_GGA_VTAU_FLOOR": "off",
+    "PARSEC_META_GGA_TAU_REGULARIZATION": "off",
+    # after 897077b81: the host arrays of the k-point workers copied to their devices directly and the subspaces of a
+    # closed pooled solver dropped at once (off: CuPy's pinned staging and the interpreter, as before; the same bits)
+    "PARSEC_KPOINT_HOST_MEMORY": "off",
+    # after 897077b81: LDA+U and the collinear spin k-point loops in the opt-in spin stability tests (inert without
+    # them), and the device storage of the unfolded states of the stability test of the non-collinear k-point sectors
+    # (the same numbers)
+    "PARSEC_SPIN_STABILITY_LDAU": "off",
+    "PARSEC_SPIN_STABILITY_KPOINTS": "off",
+    "PARSEC_STABILITY_STATE_STORAGE": "host",
+    # after 897077b81: the symmetry sectors of the orbitals on the CPU backends (off: the full grid there; inert on a
+    # GPU)
+    "PARSEC_CPU_SECTORS": "off",
+    # (and the BLAS threads of those sector solves: keep, the library's count; inert without them)
+    "PARSEC_CPU_SECTOR_BLAS_THREADS": "keep",
+    # after 897077b81: the structure-factor series of the local ionic potential of a small cell on the host (device: on
+    # the device at every size, as before)
+    "PARSEC_PERIODIC_SETUP_SERIES": "device",
+    # after 897077b81: the exchange of a hybrid's wedge takes the density matrix of each k-point averaged over the
+    # operations its images need (off: the orbitals and occupations of the inner loop)
+    "PARSEC_HYBRID_WEDGE_LEVELS": "off",
+    # after 897077b81: the spin-flip test of a spin-symmetric cluster state with integer occupations (opt-in, off is the
+    # default)
+    "PARSEC_FOCK_SPIN_FLIP": "off",
+    # after 897077b81: the ACE of the interpolated exchange on the occupied and the lowest empty states (all: every
+    # column, as before; inert while PARSEC_FOCK_ISDF is off)
+    "PARSEC_FOCK_ISDF_ACE": "all",
 }
 NO_SYMMETRY_ENV = {"PARSEC_PERIODIC_SYMMETRY": "off", "PARSEC_KPOINT_SECTORS": "off"}
 #: The sectors of an oblique cell for a hybrid at any size (its forces: PARSEC_GAMMA_HYBRID_SECTOR_FORCES=sectors) and
@@ -1395,6 +1445,28 @@ def o2(name, *, symmetric=False, criterion=1.0e-10, xc="pbe"):
         )
 
     return Structure(name, text, positions, ("O_FHI",), None, 0)
+
+
+def o2_cube(name, *, criterion=1.0e-9, forces=False, mesh=None):
+    """O2 triplet (O POTRE, CA, spin) in a 9 bohr cube at h 0.3 (added after 897077b81): at the Gamma point a spin cell
+    that one process solves in the Gamma sectors; with ``mesh`` and ``forces`` (the molecule tilted) a spin cell whose
+    forces the Fortran-derived routines take (the default routines refuse spin with k-points and forces)."""
+
+    vectors = np.diag([9.0, 9.0, 9.0])
+    positions = np.array([[0.03, -0.02, -1.14], [0.0, 0.0, 1.16]]) if forces else np.array(
+        [[0.0, 0.0, -1.14], [0.0, 0.0, 1.14]]
+    )
+
+    def text(p):
+        return (
+            cell_head(vectors, 0.3)
+            + scf_block("ca", 10, temperature=300.0, criterion=criterion, diag=criterion / 10, forces=forces,
+                        extra="Spin_Polarization: .true.\n")
+            + ("" if mesh is None else mesh_text(mesh))
+            + atom_blocks([("Os_POTRE", p, "Initial_Spin_Polarization: 0.3\n")])
+        )
+
+    return Structure(name, text, positions, ("Os_POTRE",), vectors, 3)
 
 
 def o2_hexagonal(name, *, fortran=False, criterion=1.0e-9, forces=True, move=0.03, repeat=1, spacing=0.3):
@@ -2618,9 +2690,14 @@ def symmetry_checks():
         # point of the zone boundary at all its shortest images (PARSEC_KPOINT_LIST_FOLD), as the mesh does
         ("s_na2_hcp_k333_list", hcp_na2("na2_k333", (3, 3, 3)),
          hcp_na2("na2_k333_list", full_mesh_list(na_lattice, (3, 3, 3), images="centred"))),
-        # Fortran-derived routines (core correction): the whole mesh at the images the mesh computes
+        # Fortran-derived routines (core correction, routines the input did not request): the whole mesh at the
+        # images the mesh computes, since 897077b81 (PARSEC_FORTRAN_MESH_WEDGE=auto) every shortest image of a point
+        # with an equal share, as the default routines; under off PARSEC 1.5's wedge, one image a point in (-1/2, 1/2]
         ("s_mg2_hcp_k333_f_list", hcp_mg2("mg2_k333_f", (3, 3, 3)),
-         hcp_mg2("mg2_k333_f_list", full_mesh_list(mg_lattice, (3, 3, 3), images="centred"))),
+         hcp_mg2("mg2_k333_f_list", full_mesh_list(mg_lattice, (3, 3, 3)))),
+        ("s_mg2_hcp_k333_f_list_p15",
+         replace(hcp_mg2("mg2_k333_f_p15", (3, 3, 3)), env={"PARSEC_FORTRAN_MESH_WEDGE": "off"}),
+         hcp_mg2("mg2_k333_f_list_p15", full_mesh_list(mg_lattice, (3, 3, 3), images="centred"))),
         # oblique cells at the Gamma point in the sectors of the frame of their grid indices (PARSEC_OBLIQUE_SECTORS,
         # the default after a6401263f; these cells are below the floor of the sectors, which is off here); hcp Mg on
         # Fortran's general grid
@@ -2757,7 +2834,10 @@ def switch_checks():
         # open shells that PARSEC_ATOMIC_START=auto must leave to the random start (added after 0abb15db1), on the
         # full grid: Mn2 ferromagnetic (a spin loop; at 300 K the start reached a state 38 mRy above) and Fe2 without
         # spin on a grid whose basis reaches the size floor (a degenerate pair of the start at the Fermi level; 15.6
-        # mRy above at 80 K and h = 0.3; 2000 K here, where the loop of the random start converges)
+        # mRy above at 80 K and h = 0.3; 2000 K here, where the loop of the random start converges).  The pin of the
+        # Mn2 case (ALL_OFF) lies 38 mRy above its default run by the Hamiltonian, not by the state: the off values of
+        # PARSEC_LOCAL_FILTER (36.0 mRy at h = 0.3) and PARSEC_KB_QUADRATURE (2.4 mRy) alone move it, and each
+        # Hamiltonian restarted from the other's converged potential ends at its own value (A100, 2026-11-28).
         ("w_mn2_fm_open", open_dimer("w_mn2_fm_open", "Mn", 3.66, spacing=0.3, spin=True, temperature=300.0)),
         ("w_fe2_open", open_dimer("w_fe2_open", "Fe", 3.8, spacing=0.2, spin=False, temperature=2000.0)),
     ]
@@ -3081,6 +3161,13 @@ def mpi_checks():
         # (and at the Gamma point, which --mpi refused as well: every rank runs the accelerated Gamma route of one
         # process)
         ("m_ag4_ldau_gamma", ag4("m_ag4_ldau_gamma", u=True, forces=False), "cli"),
+        # (added after 897077b81) a spin cell at the Gamma point under --mpi: the 1x1x1 k-point loop on the pools (the
+        # default) against the Gamma sectors of one process, and (PARSEC_MPI_GAMMA_SPIN=on) every rank solving it as one
+        # process does; and the forces of a spin cell with k-points on the Fortran-derived routines, the nonlocal force
+        # summed by the ranks over their columns
+        ("m_o2_cube_spin", o2_cube("m_o2_cube_spin"), "cli"),
+        ("m_o2_cube_spin_on", replace(o2_cube("m_o2_cube_spin_on"), env={"PARSEC_MPI_GAMMA_SPIN": "on"}), "cli"),
+        ("m_o2k_spin_ff", o2_cube("m_o2k_spin_ff", forces=True, mesh=(2, 2, 2)), "cli"),
         # oblique cells, slabs and wires on the runner in their sectors (added after e4ef47d5c; refused there before):
         # the 2 x 2 x 2 supercell of primitive fcc Si with forces (the full cubic group of PARSEC_OBLIQUE_FULL_GROUP),
         # hcp Na2 with forces, a rectangular and a hexagonal h-BN slab and a graphene ribbon as a wire (no forces: those

@@ -58,7 +58,7 @@ from parsec_python.SCF.kpoint_solver import (
 from ..Eigensolvers.chebff_spinor import ReportedFirstSolve, SpinorEigvalState, solve_spinor_eigval
 from .kpoint_real import as_complex, matched_state, psi_gauge_for, real_gamma_applies
 from .kpoint_sectors import carried_state, refined_state, warm_growth_takes
-from ..Parallel import WORKERS_ENV, make_pool, mpi
+from ..Parallel import WORKERS_ENV, WorkerError, make_pool, mpi
 
 SOLVER_ENV = "PARSEC_KPOINT_SOLVER"  # device (default) | host
 STORAGE_ENV = "PARSEC_KPOINT_STATE_STORAGE"  # auto (default) | device | host
@@ -623,6 +623,12 @@ class _SolveWorker:
     def residuals_of(self):
         yield None, dict(self.residual)
 
+    def release_states(self):
+        """Drop the Ritz states, eigenvectors and staged starts of this worker's tasks (its solver is closed)."""
+        for found in (self.states, self.vectors, self.growth_starts, self.reported_progress):
+            found.clear()
+        yield None, None
+
 
 class PooledKPointSolver:
     """Drives a pool of workers through the SCF steps of a k-point job."""
@@ -796,6 +802,15 @@ class PooledKPointSolver:
         return [merged.get(task, float("nan")) for task in range(self.job.n_tasks)]
 
     def close(self) -> None:
+        from ..Hamiltonian.device_bloch import kpoint_host_memory_setting
+
+        if kpoint_host_memory_setting() == "auto":
+            # PARSEC_KPOINT_HOST_MEMORY=auto: the subspaces of the workers (on the host between the solves, or on the
+            # devices) go now, not when the garbage collector finds a reference cycle that holds them
+            try:
+                self.pool.results("release_states")
+            except (WorkerError, AttributeError):  # a pool that a failed worker or an earlier close has closed
+                pass
         self.pool.close()
 
     def __enter__(self) -> "PooledKPointSolver":

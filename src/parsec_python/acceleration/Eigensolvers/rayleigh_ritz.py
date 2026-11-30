@@ -583,8 +583,10 @@ def streaming_workspace_bytes(rows: int, columns: int) -> int:
     a shared basis count theirs (:func:`gram_multiple`): the count does not
     move with that switch, and the same sectors stay on their devices at
     every multiple.  The buffer itself is the count with a multiple of 1
-    and never more: a slab cut down to a whole multiple leaves the tile as
-    the larger view, which is within ``8 * columns`` bytes of the budget.
+    and never more, but where the budget binds: there it is the budget
+    (:func:`_streaming_workspace`), less than ``8 * columns`` bytes more.
+    A slab cut down to a whole multiple leaves the tile as the larger view,
+    which is within ``8 * columns`` bytes of the budget.
     """
 
     rows, columns = int(rows), int(columns)
@@ -610,12 +612,26 @@ def _streaming_workspace(matrix: Any):
     solve on the device (:func:`dense_solve_on_device`) therefore takes its
     work arrays, a few ``m x m`` ones, in addition to the buffer and not out
     of a released slab.
+
+    Where the budget binds (a basis larger than it: the tile holds fewer
+    rows than the basis), the buffer is the budget itself, of which the
+    larger view takes all but less than a row of the tile (``8 * columns``
+    bytes).  The sectors of one device that share a budget then take
+    buffers of one size, and the block that one gave back serves the next:
+    sized by their views, a buffer of a sector of 307 columns was 2 KiB
+    larger than that of the sector of 363 before it, which the memory pool
+    could then not hand it, so that the nanodiamond C1213H412 in four
+    sectors on one A100 took two more buffers of 1 GiB in every later SCF
+    step (pool 14,081 MiB for 11,916 MiB in use).  The views, and every
+    number, are the same.
     """
 
     cp, _ = require_cupy()
     rows, columns = map(int, matrix.shape)
     width, tile = _streaming_shape(matrix)
-    backing = cp.empty(max(rows * width, tile * columns), dtype=cp.float64)
+    used = max(rows * width, tile * columns)
+    budget = _streaming_bytes(int(matrix.nbytes), one_array_buffer_limit(rows)) // 8
+    backing = cp.empty(budget if tile < rows and used <= budget else used, dtype=cp.float64)
     slab = cp.ndarray(
         (rows, width), dtype=cp.float64, memptr=backing.data, order="F"
     )

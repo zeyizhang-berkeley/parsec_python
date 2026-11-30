@@ -3666,6 +3666,10 @@ class CuPySymmetrySCFEigensolver:
                 if reset:
                     held = (getattr(solver, "_state", None) is not None
                             or getattr(solver, "device_state", None) is not None)
+                    if held and hasattr(solver, "allow_atomic_regrow"):
+                        # A growth (_ensure_spectral_bracket) of a first solve that took the pseudo-atomic start
+                        # takes it again (PARSEC_ATOMIC_START), before its state is staged or dropped
+                        solver.allow_atomic_regrow(count)
                     if grow:
                         solver.stage_growth_start(count, settings)
                     else:
@@ -4068,6 +4072,13 @@ class CuPySymmetrySCFEigensolver:
                     f"grew {old_count}->{counts[representation]}"
                     + (" from a new start" if representation in deficits else "")
                 )
+                # PARSEC_ATOMIC_START: a growth of a first solve from the start takes the start again, or keeps the
+                # vectors of that solve, whether or not the growth resets the sector (on another MPI rank:
+                # _run_one_sector)
+                solvers = getattr(self, "_solvers", None) or ()
+                solver = solvers[representation] if representation < len(solvers) else None
+                if solver is not None and hasattr(solver, "allow_atomic_regrow"):
+                    solver.allow_atomic_regrow(counts[representation])
             grown = {}
             if fresh:
                 for representation in fresh:

@@ -37,7 +37,9 @@ def host_wavefunctions(system, wavefunctions):
     if wavefunctions is None or isinstance(wavefunctions, np.ndarray):
         return wavefunctions
     if system.backend_info.selected != "cupy":
-        return np.asarray(wavefunctions, dtype=np.float64)
+        # (the sector orbitals of a CPU backend export themselves, PARSEC_CPU_SECTORS)
+        export = getattr(wavefunctions, "to_full_host", None)
+        return np.asarray(export() if callable(export) else wavefunctions, dtype=np.float64)
     from ..backends.cupy import require_cupy, synchronize
 
     cp, _ = require_cupy()

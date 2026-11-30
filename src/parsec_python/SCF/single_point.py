@@ -554,6 +554,10 @@ class SCFWarmStart:
     kinetic_potential: object | None = None
     # ... and in the orbital form of the density gradient the mixed W of each channel (the loop's layout).
     gradient_flux: object | None = None
+    # LDA+U of a collinear spin loop: the occupation matrices (2, atoms, 5, 5) whose potential matrices the first
+    # iteration takes (the continuation of a stability test, acceleration/SCF/sector_stability.py); None: the first
+    # iteration without the term, as PARSEC 1.5 (calcden.f90z forms it from the orbitals of the iteration before).
+    hubbard_occupations: object | None = None
 
 
 #: Eigensolver passes of a level refinement (``SCFWarmStart.level_tolerance``) at most.
@@ -1225,6 +1229,10 @@ def prepare_single_point(
     then refuses to run.
     """
     preparation_start = time.perf_counter()
+    from .meta_gga import check_meta_gga_switches
+
+    # PARSEC_META_GGA_VTAU_FLOOR, PARSEC_META_GGA_TAU_REGULARIZATION: an unknown value is refused here
+    check_meta_gga_switches()
     # 1. Geometry, pseudopotentials, and electron count.
     atoms = (
         center_cluster_geometry(problem.atoms)
@@ -2877,7 +2885,7 @@ def run_scf(
         )
         # PARSEC's approach-to-convergence test always uses weighted SRE even
         # when plain SRE is selected for the final stop.  The threshold is
-        # Convergence_Criterion_Approach, by default 100*vconv.
+        # Convergence_Criterion_Approach, by default 100*vconv (PARSEC_APPROACH_CRITERION).
         approach_residual = metrics.weighted
         # PARSEC_FILTER_DEGREE_STALL (SCF/filter_degree.py): the degree lowered near convergence, and the
         # starting degree back where the loop stalls after that

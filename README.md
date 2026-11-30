@@ -165,7 +165,12 @@ python src\parsec_python\main.py parsec.in --device cpu --threads all
 of the C++/OpenMP kernels (setup and the Hartree boundary on a GPU run, whose
 Hartree conjugate gradients run on the GPU since 2026-11-07, and the whole
 solver on a CPU run with the native extension); the BLAS of NumPy keeps its
-own variables (`OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`).
+own variables (`OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`). A CPU run solves
+the orbitals of a cluster or of a cell at the Gamma point in the symmetry
+sectors of its point group, as a GPU run does (`PARSEC_CPU_SECTORS`, in the
+switch table of `src/parsec_python/acceleration/README.md`); while it solves
+them the BLAS takes one thread unless a sector is large
+(`PARSEC_CPU_SECTOR_BLAS_THREADS`), and its count is put back afterwards.
 
 What ran is at the top of `parsec.out`, and `--dry-run` prints the same plan
 without starting a calculation:
@@ -1155,8 +1160,9 @@ fixed atoms onto fixed atoms and the grid's finite-difference operators onto the
 `PARSEC_SPINOR_MOVE_FLAG_SUBGROUP`) run the full mesh as its pairs `k`, `-k`
 (`PARSEC_KPOINT_TIME_REVERSAL`); non-collinear magnetism and spin-polarized spin-orbit coupling are not reduced by
 the group of the atoms (time reversal flips their moments, and that group ignores them): a single point of theirs
-takes the wedge of the magnetic group of its initial moments (`PARSEC_MAGNETIC_KPOINT_WEDGE`), forces and moving
-atoms the full mesh of equal weights, as every input with `.false.` did before 8 November 2026. Without `Use_Fortran_Routines` a shifted mesh still selects the
+takes the wedge of the magnetic group of its initial moments (`PARSEC_MAGNETIC_KPOINT_WEDGE`), and since 28 November
+2026 so do the forces and a `bfgs` or `simple` relaxation of non-collinear magnetism (`PARSEC_MAGNETIC_KPOINT_FORCE_WEDGE`);
+their other moving runs keep the full mesh of equal weights, as every input with `.false.` did before 8 November 2026. Without `Use_Fortran_Routines` a shifted mesh still selects the
 Fortran-derived routines (above).
 
 A `Monkhorst_Pack_Grid` without a `Monkhorst_Pack_Shift` block (more than one point) is, since 18 November 2026,
@@ -1319,9 +1325,19 @@ The grid runs through the machinery of a weighted `Kpoint_List` (`Input/generali
 scalar or collinear-spin orbitals of a bulk cell runs the irreducible points with the weights of their orbits and the
 density averaged over the operations, those of the `Monkhorst_Pack_Shift` wedge of each set of routines (on the
 default routines the operations that keep their grid and its finite-difference operators, 12 of the 48 of the
-primitive fcc cell, `PARSEC_SCALAR_KPOINT_WEDGE`; the space group on the Fortran-derived routines). Forces, moving
-atoms, spinors, slabs and wires, `Create_DOS` and `Output_GW` run every point of the grid (forces of the default
-routines as its time-reversal pairs). A hybrid functional is refused: its exchange needs a Monkhorst-Pack mesh. The
+primitive fcc cell, `PARSEC_SCALAR_KPOINT_WEDGE`; the space group on the Fortran-derived routines). Since 2026-11-28
+the forces of a single point and the `bfgs` and `simple` relaxations of such orbitals keep the grid the forces took
+before (the fewest points, or time-reversal pairs on the default routines) and run its wedge under the group of the
+structure that keeps the grid's finite-difference operators (`PARSEC_GENERALIZED_FORCE_WEDGE=auto`): the same points,
+fewer solved; the nonlocal forces of its points are completed over the group and the forces averaged over it, so a
+relaxation keeps the group; the atoms `Move_Flag` fixes are kept apart from the movable ones on the default routines,
+and on the Fortran-derived routines a group that exchanges them, or a density average they refuse, keeps the whole
+grid. Primitive Si with an atom moved along (1, 1, 1) runs 10 points instead of 32 pairs with the same total and
+forces within 1e-12 Ry/bohr; the forces of the wedge match the slope of the free energy (6e-9 Ry/bohr after
+Richardson extrapolation of steps of 1e-3 and 2e-3 bohr). Molecular dynamics and `manual` movements, spinors, slabs
+and wires, `Create_DOS` and `Output_GW` run every point of the grid (forces of the default routines under
+`PARSEC_GENERALIZED_FORCE_WEDGE=off` as its time-reversal pairs). A hybrid functional is refused: its exchange needs a
+Monkhorst-Pack mesh. The
 wedge gives the energy of the same grid written out as a `Kpoint_List` within 1e-10 Ry where the operations keep the
 grid's operators (primitive Si and fcc Cu on the default routines, the 8-atom Si cube and the 4-atom Al cube on the
 Fortran-derived ones; Si 10 against 64 k-points, 11.5 against 29.4 s), spin-polarized bcc Fe on the default routines
@@ -1348,7 +1364,8 @@ against 7.3e-5 Ry for the move on one grid. `begin Kpoint_Superlattice` (three r
 lattice coordinates) and `begin Kpoint_Superlattice_Shift` (0 or 0.5 of each generating vector of the k lattice, the
 dual basis of those rows) with `Kpoint_Method: generalized`, the lines parsec.out prints, take a grid as it is, reduced
 by the operations of the run that keep it: displaced structures and restarts then share one grid. The routes that run
-the whole grid (forces and moving atoms, spinors, slabs, wires, `Create_DOS`, `Output_GW`) take the grid of the
+the whole grid (molecular dynamics and manual movements, spinors, slabs, wires, `Create_DOS`, `Output_GW`, forces
+under `PARSEC_GENERALIZED_FORCE_WEDGE=off` or where the wedge is not taken) take the grid of the
 fewest points (of the fewest time-reversal pairs for the forces of the default routines) instead of the fewest
 irreducible points: the moved hcp Mg 84 points instead of 120, the moved 8-atom Si cube 16 instead of 32. On an oblique
 cell of the default routines those points are counted as the run solves them, a point of the zone boundary as each

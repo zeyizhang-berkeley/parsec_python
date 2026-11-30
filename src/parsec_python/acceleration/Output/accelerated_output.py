@@ -457,6 +457,23 @@ class AcceleratedTextReporter:
                 f" GPU initial-eigensolver atomic starts = {stats.atomic_start_solves:12d}"
                 f" (orbitals {stats.atomic_start_build_seconds:.6f} s, Ritz step {stats.atomic_start_seconds:.6f} s)"
             )
+        if getattr(stats, "atomic_start_fallbacks", 0):
+            # PARSEC_ATOMIC_START: first solves whose start the check after its Ritz step refused (atomic_start_worse)
+            lines.append(
+                f" GPU initial-eigensolver atomic starts refused for the random start = {stats.atomic_start_fallbacks:12d}"
+            )
+        if getattr(stats, "atomic_start_partial", 0):
+            # PARSEC_ATOMIC_START: starts of fewer columns than their basis, leading its random columns
+            lines.append(
+                " GPU initial-eigensolver atomic starts of part of their basis (random columns beside) = "
+                f"{stats.atomic_start_partial:12d}"
+            )
+        if getattr(stats, "atomic_start_growth_random", 0):
+            # PARSEC_ATOMIC_START: growths of a first solve from the start that started from random vectors
+            lines.append(
+                " GPU initial-eigensolver grown sectors without their atomic start (random vectors) = "
+                f"{stats.atomic_start_growth_random:12d}"
+            )
         if getattr(stats, "atomic_start_refusal", ""):
             # PARSEC_ATOMIC_START=auto kept the random start (an open shell at the Fermi level)
             lines.append(f" GPU initial-eigensolver atomic start not taken: {stats.atomic_start_refusal}")

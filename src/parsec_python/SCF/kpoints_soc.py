@@ -62,7 +62,7 @@ from ..Energy import total_energy_no_degeneracy, total_energy_no_degeneracy_spin
 from ..Grid.point_group import symmetrize_density
 from ..Hamiltonian.kpoint_operator import KPointKohnShamHamiltonian
 from ..Hamiltonian.kpoint_spinor_operator import KPointSpinorKohnShamHamiltonian
-from .kpoint_solver import KPointJob, kept_vectors, make_kpoint_solver, split_pooled
+from .kpoint_solver import KPointJob, building_pool, kept_vectors, make_kpoint_solver, split_pooled
 from .kpoint_weights import KPointWeights, validated_kpoint_weights
 from .orbital_density import weighted_square_sum
 from .stage_timer import StageTimer, solver_residual_max, solver_timings
@@ -272,19 +272,25 @@ def _symmetrized(system, densities: dict[str, np.ndarray], spin: bool):
 
 
 def _k_point_operators(
-    system: PeriodicPreparedSinglePointSystem, k_points: np.ndarray
+    system: PeriodicPreparedSinglePointSystem, k_points: np.ndarray, pool=None
 ) -> list[tuple]:
     """Per-k-point Bloch-phase nonlocal and spin-orbit projectors.
 
     These depend only on geometry, pseudopotentials and k, not on the SCF
-    density, so they are built once rather than every iteration.
+    density, so they are built once rather than every iteration.  ``pool``:
+    the MPI k-point pool whose ranks build them together, with the atoms dealt
+    over them (its ``projector_builder`` and ``spin_orbit_projector_builder``,
+    collective over the pool; the matrices of one whole build); ``None``:
+    built whole here.
     """
     lattice_vectors = system.input.periodic_cell.lattice_vectors
     specifications = system.input.pseudopotentials
     atoms = system.cell_atoms  # the image sums assume the atoms inside the cell (a relaxation moves them out)
+    build_nonlocal = build_nonlocal_projectors if pool is None else pool.projector_builder
+    build_spin_orbit = build_spin_orbit_projectors if pool is None else pool.spin_orbit_projector_builder
     operators = []
     for k_point in k_points:
-        nonlocal_operator_k = build_nonlocal_projectors(
+        nonlocal_operator_k = build_nonlocal(
             system.grid,
             atoms,
             system.pseudopotentials,
@@ -293,7 +299,7 @@ def _k_point_operators(
             k_point=k_point,
         )
         soc_projectors_k = tuple(
-            build_spin_orbit_projectors(
+            build_spin_orbit(
                 system.grid,
                 atoms,
                 system.pseudopotentials,
@@ -304,6 +310,23 @@ def _k_point_operators(
         )
         operators.append((nonlocal_operator_k, soc_projectors_k))
     return operators
+
+
+def cached_k_point_operators(system, k_points: np.ndarray, cache: dict, index: int) -> tuple:
+    """The projectors of k-point ``index`` (:func:`_k_point_operators`) from ``cache``, built where missing.
+
+    Where the ranks of an MPI k-point pool make the Hamiltonian of the k-point together
+    (:func:`.kpoint_solver.building_pool`), they decide together whether to build (one of them may lack the projectors:
+    a cache that outlived another plan of pools, the solver of a stability test) and build them with the atoms dealt
+    over them; elsewhere each process builds those it lacks, whole.
+    """
+    pool = building_pool()
+    missing = index not in cache
+    if pool is not None:
+        missing = bool(pool.pool_any(missing))
+    if missing:
+        cache[index] = _k_point_operators(system, k_points[index : index + 1], pool=pool)[0]
+    return cache[index]
 
 
 class SpinorForceExtras:
@@ -500,9 +523,8 @@ def _spinor_solver(
     cache: dict[int, tuple] = {}
 
     def operators_for(task):
-        if task not in cache:
-            cache[task] = _k_point_operators(system, k_points[task : task + 1])[0]
-        return cache[task]
+        # (with the atoms dealt over the ranks of the MPI k-point pool that makes the Hamiltonian of the task)
+        return cached_k_point_operators(system, k_points, cache, task)
 
     def make_hamiltonian(task, potentials):
         nonlocal_operator_k, soc_projectors_k = operators_for(task)

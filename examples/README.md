@@ -171,9 +171,10 @@ species far from resolved, such as Au at h 0.5 bohr) and add lines such as
 the Kleinman-Bylander quadrature and the Fourier filter of each species to
 `parsec.out`. The defaults of 28 November 2026 move the totals of the k-point
 and Gamma-cell hybrid examples only at round-off and change the eigensolver
-line of k-point logs; the pseudo-atomic start of the CHEBFF first solve (a
-basis of 1e7 grid points times states or more on one device) takes fewer SCF
-steps and moves totals within the SCF criterion.
+line of k-point logs; the pseudo-atomic start of the CHEBFF first solve
+(where a basis of the run reaches 1e7 grid points times states on one device;
+a sector with fewer atomic functions than states takes them as part of its
+basis) takes fewer SCF steps and moves totals within the SCF criterion.
 
 Reference timings are hardware-specific; energies and convergence histories
 are the portable validation quantities. Ordinary new outputs, NumPy result

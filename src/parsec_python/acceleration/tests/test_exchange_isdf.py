@@ -262,6 +262,11 @@ class DeviceInterpolationTests(unittest.TestCase):
         from parsec_python.models import GridSettings
 
         self.grid = build_cluster_grid(GridSettings(spacing=0.5, radius=4.0, expansion_order=6))
+        # W of every column against the pair solves: the fit of every column (PARSEC_FOCK_ISDF_ACE=all); the default
+        # columns of the ACE: test_the_ace_of_the_occupied_and_the_lowest_empty_columns
+        patch = mock.patch.dict(os.environ, {"PARSEC_FOCK_ISDF_ACE": "all"})
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def exact(self, orbitals, solvers, devices=(0,)):
         import cupy as cp
@@ -407,6 +412,54 @@ class DeviceInterpolationTests(unittest.TestCase):
                 self.assertAlmostEqual(
                     operator.band_energy(orbitals, scaled=False), 2.0 * energy, delta=1e-11 * abs(energy)
                 )
+
+    def test_the_ace_of_the_occupied_and_the_lowest_empty_columns(self) -> None:
+        """``PARSEC_FOCK_ISDF_ACE=auto`` (the default): the fit and the ACE take the occupied states and the lowest
+        empty ones of each sector; with points enough their W is that of the pair solves, the ACE has their columns
+        and gives E_x of its orbitals back, and applies V_x to an occupied orbital exactly; ``all`` every column."""
+
+        from parsec_python.acceleration.Hamiltonian.exchange_device import DevicePairSolvers, compress_device_exchange
+        from parsec_python.acceleration.tests.test_exchange_parity import sector_channel
+        from parsec_python.V_xc.exact_exchange import ISDF_ACE_SETTING, isdf_ace_setting
+
+        import cupy as cp
+
+        with mock.patch.dict(os.environ, {ISDF_ACE_SETTING: "maybe"}), self.assertRaisesRegex(ValueError, ISDF_ACE_SETTING):
+            isdf.fock_isdf_setting()
+        with mock.patch.dict(os.environ, {ISDF_ACE_SETTING: ""}):
+            self.assertEqual(isdf_ace_setting(), "auto")
+        orbitals, _ = sector_channel(self.grid, "D2", states=24, occupied=8)
+        for sector in orbitals.sectors:
+            with cp.cuda.Device(sector.device):
+                basis, _ = cp.linalg.qr(sector.vectors)
+                sector.vectors = cp.ascontiguousarray(basis)
+        solvers = DevicePairSolvers(self.grid, (("coulomb", 1.0, None),), 6, 4)
+        reference_energy, reference = self.exact(orbitals, solvers)
+        with mock.patch.dict(os.environ, {ISDF_ACE_SETTING: "auto"}):
+            chosen = isdf.ace_positions(orbitals)
+            exchange, application, energy, blocks = self.interpolated(orbitals, solvers, 40.0)
+        partner = orbitals.partner_occupations()
+        threshold = isdf.exchange_occupation_threshold()
+        for index, sector in enumerate(orbitals.sectors):
+            occupied = np.flatnonzero(partner[sector.states] > threshold)
+            empty = np.setdiff1d(np.arange(sector.local.size), occupied)
+            # every occupied state and the lowest empty one(s) of the sector, no more
+            self.assertTrue(set(occupied.tolist()) <= set(chosen[index].tolist()))
+            self.assertEqual(chosen[index].size - occupied.size, min(empty.size, max(1, int(np.ceil(0.02 * occupied.size)))))
+            scale = float(np.abs(reference[index]).max())
+            # (W holds the ACE columns only, in their order: one copy of them)
+            self.assertEqual(blocks[index].shape, (reference[index].shape[0], chosen[index].size))
+            np.testing.assert_allclose(blocks[index], reference[index][:, chosen[index]], atol=1e-5 * scale)
+        self.assertAlmostEqual(energy, reference_energy, delta=1e-5 * abs(reference_energy))
+        self.assertEqual(sorted(application.ace_positions), sorted(chosen))
+        for index, positions in chosen.items():
+            np.testing.assert_array_equal(application.ace_positions[index], positions)
+        operator = compress_device_exchange(application, fraction=0.25)
+        self.assertEqual(operator.rank, sum(int(item.size) for item in chosen.values()))
+        self.assertLess(operator.asymmetry, 1e-12)
+        self.assertAlmostEqual(operator.band_energy(orbitals, scaled=False), 2.0 * energy, delta=1e-11 * abs(energy))
+        with mock.patch.dict(os.environ, {ISDF_ACE_SETTING: "all"}):
+            self.assertIsNone(isdf.ace_positions(orbitals))
 
     def test_channel_without_fewer_solves_keeps_the_pairs(self) -> None:
         from parsec_python.acceleration.Hamiltonian.exchange_device import DevicePairSolvers

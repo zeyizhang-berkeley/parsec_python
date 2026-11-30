@@ -2292,6 +2292,11 @@ class _OverlappedSymmetryMaps:
         # The units of PARSEC_ORBITAL_IRREPS for the grid :meth:`start` is given (a callable of the grid,
         # _orbital_irreps_mode; None reads the switch, whose ``auto`` is then ``off``).
         self.irreps_mode_for = None
+        # A supercell's translations of order four in the group of the weighted sectors (set by the caller:
+        # .Symmetry.supercell_group.supercell_group_wanted, PARSEC_PERIODIC_SUPERCELL_GROUP).
+        self.supercell_group = False
+        # (a callable of the grid: the cost per solved sector of that choice, supercell_group.supercell_sector_cost)
+        self.supercell_cost_for = None
         self.seconds = 0.0
         self.wait_seconds = 0.0
 
@@ -2359,10 +2364,28 @@ class _OverlappedSymmetryMaps:
                     mark = perf_counter()
                     try:
                         irreps_for = self.irreps_mode_for
+                        origin = candidate
                         candidate = detect_point_group_reduction(
-                            grid, atoms, candidate, atom_tolerance=atom_tolerance,
+                            grid, atoms, origin, atom_tolerance=atom_tolerance,
                             irreps=None if irreps_for is None else irreps_for(grid),
+                            supercell=self.supercell_group,
+                            supercell_cost=(
+                                self.supercell_cost_for(grid)
+                                if self.supercell_group and callable(self.supercell_cost_for)
+                                else 0.0
+                            ),
                         )
+                        if (
+                            self.supercell_group
+                            and candidate is not origin
+                            and self.ranks_divide is not None
+                            and not self.ranks_divide(candidate)
+                        ):
+                            # (ranks that cannot divide the sectors of the larger group take those of before)
+                            candidate = detect_point_group_reduction(
+                                grid, atoms, origin, atom_tolerance=atom_tolerance,
+                                irreps=None if irreps_for is None else irreps_for(grid),
+                            )
                     except BaseException as error:
                         self._published.publish(found[0])
                         self._point_group.set_exception(error)
@@ -5659,6 +5682,12 @@ def _prepare_single_point(
     from .V_xc.meta_gga_xc import device_meta_gga_orbits_setting
 
     device_meta_gga_orbits_setting()
+    from parsec_python.SCF.meta_gga import meta_gga_vtau_floor
+    from parsec_python.V_xc.tau_regularization import tau_regularization
+
+    # (and PARSEC_META_GGA_VTAU_FLOOR and PARSEC_META_GGA_TAU_REGULARIZATION of a meta-GGA's loop and functional)
+    meta_gga_vtau_floor()
+    tau_regularization()
     from .Forces.sector_symmetry import fortran_sector_forces_setting
 
     # (and PARSEC_FORTRAN_SECTOR_FORCES, which compute_forces and move_atoms read for a cell of the Fortran-derived
@@ -5747,6 +5776,11 @@ def _prepare_single_point(
     periodic_floor = periodic_sector_floor_setting()
     # (and PARSEC_PERIODIC_SPIN_SECTOR_FLOOR, the floor of a spin-polarized cell)
     periodic_spin_floor = periodic_spin_sector_floor_setting()
+    # A cell in the sectors of a CPU backend (PARSEC_CPU_SECTORS): the floors of auto weigh the fixed work of a sector
+    # on a device, which the host does not have; its sectors take every size there (an integer or off as given).
+    from .Eigensolvers.host_sectors import HOST_CELL_FLOOR_ENTRIES, host_cell_any_size as _host_cell_any_size
+
+    host_cell_any_size = is_periodic and periodic_symmetry and _host_cell_any_size(problem, backend, mpi_context)
     from .Symmetry.axis_reflection import sector_overhead_entries
 
     # (and PARSEC_SECTOR_OVERHEAD, the fixed cost of a sector in the choice of the weighted plan of a cell)
@@ -5774,6 +5808,13 @@ def _prepare_single_point(
             floor=periodic_floor,
             spin_floor=periodic_spin_floor,
             sector_forces=sector_forces and not _index_frame_cell(problem),
+        )
+        if periodic_symmetry and symmetry_mode != "on" and not host_cell_any_size
+        else (
+            # the floor of the host sectors of a CPU backend (Eigensolvers/host_sectors.HOST_CELL_FLOOR_ENTRIES)
+            _periodic_basis_below_floor(problem, mpi_context, HOST_CELL_FLOOR_ENTRIES, sector_forces=sector_forces),
+            HOST_CELL_FLOOR_ENTRIES,
+            f"{_PERIODIC_FLOOR_SWITCH}=auto on a CPU backend",
         )
         if periodic_symmetry and symmetry_mode != "on"
         else (None, periodic_floor, _PERIODIC_FLOOR_SWITCH)
@@ -5900,6 +5941,13 @@ def _prepare_single_point(
                 is None
             )
         preparation.symmetry_maps.ionic_sum_group = ionic_sum_group
+        from .Symmetry.supercell_group import supercell_group_wanted, supercell_sector_cost
+
+        preparation.symmetry_maps.supercell_group = bool(
+            getattr(problem, "periodic_cell", None) is not None
+            and supercell_group_wanted(problem, spin_polarized, mpi_context)
+        )
+        preparation.symmetry_maps.supercell_cost_for = lambda grid: supercell_sector_cost(problem, grid.size)
         # (the units of PARSEC_ORBITAL_IRREPS for the grid of the thread: auto by the size of its basis)
         preparation.symmetry_maps.irreps_mode_for = lambda grid: _orbital_irreps_mode(
             problem, mpi_context, grid, process_devices_for_irreps
@@ -5966,7 +6014,13 @@ def _prepare_single_point(
         )
         if detection_extra:
             detection_atoms = tuple(detection_atoms) + detection_extra
-    periodic_on_host = periodic_symmetry and selection.selected != "cupy"
+    # (a cell on a CPU backend takes the sectors on the host where they carry its Hamiltonian, PARSEC_CPU_SECTORS)
+    cell_host_refusal = None
+    if periodic_symmetry and selection.selected != "cupy":
+        from .Eigensolvers.host_sectors import host_sector_refusal
+
+        cell_host_refusal = host_sector_refusal(problem, mpi_context=mpi_context)
+    periodic_on_host = periodic_symmetry and selection.selected != "cupy" and cell_host_refusal is not None
     if periodic_on_host:
         # The sectors of a point group are a route of the CuPy backend: the
         # full grid of another backend keeps no orbits of the cell.
@@ -5984,7 +6038,7 @@ def _prepare_single_point(
                 if periodic_symmetry_mode == "off"
                 else "disabled by option"
                 if symmetry_mode == "off"
-                else f"the sectors of its point group are a route of the CuPy backend, not of {selection.selected}"
+                else f"the sectors of its point group on {selection.selected} do not take {cell_host_refusal}"
                 if periodic_on_host
                 else (
                     f"{below_floor[0]} grid points x {below_floor[1]} states are below the floor of the sectors, "
@@ -6071,17 +6125,27 @@ def _prepare_single_point(
                     candidate = found
                 else:
                     from .Symmetry import detect_point_group_reduction
+                    from .Symmetry.supercell_group import supercell_group_wanted, supercell_sector_cost
 
-                    candidate = stages.timed("orbital_group", detect_point_group_reduction)(
-                        detection_grid,
-                        frame_atoms,
-                        candidate,
+                    detection_keywords = dict(
                         atom_tolerance=frame_tolerance,
                         # the fixed cost of a sector of a cell in one process (PARSEC_SECTOR_OVERHEAD)
                         sector_cost=_periodic_sector_cost(problem, reference, mpi_context) if is_periodic else 0.0,
                         # the units of PARSEC_ORBITAL_IRREPS for this input and layout
                         irreps=_orbital_irreps_mode(problem, mpi_context, reference.grid, process_devices_for_irreps),
                     )
+                    # a supercell's translations of order four (PARSEC_PERIODIC_SUPERCELL_GROUP)
+                    supercell = bool(is_periodic and supercell_group_wanted(problem, spin_polarized, mpi_context))
+                    candidate = stages.timed("orbital_group", detect_point_group_reduction)(
+                        detection_grid, frame_atoms, origin_group, supercell=supercell,
+                        supercell_cost=supercell_sector_cost(problem, detection_grid.size) if supercell else 0.0,
+                        **detection_keywords,
+                    )
+                    if supercell and candidate is not origin_group and not _ranks_divide_sectors(candidate, mpi_context):
+                        # (ranks that cannot divide the sectors of the larger group take those of before)
+                        candidate = stages.timed("orbital_group", detect_point_group_reduction)(
+                            detection_grid, frame_atoms, origin_group, **detection_keywords
+                        )
                     if detection_atoms is not real_atoms:
                         from .SCF.symmetry_off_inputs import orbits_of_real_atoms
 
@@ -6229,7 +6293,7 @@ def _prepare_single_point(
         symmetry_reduction = None
     # A wire or slab whose solved sectors are too few or too small (PARSEC_PERIODIC_SECTOR_FLOOR=auto,
     # _wire_slab_sector_shortfall): dropped here, before they are built; it runs on the full grid as below the floor.
-    if is_periodic and symmetry_mode != "on" and symmetry_reduction is not None:
+    if is_periodic and symmetry_mode != "on" and symmetry_reduction is not None and not host_cell_any_size:
         shortfall = _wire_slab_sector_shortfall(
             problem, reference.grid, symmetry_reduction, mpi_context, sector_forces=sector_forces
         )
@@ -6355,7 +6419,7 @@ def _prepare_single_point(
         symmetry_reduction = None
         palette_note = None
     # (a smaller group of the palette ladder of a wire or slab, under the rule of _wire_slab_sector_shortfall)
-    if is_periodic and symmetry_mode != "on" and symmetry_reduction is not None:
+    if is_periodic and symmetry_mode != "on" and symmetry_reduction is not None and not host_cell_any_size:
         shortfall = _wire_slab_sector_shortfall(
             problem, reference.grid, symmetry_reduction, mpi_context, sector_forces=sector_forces
         )
@@ -6510,16 +6574,22 @@ def _prepare_single_point(
         symmetry_reduction, _stabilizer_symmetry_disabled()
     )
     orbital_symmetry = "full grid"
+    # PARSEC_CPU_SECTORS: the sectors of a CPU backend (Eigensolvers/host_sectors.py), or why it keeps the full grid
+    from .Eigensolvers.host_sectors import cpu_sectors_setting, host_sector_refusal
+
+    cpu_sectors_setting()  # (read for every input: a value it does not know stops the run here)
+    host_sectors = False
+    host_sector_reason = (
+        None if selection.selected == "cupy" else host_sector_refusal(problem, mpi_context=mpi_context)
+    )
     if symmetry_mode == "off" and not single_sector:
         orbital_symmetry = "full grid (symmetry disabled)"
     elif orbital_reduction is None or (
         orbital_reduction.group_order <= 1 and not single_sector
     ):
         orbital_symmetry = "full grid (no nontrivial supported symmetry)"
-    elif selection.selected != "cupy":
-        orbital_symmetry = (
-            "full grid (representation decomposition is currently a CuPy path)"
-        )
+    elif selection.selected != "cupy" and host_sector_reason is not None:
+        orbital_symmetry = f"full grid (the sectors of the CPU backend do not take {host_sector_reason})"
     elif spin_polarized and spin_sector_refusal is not None:
         orbital_symmetry = f"full grid (spin-polarized: {spin_sector_refusal})"
     else:
@@ -6630,6 +6700,17 @@ def _prepare_single_point(
                     f"{', '.join(str(int(count)) for count in valence_counts)} "
                     f"(PARSEC_WEIGHTED_FIRST_SHARE={weighted_first_share_setting()})"
                 )
+    if orbital_decomposition is not None and selection.selected != "cupy":
+        # The sectors on a CPU backend (PARSEC_CPU_SECTORS=auto): the same decomposition, solved on the host.
+        from .Eigensolvers.host_sectors import host_decomposition_refusal
+
+        host_refusal = host_decomposition_refusal(orbital_decomposition)
+        if host_refusal is not None:
+            orbital_decomposition = None
+            orbital_symmetry = f"full grid (the sectors of the CPU backend do not take {host_refusal})"
+        else:
+            host_sectors = True
+            orbital_symmetry = orbital_symmetry.replace("CuPy real", "CPU (host) real", 1)
     if symmetry_maps is not None:
         # The thread of the maps has ended here at the latest, whether its
         # decomposition was asked for or not: before the sector operators
@@ -6751,7 +6832,8 @@ def _prepare_single_point(
     # A spin run in the sectors: where the full grid of both channels would go if its guard fired, and a NOTE where it
     # would not fit one device (PARSEC_SPIN_FALLBACK_SHARED; the shared full grid of a fallback is that full grid).
     spin_fallback = None
-    if spin_sectors and not spin_identity_sector and not sector_worker:
+    # (a CPU run in the sectors goes back to the full grid of its own backend: no device to plan)
+    if spin_sectors and not spin_identity_sector and not sector_worker and not host_sectors:
         # (the root alone goes back to the full grid; the other ranks of the runner follow its reprepare command)
         spin_fallback = spin_fallback_plan(reference, mpi_context=mpi_context)
         fallback_note = spin_fallback.note()
@@ -6986,12 +7068,22 @@ def _prepare_single_point(
     from .Hamiltonian.hubbard_device import device_hubbard_for, orbital_nonlocal_operator
 
     orbital_nonlocal = orbital_nonlocal_operator(reference, selection.selected)
-    implementation = stages.timed("backend_build", _build_backend)(
-        reference,
-        selection,
-        defer_cupy_device_operator=defer_full_gpu_operator,
-        nonlocal_operator=orbital_nonlocal,
-    )
+    if host_sectors:
+        # The full-grid Hamiltonian of the CPU backend only where something applies it: the sectors hold theirs.
+        from .Eigensolvers.host_sectors import HostSectorBackend, host_backend_info
+
+        implementation = stages.timed("backend_build", HostSectorBackend)(
+            tuple(reference.negative_laplacian.shape),
+            lambda: _build_backend(reference, selection, nonlocal_operator=orbital_nonlocal),
+            host_backend_info(selection),
+        )
+    else:
+        implementation = stages.timed("backend_build", _build_backend)(
+            reference,
+            selection,
+            defer_cupy_device_operator=defer_full_gpu_operator,
+            nonlocal_operator=orbital_nonlocal,
+        )
     native_kernel_names: tuple[str, ...] = ()
     if (
         selection.finite_difference_builder == "native"
@@ -7040,7 +7132,11 @@ def _prepare_single_point(
             sector_kinetic = stages.timed("sector_kinetic", sector_negative_laplacian)(
                 reference.grid, symmetry_frame.operations
             )
-        symmetry_eigensolver = CuPySymmetrySCFEigensolver(
+        # (on a CPU backend the sectors on the host, PARSEC_CPU_SECTORS: Eigensolvers/host_sectors.py)
+        sector_eigensolver_type = CuPySymmetrySCFEigensolver
+        if host_sectors:
+            from .Eigensolvers.host_sectors import HostSymmetrySCFEigensolver as sector_eigensolver_type
+        symmetry_eigensolver = sector_eigensolver_type(
             implementation.eigensolver_operator,
             reference.negative_laplacian if sector_kinetic is None else sector_kinetic,
             reference.nonlocal_operator if orbital_nonlocal is None else orbital_nonlocal,
@@ -7123,6 +7219,8 @@ def _prepare_single_point(
         )
         from .Occupations import CuPySymmetryDensityBuilder
 
+        if host_sectors:
+            from .Eigensolvers.host_sectors import HostSymmetryDensityBuilder as CuPySymmetryDensityBuilder
         implementation.orbital_density_builder = CuPySymmetryDensityBuilder(
             implementation.orbital_density_builder,
             implementation.timing_stats,
@@ -7135,7 +7233,9 @@ def _prepare_single_point(
     # PARSEC_ATOMIC_START: the pseudo-atomic first subspace of the eigensolver operators (built when asked).
     from .Eigensolvers.atomic_start import attach_atomic_start
 
-    attach_atomic_start(implementation, reference, orbital_decomposition, mpi_context=mpi_context)
+    if not host_sectors:
+        # (the reference eigensolver of the sectors of a CPU backend starts as the CPU full grid does)
+        attach_atomic_start(implementation, reference, orbital_decomposition, mpi_context=mpi_context)
 
     if ionic_fields is not None and ionic_fields.started:
         # The XC evaluator below is the first reader of an ionic field, and
@@ -7797,13 +7897,21 @@ def _prepare_single_point(
                         ),
                     )
             else:
+                # (orbit fields of the sectors with a full-grid CG, PARSEC_HARTREE_SYMMETRY=0: the start expanded, the
+                # potential reduced below)
+                full_cg_start = (
+                    scf_reducer is not None
+                    and hartree_reduction is None
+                    and initial_potential is not None
+                    and not isinstance(initial_potential, np.ndarray)
+                )
                 native_result = poisson_solver.solve(
                     right_hand_side,
-                    initial_potential,
+                    scf_reducer.to_full(initial_potential) if full_cg_start else initial_potential,
                     reference.input.hartree,
                     **kwargs,
                 )
-                if scf_reducer is not None and hartree_reduction is not None:
+                if scf_reducer is not None:
                     from dataclasses import replace as dataclass_replace
                     from .SCF.symmetry_fields import SymmetryScalarField
 
@@ -7969,15 +8077,23 @@ def _prepare_single_point(
 
         def accelerated_hartree(density, initial_potential=None, **kwargs):
             started = perf_counter()
+            # (the orbit fields of the sectors of a CPU backend, PARSEC_CPU_SECTORS: expanded for the full-grid solve)
+            compact = scf_reducer is not None
             result = solve_scipy_hartree(
-                density,
+                scf_reducer.to_full(density) if compact else density,
                 reference.grid,
                 reference.negative_laplacian,
                 reference.input.hartree,
-                initial_potential,
+                scf_reducer.to_full(initial_potential) if compact and initial_potential is not None else initial_potential,
                 boundary_tail=hartree_boundary_tail,
                 **kwargs,
             )
+            if compact:
+                result = replace(
+                    result,
+                    potential=scf_reducer.from_full(result.potential),
+                    right_hand_side=scf_reducer.from_full(result.right_hand_side),
+                )
             implementation.statistics.hartree_solve_calls += 1
             implementation.statistics.hartree_total_seconds += (
                 perf_counter() - started
@@ -8473,7 +8589,10 @@ def _prepare_single_point(
         )
     if orbital_decomposition is not None:
         cache_info = symmetry_eigensolver.operator_cache_info
-        if symmetry_eigensolver.scheduler_mode == "sequential":
+        if symmetry_eigensolver.scheduler_mode == "host":
+            # the sectors of a CPU backend (PARSEC_CPU_SECTORS)
+            sector_scheduler = "one after another on the CPU threads of the process"
+        elif symmetry_eigensolver.scheduler_mode == "sequential":
             sector_scheduler = "sequential on one CUDA device"
         elif symmetry_eigensolver.scheduler_mode == "multi-gpu":
             device_list = ",".join(map(str, symmetry_eigensolver.device_ids))
@@ -10091,7 +10210,8 @@ class _SpinSectorFallback:
             (getattr(system, "exchange_device", None) is not None, "an exact-exchange operator"),
             (getattr(system, "meta_gga_device", None) is not None, "a meta-GGA"),
             # (LDA+U, the opt-in spin sectors of PARSEC_LDAU_SPIN_SECTORS: tested with the occupation matrices in the
-            # input of a step, where its sectors hold the term on the devices; no line search, no continuation)
+            # input of a step, where its sectors hold the term on the devices; the line search and the continuation
+            # with them under PARSEC_SPIN_STABILITY_LDAU=auto, none under off)
             (
                 getattr(system.reference, "hubbard", None) is not None
                 and getattr(system, "hubbard_device", None) is None,
@@ -10421,10 +10541,11 @@ class _SpinSectorFallback:
                          "a lower state may exist)")
             return finish(text, route="spin_stable")
         if not outcome.continues and line is None:
-            # (LDA+U: no line search, no continuation)
+            # (LDA+U under PARSEC_SPIN_STABILITY_LDAU=off: no line search, no continuation)
             unstable = (
                 f"unstable against perturbations that break their point group (largest eigenvalue "
-                f"{report.largest:.4f}): a lower state exists, and with LDA+U the test makes no line search and the "
+                f"{report.largest:.4f}): a lower state exists, and with LDA+U under PARSEC_SPIN_STABILITY_LDAU=off, or "
+                "with a J of LDA+U, the test makes no line search and the "
                 "loop on the full grid does not continue from it"
             )
             return finish(
@@ -10481,6 +10602,8 @@ class _SpinSectorFallback:
             input_potential=outcome.start,
             hartree_potential=np.asarray(result.hartree_potential, dtype=np.float64),
             eigensolver_state=held,
+            # (LDA+U, PARSEC_SPIN_STABILITY_LDAU=auto: the occupation matrices of that point)
+            hubbard_occupations=getattr(outcome, "hubbard_start", None),
         )
         del held
         outcome.states = outcome.start = None
@@ -10798,12 +10921,7 @@ class _SpinSectorFallback:
         _keep_spin_flip_left(system)
         del abelian, sectors
         gc.collect()
-        from .backends.cupy import require_cupy
-
-        cp, _ = require_cupy()
-        for device in range(cp.cuda.runtime.getDeviceCount()):
-            with cp.cuda.Device(device):
-                cp.get_default_memory_pool().free_all_blocks()
+        _free_device_pools()
 
     def replace_with_full_grid(self, system, stage: str, report) -> None:
         """Prepare the full-grid system and put its objects into ``system``."""
@@ -10933,17 +11051,15 @@ class _SpinSectorFallback:
         _keep_spin_flip_left(system)
         del full_grid, sectors, exchange
         gc.collect()
-        from .backends.cupy import require_cupy
-
-        cp, _ = require_cupy()
-        for device in range(cp.cuda.runtime.getDeviceCount()):
-            with cp.cuda.Device(device):
-                cp.get_default_memory_pool().free_all_blocks()
+        _free_device_pools()
 
 
 def _free_device_pools() -> None:
-    """Give the blocks that CuPy's memory pools hold on every device back to the devices."""
+    """Give the blocks that CuPy's memory pools hold on every device back to the devices (nothing where the process
+    has not imported CuPy: a run on a CPU backend, which creates no CUDA context)."""
 
+    if "cupy" not in sys.modules:
+        return
     from .backends.cupy import require_cupy
 
     cp, _ = require_cupy()

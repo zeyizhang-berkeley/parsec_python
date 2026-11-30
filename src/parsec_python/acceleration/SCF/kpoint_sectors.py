@@ -1387,6 +1387,18 @@ class KPointSectors:
     def order(self) -> int:
         return self.decomposition.representation_count
 
+    def release_operators(self) -> None:
+        """Drop the static operators, gathers and expansions of the sectors and the fields they took, for a k-point no
+        solver will solve again (the band k-points of a chunk once its solver is closed, ``PARSEC_KPOINT_HOST_MEMORY``,
+        :func:`..SCF.band_sectors.solve_band_sectors`): they are freed at once, not when the garbage collector finds a
+        reference cycle that holds the plan.  A Hamiltonian asked for after this builds them again."""
+
+        for found in (self._static, self._static_form, self._exchange, self._hubbard, self._gathers, self._expansions,
+                      self._member_maps, self._real_static):
+            found.clear()
+        self._potential = (None, None)
+        self._meta_fields = (None, None)
+
     def _phase_row(self, sector: int) -> np.ndarray:
         """The phase of every grid row in ``sector``: the signs of the real characters as float64, the complex phases
         of a decomposition of complex characters (:mod:`..Symmetry.complex_sectors`)."""
@@ -2026,7 +2038,8 @@ def check_kpoint_sector_switches(problem=None) -> None:
     ``PARSEC_KPOINT_SECTOR_WARM_GROWTH``, ``PARSEC_KPOINT_SECTOR_LDAU``, ``PARSEC_KPOINT_SECTOR_META_GGA``,
     ``PARSEC_KPOINT_SECTOR_PROCESSES``, ``PARSEC_SOC_KPOINT_SECTORS``, ``PARSEC_SOC_SPIN_KPOINT_SECTORS``,
     ``PARSEC_NONCOLLINEAR_KPOINT_SECTORS`` (:mod:`.kpoint_spinor_sectors`), ``PARSEC_NONCOLLINEAR_SECTOR_STABILITY``
-    (:mod:`.noncollinear_stability`), ``PARSEC_KPOINT_SECTOR_GUARD`` and the Rayleigh-Ritz of the k-point solvers
+    (:mod:`.noncollinear_stability`), ``PARSEC_MAGNETIC_WEDGE_STABILITY`` (:mod:`.magnetic_wedge_stability`),
+    ``PARSEC_KPOINT_SECTOR_GUARD`` and the Rayleigh-Ritz of the k-point solvers
     (``PARSEC_KPOINT_GENERALIZED_RITZ``, ``PARSEC_KPOINT_GENERALIZED_RITZ_ROUTES``).  Reading
     them changes nothing else.  With ``problem`` (the input of the run) a
     meta-GGA under ``PARSEC_KPOINT_KINETIC=bloch`` is refused as well: the orbital term keeps the gradient form of the kinetic term of a k-point
@@ -2083,6 +2096,11 @@ def check_kpoint_sector_switches(problem=None) -> None:
     from .noncollinear_stability import noncollinear_sector_stability_setting
 
     noncollinear_sector_stability_setting()
+    # the stability test of the state of a non-collinear loop on the wedge of its magnetic group
+    # (PARSEC_MAGNETIC_WEDGE_STABILITY)
+    from .magnetic_wedge_stability import magnetic_wedge_stability_setting
+
+    magnetic_wedge_stability_setting()
     # the symmetry guard of the sectors (the spin-polarized and the non-collinear loops read it)
     sector_guard_setting()
     # the generalized Rayleigh-Ritz of the k-point solvers and its routes
@@ -3215,6 +3233,20 @@ class SectorKPointSolver:
         :meth:`start_spectrum_report`, 0 where there are none (for the report of the guard that passed)."""
 
         return max((part for part, _ in self._start_multiplet_parts(levels, occupations, capacity)), default=0.0)
+
+    def stability_rows(self) -> list[np.ndarray] | None:
+        """The grid rows of the operations test 2 of the guard measures (:meth:`SectorGuardGroup.images`, the
+        operations the sectors assume beyond those the density is symmetrized over): the generators of the group whose
+        breaking perturbations the stability test of a spin loop in these sectors probes (:mod:`.kpoint_spin_stability`);
+        ``None`` where no task is guarded."""
+
+        guarded = self.guarded_tasks()
+        if not guarded:
+            return None
+        group = self._plans[guarded[0]].guard_group
+        if group is None:
+            return None
+        return [np.asarray(rows, dtype=np.int64) for _, rows in group.images()]
 
     def density_symmetry_measure(self, densities, volume_element: float) -> float:
         """Test 2 of the guard: the largest ``int |rho(g r) - rho(r)|`` (electrons) of the channel ``densities``

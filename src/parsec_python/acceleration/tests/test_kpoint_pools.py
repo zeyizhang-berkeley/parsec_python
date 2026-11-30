@@ -147,6 +147,13 @@ class ProjectorBuildTests(unittest.TestCase):
             # the ranks of the pool decide together whether they build (one of them lacking the projectors)
             self.assertEqual(result["any"], [True, False])
 
+    def test_the_spin_orbit_pairs_dealt_over_the_pool_give_the_whole_build(self) -> None:
+        report = _check("spin_orbit_projectors", "2")
+        self.assertEqual(report["atoms"], [0, 1])
+        for result in report["ranks"]:
+            self.assertTrue(result["same"])
+            self.assertEqual(result["atoms"], [0, 1])
+
 
 class PoolPlanTests(unittest.TestCase):
     """The plans of the rows route (three shares of a basis in a Rayleigh-Ritz pass), with the filter chunk of
@@ -598,6 +605,11 @@ class PooledSCFTests(unittest.TestCase):
             report = _check("spinor", name, str(ranks), str(pools), forces)
             serial = report["serial"]
             self.assertEqual(report["solvers"], ["MPIPoolKPointSolver"])
+            # the projectors of a k-point built by the ranks of its pool together (the two atoms dealt where the pool has
+            # two ranks; whole in a pool of one rank or of more ranks than atoms)
+            made = min(pools, 2)  # (pools of the two k-points)
+            self.assertTrue(report["pool_builds"])
+            self.assertLessEqual(set(report["pool_builds"]), {ranks // made, -(-ranks // made)}, (name, ranks, pools))
             self.assertTrue(serial["converged"])
             for result in report["pooled"]:
                 self.assertTrue(result["converged"])
@@ -634,6 +646,32 @@ class PooledSCFTests(unittest.TestCase):
                 self.assertAlmostEqual(result["energy"], serial["energy"], delta=1.0e-9)
                 np.testing.assert_allclose(result["forces"], serial["forces"], rtol=0, atol=1.0e-9)
 
+    def test_fortran_kpoint_forces_on_pools(self) -> None:
+        # the forces of the Fortran-derived routines (Forces.periodic) of the scalar and the collinear spin k-point
+        # loops: the nonlocal force summed by the ranks over their columns in the last step (compute_forces "fortran")
+        # against the orbitals of every k-point that one process keeps; k-points of unequal weights, and the sectors of
+        # the k-points as the tasks of the pools
+        for name, ranks, pools, flags in (
+            ("scalar", 2, 1, ()),
+            ("spin_polarized", 3, 2, ()),
+            ("spin_polarized", 2, 1, ("unequal",)),
+            ("spin_polarized", 3, 3, ("sectors",)),
+        ):
+            report = _check("fortranforces", name, str(ranks), str(pools), *flags)
+            serial = report["serial"]
+            self.assertTrue(serial["converged"])
+            self.assertGreater(float(np.max(np.abs(serial["forces"]))), 1.0e-2)
+            self.assertEqual(serial["tasks"] > 2.0, "sectors" in flags)
+            for result in report["pooled"]:
+                self.assertTrue(result["converged"])
+                self.assertEqual(result["iterations"], serial["iterations"])
+                self.assertEqual(result["tasks"], serial["tasks"])
+                self.assertIsNotNone(result["nonlocal_forces"])
+                self.assertAlmostEqual(result["energy"], serial["energy"], delta=1.0e-9)
+                np.testing.assert_allclose(result["forces"], serial["forces"], rtol=0, atol=1.0e-9)
+            for result in report["pooled"][1:]:  # the replicated drivers agree bit for bit
+                self.assertEqual(result["forces"], report["pooled"][0]["forces"])
+
     def test_lda_plus_u_on_pools(self) -> None:
         # the k-point loops with LDA+U (an Ag cell, U = 4 eV, Gamma and X), scalar and spin-polarized: the occupation
         # matrices of the d shell summed by the ranks over their columns, against one process
@@ -661,6 +699,11 @@ class PooledSCFTests(unittest.TestCase):
         # moment, 4.4e-4, within 1e-4: A100 nodes gave 1.0e-5 apart after the 120 iterations)
         # ("pairs": antiparallel moments about the inversion centre between the atoms, the Kramers pairs of the
         # non-collinear sectors, each rank's columns and their partners at their own occupations)
+        # (The stalled magnetic loop takes the structure-factor series of the device, PARSEC_PERIODIC_SETUP_SERIES=
+        # device: the host sum, the default, moves the local potential of this cell at round-off, and the loop then
+        # stalls in another state, 5.9e-5 Ry higher with a moment of -3.0e-3, where the pools and one process end
+        # 1.2e-4 apart in the moment after their 120 iterations; on the device series one process converges to the
+        # state above in 119 and the pools end 3.7e-6 from it, the comparison this case was made for. A100.)
         for name, ranks, pools, forces, tolerance, criterion in (
             ("soc", 2, 1, "forces", 1.0e-9, "tight"),
             ("soc", 3, 1, "none", 1.0e-9, "tight"),
@@ -668,7 +711,10 @@ class PooledSCFTests(unittest.TestCase):
             ("noncollinear", 3, 2, "forces", 1.0e-9, "tight"),
             ("noncollinear", 3, 2, "none", 1.0e-9, "pairs"),
         ):
-            with self.subTest(name=name, ranks=ranks, pools=pools, criterion=criterion):
+            series = {"PARSEC_PERIODIC_SETUP_SERIES": "device"} if criterion == "loose" else {}
+            with self.subTest(name=name, ranks=ranks, pools=pools, criterion=criterion), unittest.mock.patch.dict(
+                os.environ, series
+            ):
                 self._check_spinor_sectors(name, ranks, pools, forces, tolerance, criterion)
 
     def _check_spinor_sectors(self, name, ranks, pools, forces, tolerance, criterion) -> None:

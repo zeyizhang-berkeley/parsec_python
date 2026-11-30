@@ -237,12 +237,12 @@ def fortran_spin_orbit_operator(grid, atoms, potentials, specifications, project
     if not projectors:
         return None
     built = build_spin_orbit_projector_gradients(grid, atoms, potentials, specifications)
-    by_atom = {item.atom_index: item for item in built}
+    by_atom = {(item.atom_index, item.pair_index): item for item in built}
     overlap_blocks: list = []
     gradient_blocks: list = [[], [], []]
     signs = np.zeros((len(projectors), 8))
     for index, atom in enumerate(projectors):
-        gradient = by_atom[atom.atom_index]
+        gradient = by_atom[(atom.atom_index, atom.pair_index)]
         if not np.array_equal(gradient.support_rows, atom.support_rows):
             raise ValueError("spin-orbit projectors and gradients do not share their rows")
         rows = atom.support_rows

@@ -48,6 +48,7 @@ from ..Pseudopotential import (
     read_martins_wang_pseudopotential,
     read_parsec_pseudopotential,
 )
+from ..Pseudopotential.potre import separable_channels_of
 from ..Pseudopotential.radial_derivatives import valence_density_table
 
 #: ``eps`` of ``corecd.f90``: a superposed core density whose most negative
@@ -102,7 +103,7 @@ def load_pseudopotentials(
     file of another label is used with a warning.
     """
     from ..Pseudopotential.fhipp import fhi_origin_setting
-    from ..Pseudopotential.local_filter import local_filter_setting
+    from ..Pseudopotential.local_filter import local_filter_mask_setting, local_filter_setting
     from ..Pseudopotential.potre import projector_tail_setting, spline_coulomb_tail_setting
     from ..V_xc.libxc import is_libxc_functional
 
@@ -110,6 +111,7 @@ def load_pseudopotentials(
     projector_tail_setting()
     fhi_origin_setting()
     local_filter_setting()
+    local_filter_mask_setting()
     spline_coulomb_tail_setting()
     libxc = is_libxc_functional(xc_functional)
     result: dict[str, ParsecPseudopotential] = {}
@@ -171,7 +173,19 @@ def load_pseudopotentials(
             result[symbol] = potential
             continue
         # Files are loaded once per species, not once per atom.
-        potential = read_parsec_pseudopotential(specification.path)
+        if specification.pseudopotential_format == "upf":
+            from ..Pseudopotential.upf import read_upf_pseudopotential
+
+            # a norm-conserving UPF table with its own projectors; SO_PSP decides its scalar channels
+            potential = read_upf_pseudopotential(specification.path, spin_orbit=specification.spin_orbit)
+            if specification.local_angular_momentum not in potential.channel_potentials:
+                raise ValueError(
+                    f"species {symbol!r}: the local potential of the UPF table {specification.path} takes the "
+                    f"channel l={sorted(potential.channel_potentials)[0]}, not "
+                    f"l={specification.local_angular_momentum}"
+                )
+        else:
+            potential = read_parsec_pseudopotential(specification.path)
         if potential.symbol.lower() != physical_element.lower():
             raise ValueError(
                 f"species {symbol!r} represents element {physical_element!r}, but "
@@ -1417,7 +1431,8 @@ def build_nonlocal_projectors(
         else None
     )
     # one radial table (and spline) per species and channel, shared by its atoms and their images
-    channels: dict[tuple[str, int], tuple[np.ndarray, float, ParsecRadialSpline | None]] = {}
+    channels: dict[tuple[str, object], tuple[np.ndarray, float, ParsecRadialSpline | None]] = {}
+    separable: dict[str, tuple] = {}  # the separable channels of each species (separable_channels)
     # the centre radius of the harmonics (PARSEC_PROJECTOR_CENTER), read once
     center_setting = projector_center_setting()
 
@@ -1461,19 +1476,19 @@ def build_nonlocal_projectors(
         if not images:
             continue
 
-        for angular_momentum in sorted(potential.radial_wavefunctions):
+        if atom.symbol not in separable:
             # V_local is handled as a diagonal potential and has no separable
-            # projector of its own.
-            if angular_momentum == local_l:
-                continue
+            # projector of its own; one channel per l but the local one for a
+            # PARSEC table, several per l for a UPF table.
+            separable[atom.symbol] = separable_channels_of(potential, local_l)
+        for separable_channel in separable[atom.symbol]:
+            angular_momentum = separable_channel.angular_momentum
 
-            # radial_projector returns DeltaV_l*u_l/r/sqrt(|D_l|) together
-            # with sign(D_l), which is applied by NonlocalProjectorOperator.
-            key = (atom.symbol, angular_momentum)
+            # the table is DeltaV_l*u_l/r/sqrt(|D_l|) (radial_projector) with
+            # sign(D_l), which is applied by NonlocalProjectorOperator.
+            key = (atom.symbol, separable_channel.key)
             if key not in channels:
-                radial_grid, denominator_sign = potential.radial_projector(
-                    angular_momentum, local_l
-                )
+                radial_grid, denominator_sign = separable_channel.table, separable_channel.sign
                 channels[key] = (
                     radial_grid,
                     denominator_sign,
@@ -1497,7 +1512,7 @@ def build_nonlocal_projectors(
             column += len(channel_columns)
             for harmonic_index in range(len(channel_columns)):
                 signs.append(denominator_sign)
-                labels.append((atom_index, angular_momentum, harmonic_index))
+                labels.append((atom_index, angular_momentum, separable_channel.label_offset + harmonic_index))
 
             for support_rows, relative_support, radius_support, phase in images:
                 if radial_spline is not None:

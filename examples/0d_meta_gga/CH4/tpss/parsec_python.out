@@ -4,7 +4,7 @@
   PARSEC-PYTHON - Modular real-space DFT program
   PARSEC-like report; Python real-space implementation
 
- starting run on 24-Nov-2026 03:49:07 -0800
+ starting run on 29-Nov-2026 03:25:53 -0800
  input file: examples/0d_meta_gga/CH4/tpss/parsec.in
 
  =================================================================
@@ -65,6 +65,7 @@
  libxc 7.1.2 ($PARSEC_LIBXC_LIBRARY): S. Lehtola, C. Steigemann, M. J. T. Oliveira, and M. A. L. Marques,  SoftwareX 7, 1–5 (2018) doi:10.1016/j.softx.2017.11.002
  tau from the orbitals; the first iteration with PBE (vtau = 0)
  density gradient: density form (auto: the functional has a kink at tau = tau_W)
+ a functional of z = tau_W/tau: tau -> tau + tau_r exp(-tau/tau_r), tau_r = 0.003 tau_unif (PARSEC_META_GGA_TAU_REGULARIZATION)
 
  Other input data:
  -----------------
@@ -205,21 +206,21 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  Setup timings [sec]
  --------------------------------------------------
- Pseudopotential loading       :     0.014364
- Grid-domain construction      :     0.041978
- Finite-difference construction:     0.012879
- Local ionic potential setup   :     0.006190
- Nonlocal ionic projector setup:     0.023813
- Initial valence-density setup :     0.008718
- Core-density setup            :     0.000890
- Ion-ion energy setup           :     0.000131
- Hartree boundary estimate/tail :     0.078305
- Preparation wall time          :     0.204870
+ Pseudopotential loading       :     0.013522
+ Grid-domain construction      :     0.050788
+ Finite-difference construction:     0.022041
+ Local ionic potential setup   :     0.005055
+ Nonlocal ionic projector setup:     0.017969
+ Initial valence-density setup :     0.009682
+ Core-density setup            :     0.001089
+ Ion-ion energy setup           :     0.000133
+ Hartree boundary estimate/tail :     0.104990
+ Preparation wall time          :     0.266831
  --------------------------------------------------
 
  The symmetry block above lists PARSEC's Abelian subgroup; the orbitals use the weighted sectors that symmetry_detection names below.
 
- The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.015877, wait at its join [sec] = 0.000030.
+ The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.015931, wait at its join [sec] = 0.000027.
 
  The reference setup above describes the constructed full grid.  The GPU orbital solve is decomposed into the exact symmetry representations reported below.
 
@@ -243,7 +244,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
  hartree_symmetry = normalized Cartesian axis-reflection wedge
  native_openmp_max_threads = 16
  Detailed backend settings: set Output_Level: 2
- Backend initialization [sec] =     0.119120
+ Backend initialization [sec] =     0.109240
 
  Execution resources:
  --------------------
@@ -253,8 +254,8 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #   1
 
- Diagonalization time [sec] :       1.03,      tdiag_sum =        1.03
- Iteration time [sec]       :       1.10
+ Diagonalization time [sec] :       0.96,      tdiag_sum =        0.96
+ Iteration time [sec]       :       1.04
 
  Eigensolver residual max [Ry] :   2.0182e-05
 
@@ -290,8 +291,8 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.11,      tdiag_sum =        1.14
- Iteration time [sec]       :       0.14
+ Diagonalization time [sec] :       0.11,      tdiag_sum =        1.08
+ Iteration time [sec]       :       0.15
 
  Fermi level at    -0.4629 [Ry]
 
@@ -322,11 +323,11 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.14350817 [Ry]
    Energy/atom  =           -43.92906870 [eV]
 
-  0-  2    SRE of pot. & charge weighted pot =   3.5036939212   0.3325575953
+  0-  2    SRE of pot. & charge weighted pot =   3.5036939211   0.3325575953
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        1.25
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        1.18
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3708 [Ry]
@@ -337,7 +338,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
     2        -0.7237475961        -9.8471650433    1.0000        4
     3        -0.7237475961        -9.8471650433    1.0000        4
     4        -0.7237475961        -9.8471650433    1.0000        4
-    5        -0.0184919371        -0.2515975978    0.0000        1
+    5        -0.0184919371        -0.2515975979    0.0000        1
     6         0.0716819582         0.9752903870    0.0000        4
     7         0.0716819582         0.9752903870    0.0000        4
     8         0.0716819582         0.9752903870    0.0000        4
@@ -358,25 +359,25 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19135610 [Ry]
    Energy/atom  =           -44.05927056 [eV]
 
-  0-  3    SRE of pot. & charge weighted pot =   1.8406080363   0.0873905121
+  0-  3    SRE of pot. & charge weighted pot =   1.8406080365   0.0873905117
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        1.35
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        1.29
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3668 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2932690163       -17.5959595820    1.0000        1
-    2        -0.7208100855        -9.8071978614    1.0000        4
-    3        -0.7208100855        -9.8071978614    1.0000        4
-    4        -0.7208100855        -9.8071978614    1.0000        4
-    5        -0.0134226072        -0.1826253094    0.0000        1
-    6         0.0739986591         1.0068109560    0.0000        4
-    7         0.0739986591         1.0068109560    0.0000        4
-    8         0.0739986591         1.0068109560    0.0000        4
+    1        -1.2932690164       -17.5959595831    1.0000        1
+    2        -0.7208100855        -9.8071978612    1.0000        4
+    3        -0.7208100855        -9.8071978612    1.0000        4
+    4        -0.7208100855        -9.8071978612    1.0000        4
+    5        -0.0134226072        -0.1826253091    0.0000        1
+    6         0.0739986591         1.0068109562    0.0000        4
+    7         0.0739986591         1.0068109562    0.0000        4
+    8         0.0739986591         1.0068109562    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.2987E-01   3.4001E-11
 
@@ -386,7 +387,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Hartree Energy                =          30.71827165 [Ry]
    Integral_{Vxc*rho}            =          -8.72790040 [Ry]
    Exc = Integral{eps_xc*rho}    =          -6.46049115 [Ry]
-   Electron-Ion energy           =         -72.81189936 [Ry]
+   Electron-Ion energy           =         -72.81189937 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
    Integral_{2 vtau*tau}         =           0.24242265 [Ry]
    (E(new)-E(old))/atom  =            -0.00727828 [eV]
@@ -394,35 +395,35 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19403080 [Ry]
    Energy/atom  =           -44.06654884 [eV]
 
-  0-  4    SRE of pot. & charge weighted pot =   1.8420947359   0.0383272964
+  0-  4    SRE of pot. & charge weighted pot =   1.8420947931   0.0383272967
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        1.45
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        1.39
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3548 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2720339632       -17.3070396964    1.0000        1
-    2        -0.7012003089        -9.5403911634    1.0000        4
-    3        -0.7012003089        -9.5403911634    1.0000        4
-    4        -0.7012003089        -9.5403911634    1.0000        4
-    5        -0.0089574528        -0.1218733111    0.0000        1
-    6         0.0774667374         1.0539969357    0.0000        4
-    7         0.0774667374         1.0539969357    0.0000        4
-    8         0.0774667374         1.0539969357    0.0000        4
+    1        -1.2720339668       -17.3070397455    1.0000        1
+    2        -0.7012003123        -9.5403912088    1.0000        4
+    3        -0.7012003123        -9.5403912088    1.0000        4
+    4        -0.7012003123        -9.5403912088    1.0000        4
+    5        -0.0089574537        -0.1218733231    0.0000        1
+    6         0.0774667367         1.0539969268    0.0000        4
+    7         0.0774667367         1.0539969268    0.0000        4
+    8         0.0774667367         1.0539969268    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.2943E-01   2.1636E-11
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =          -6.75126978 [Ry]
-   Hartree Energy                =          30.53991550 [Ry]
-   Integral_{Vxc*rho}            =          -8.68513535 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -6.42835227 [Ry]
-   Electron-Ion energy           =         -72.52893797 [Ry]
+   Eigenvalue Energy             =          -6.75126981 [Ry]
+   Hartree Energy                =          30.53991553 [Ry]
+   Integral_{Vxc*rho}            =          -8.68513536 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -6.42835228 [Ry]
+   Electron-Ion energy           =         -72.52893801 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
    Integral_{2 vtau*tau}         =           0.25359769 [Ry]
    (E(new)-E(old))/atom  =            -0.00485213 [eV]
@@ -430,35 +431,35 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19581391 [Ry]
    Energy/atom  =           -44.07140097 [eV]
 
-  0-  5    SRE of pot. & charge weighted pot =   1.4007449251   0.0105863478
+  0-  5    SRE of pot. & charge weighted pot =   1.4007449189   0.0105863418
 
  SCF iter #   6
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        1.56
+ Diagonalization time [sec] :       0.11,      tdiag_sum =        1.50
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3576 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2774642686       -17.3809233454    1.0000        1
-    2        -0.7063422384        -9.6103512269    1.0000        4
-    3        -0.7063422384        -9.6103512269    1.0000        4
-    4        -0.7063422384        -9.6103512269    1.0000        4
-    5        -0.0093659052        -0.1274306324    0.0000        1
-    6         0.0777528477         1.0578896952    0.0000        4
-    7         0.0777528477         1.0578896952    0.0000        4
-    8         0.0777528477         1.0578896952    0.0000        4
+    1        -1.2774642697       -17.3809233610    1.0000        1
+    2        -0.7063422394        -9.6103512409    1.0000        4
+    3        -0.7063422394        -9.6103512409    1.0000        4
+    4        -0.7063422394        -9.6103512409    1.0000        4
+    5        -0.0093659054        -0.1274306350    0.0000        1
+    6         0.0777528476         1.0578896939    0.0000        4
+    7         0.0777528476         1.0578896939    0.0000        4
+    8         0.0777528476         1.0578896939    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3023E-01   8.5633E-12
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =          -6.79298197 [Ry]
-   Hartree Energy                =          30.54102106 [Ry]
+   Eigenvalue Energy             =          -6.79298198 [Ry]
+   Hartree Energy                =          30.54102107 [Ry]
    Integral_{Vxc*rho}            =          -8.68571069 [Ry]
    Exc = Integral{eps_xc*rho}    =          -6.42830306 [Ry]
-   Electron-Ion energy           =         -72.52365794 [Ry]
+   Electron-Ion energy           =         -72.52365795 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
    Integral_{2 vtau*tau}         =           0.25166491 [Ry]
    (E(new)-E(old))/atom  =            -0.00130572 [eV]
@@ -466,35 +467,35 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19629375 [Ry]
    Energy/atom  =           -44.07270670 [eV]
 
-  0-  6    SRE of pot. & charge weighted pot =   1.0008612893   0.0061553461
+  0-  6    SRE of pot. & charge weighted pot =   1.0008614614   0.0061553442
 
  SCF iter #   7
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        1.66
+ Diagonalization time [sec] :       0.11,      tdiag_sum =        1.60
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3587 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2811833195       -17.4315240084    1.0000        1
-    2        -0.7094213199        -9.6522445947    1.0000        4
-    3        -0.7094213199        -9.6522445947    1.0000        4
-    4        -0.7094213199        -9.6522445947    1.0000        4
-    5        -0.0085814661        -0.1167577113    0.0000        1
-    6         0.0789717510         1.0744738495    0.0000        4
-    7         0.0789717510         1.0744738495    0.0000        4
-    8         0.0789717510         1.0744738495    0.0000        4
+    1        -1.2811833204       -17.4315240204    1.0000        1
+    2        -0.7094213206        -9.6522446044    1.0000        4
+    3        -0.7094213206        -9.6522446044    1.0000        4
+    4        -0.7094213206        -9.6522446044    1.0000        4
+    5        -0.0085814657        -0.1167577056    0.0000        1
+    6         0.0789717515         1.0744738570    0.0000        4
+    7         0.0789717515         1.0744738570    0.0000        4
+    8         0.0789717515         1.0744738570    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3020E-01   3.0300E-12
 
  Hartree potential time [sec]:       0.01
 
    Eigenvalue Energy             =          -6.81889456 [Ry]
-   Hartree Energy                =          30.55410804 [Ry]
+   Hartree Energy                =          30.55410805 [Ry]
    Integral_{Vxc*rho}            =          -8.68820684 [Ry]
    Exc = Integral{eps_xc*rho}    =          -6.42998879 [Ry]
-   Electron-Ion energy           =         -72.53979382 [Ry]
+   Electron-Ion energy           =         -72.53979384 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
    Integral_{2 vtau*tau}         =           0.25457503 [Ry]
    (E(new)-E(old))/atom  =            -0.00048551 [eV]
@@ -502,25 +503,25 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19647217 [Ry]
    Energy/atom  =           -44.07319221 [eV]
 
-  0-  7    SRE of pot. & charge weighted pot =   0.7181196309   0.0023086898
+  0-  7    SRE of pot. & charge weighted pot =   0.7181204779   0.0023086922
 
  SCF iter #   8
 
- Diagonalization time [sec] :       0.11,      tdiag_sum =        1.77
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        1.71
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3578 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2791718625       -17.4041565274    1.0000        1
-    2        -0.7076421606        -9.6280377092    1.0000        4
-    3        -0.7076421606        -9.6280377092    1.0000        4
-    4        -0.7076421606        -9.6280377092    1.0000        4
-    5        -0.0084815626        -0.1153984448    0.0000        1
-    6         0.0790385981         1.0753833582    0.0000        4
-    7         0.0790385981         1.0753833582    0.0000        4
-    8         0.0790385981         1.0753833582    0.0000        4
+    1        -1.2791718627       -17.4041565298    1.0000        1
+    2        -0.7076421608        -9.6280377112    1.0000        4
+    3        -0.7076421608        -9.6280377112    1.0000        4
+    4        -0.7076421608        -9.6280377112    1.0000        4
+    5        -0.0084815624        -0.1153984420    0.0000        1
+    6         0.0790385984         1.0753833620    0.0000        4
+    7         0.0790385984         1.0753833620    0.0000        4
+    8         0.0790385984         1.0753833620    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3032E-01   1.1938E-12
 
@@ -538,35 +539,35 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19654234 [Ry]
    Energy/atom  =           -44.07338315 [eV]
 
-  0-  8    SRE of pot. & charge weighted pot =   0.4294421404   0.0040031159
+  0-  8    SRE of pot. & charge weighted pot =   0.4294426066   0.0040031147
 
  SCF iter #   9
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        1.87
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        1.81
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3585 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2820349936       -17.4431117159    1.0000        1
-    2        -0.7099625272        -9.6596081532    1.0000        4
-    3        -0.7099625272        -9.6596081532    1.0000        4
-    4        -0.7099625272        -9.6596081532    1.0000        4
-    5        -0.0076126347        -0.1035759852    0.0000        1
-    6         0.0801742105         1.0908342727    0.0000        4
-    7         0.0801742105         1.0908342727    0.0000        4
-    8         0.0801742105         1.0908342727    0.0000        4
+    1        -1.2820349919       -17.4431116933    1.0000        1
+    2        -0.7099625259        -9.6596081349    1.0000        4
+    3        -0.7099625259        -9.6596081349    1.0000        4
+    4        -0.7099625259        -9.6596081349    1.0000        4
+    5        -0.0076126352        -0.1035759918    0.0000        1
+    6         0.0801742099         1.0908342650    0.0000        4
+    7         0.0801742099         1.0908342650    0.0000        4
+    8         0.0801742099         1.0908342650    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3039E-01   4.6918E-14
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =          -6.82384515 [Ry]
-   Hartree Energy                =          30.54815644 [Ry]
-   Integral_{Vxc*rho}            =          -8.68628535 [Ry]
+   Eigenvalue Energy             =          -6.82384514 [Ry]
+   Hartree Energy                =          30.54815643 [Ry]
+   Integral_{Vxc*rho}            =          -8.68628534 [Ry]
    Exc = Integral{eps_xc*rho}    =          -6.42835591 [Ry]
-   Electron-Ion energy           =         -72.52809567 [Ry]
+   Electron-Ion energy           =         -72.52809565 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
    Integral_{2 vtau*tau}         =           0.25523267 [Ry]
    (E(new)-E(old))/atom  =            -0.00009123 [eV]
@@ -574,25 +575,25 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19657587 [Ry]
    Energy/atom  =           -44.07347438 [eV]
 
-  0-  9    SRE of pot. & charge weighted pot =   0.2567790745   0.0025395928
+  0-  9    SRE of pot. & charge weighted pot =   0.2567798218   0.0025395888
 
  SCF iter #  10
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        1.98
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        1.91
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3582 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2817111738       -17.4387058888    1.0000        1
-    2        -0.7096641593        -9.6555486189    1.0000        4
-    3        -0.7096641593        -9.6555486189    1.0000        4
-    4        -0.7096641593        -9.6555486189    1.0000        4
-    5        -0.0073461485        -0.0999502273    0.0000        1
-    6         0.0804725827         1.0948938656    0.0000        4
-    7         0.0804725827         1.0948938656    0.0000        4
-    8         0.0804725827         1.0948938656    0.0000        4
+    1        -1.2817111736       -17.4387058859    1.0000        1
+    2        -0.7096641592        -9.6555486167    1.0000        4
+    3        -0.7096641592        -9.6555486167    1.0000        4
+    4        -0.7096641592        -9.6555486167    1.0000        4
+    5        -0.0073461485        -0.0999502274    0.0000        1
+    6         0.0804725827         1.0948938657    0.0000        4
+    7         0.0804725827         1.0948938657    0.0000        4
+    8         0.0804725827         1.0948938657    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3039E-01   2.0799E-14
 
@@ -600,35 +601,35 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
    Eigenvalue Energy             =          -6.82140730 [Ry]
    Hartree Energy                =          30.54279722 [Ry]
-   Integral_{Vxc*rho}            =          -8.68479675 [Ry]
+   Integral_{Vxc*rho}            =          -8.68479674 [Ry]
    Exc = Integral{eps_xc*rho}    =          -6.42723656 [Ry]
    Electron-Ion energy           =         -72.51949930 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
-   Integral_{2 vtau*tau}         =           0.25515585 [Ry]
+   Integral_{2 vtau*tau}         =           0.25515584 [Ry]
    (E(new)-E(old))/atom  =            -0.00004178 [eV]
 
    Total Energy =           -16.19659122 [Ry]
    Energy/atom  =           -44.07351617 [eV]
 
-  0- 10    SRE of pot. & charge weighted pot =   0.2584457587   0.0015275751
+  0- 10    SRE of pot. & charge weighted pot =   0.2584461668   0.0015275745
 
  SCF iter #  11
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        2.08
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        2.02
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3581 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2810689777       -17.4299682967    1.0000        1
-    2        -0.7091459824        -9.6484984078    1.0000        4
-    3        -0.7091459824        -9.6484984078    1.0000        4
-    4        -0.7091459824        -9.6484984078    1.0000        4
+    1        -1.2810689777       -17.4299682964    1.0000        1
+    2        -0.7091459824        -9.6484984075    1.0000        4
+    3        -0.7091459824        -9.6484984075    1.0000        4
+    4        -0.7091459824        -9.6484984075    1.0000        4
     5        -0.0076004290        -0.1034099171    0.0000        1
-    6         0.0801890262         1.0910358529    0.0000        4
-    7         0.0801890262         1.0910358529    0.0000        4
-    8         0.0801890262         1.0910358529    0.0000        4
+    6         0.0801890263         1.0910358534    0.0000        4
+    7         0.0801890263         1.0910358534    0.0000        4
+    8         0.0801890263         1.0910358534    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3041E-01   2.9634E-14
 
@@ -646,25 +647,25 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19659939 [Ry]
    Energy/atom  =           -44.07353839 [eV]
 
-  0- 11    SRE of pot. & charge weighted pot =   0.1521917805   0.0006772981
+  0- 11    SRE of pot. & charge weighted pot =   0.1521920726   0.0006772980
 
  SCF iter #  12
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        2.18
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        2.12
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3581 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2811471818       -17.4310323258    1.0000        1
-    2        -0.7092149433        -9.6494366758    1.0000        4
-    3        -0.7092149433        -9.6494366758    1.0000        4
-    4        -0.7092149433        -9.6494366758    1.0000        4
-    5        -0.0076020291        -0.1034316879    0.0000        1
-    6         0.0802057961         1.0912640212    0.0000        4
-    7         0.0802057961         1.0912640212    0.0000        4
-    8         0.0802057961         1.0912640212    0.0000        4
+    1        -1.2811471818       -17.4310323262    1.0000        1
+    2        -0.7092149433        -9.6494366761    1.0000        4
+    3        -0.7092149433        -9.6494366761    1.0000        4
+    4        -0.7092149433        -9.6494366761    1.0000        4
+    5        -0.0076020291        -0.1034316880    0.0000        1
+    6         0.0802057962         1.0912640215    0.0000        4
+    7         0.0802057962         1.0912640215    0.0000        4
+    8         0.0802057962         1.0912640215    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3045E-01   1.1497E-13
 
@@ -682,35 +683,35 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660233 [Ry]
    Energy/atom  =           -44.07354641 [eV]
 
-  0- 12    SRE of pot. & charge weighted pot =   0.1404809401   0.0009028097
+  0- 12    SRE of pot. & charge weighted pot =   0.1404811342   0.0009028096
 
  SCF iter #  13
 
- Diagonalization time [sec] :       0.11,      tdiag_sum =        2.29
- Iteration time [sec]       :       0.15
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        2.23
+ Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3581 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2810086997       -17.4291481663    1.0000        1
-    2        -0.7090933098        -9.6477817538    1.0000        4
-    3        -0.7090933098        -9.6477817538    1.0000        4
-    4        -0.7090933098        -9.6477817538    1.0000        4
-    5        -0.0076340352        -0.1038671566    0.0000        1
-    6         0.0801887157         1.0910316284    0.0000        4
-    7         0.0801887157         1.0910316284    0.0000        4
-    8         0.0801887157         1.0910316284    0.0000        4
+    1        -1.2810086963       -17.4291481197    1.0000        1
+    2        -0.7090933069        -9.6477817150    1.0000        4
+    3        -0.7090933069        -9.6477817150    1.0000        4
+    4        -0.7090933069        -9.6477817150    1.0000        4
+    5        -0.0076340362        -0.1038671691    0.0000        1
+    6         0.0801887148         1.0910316156    0.0000        4
+    7         0.0801887148         1.0910316156    0.0000        4
+    8         0.0801887148         1.0910316156    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3045E-01   2.1637E-13
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =          -6.81657726 [Ry]
-   Hartree Energy                =          30.52839563 [Ry]
-   Integral_{Vxc*rho}            =          -8.68142660 [Ry]
+   Eigenvalue Energy             =          -6.81657723 [Ry]
+   Hartree Energy                =          30.52839560 [Ry]
+   Integral_{Vxc*rho}            =          -8.68142659 [Ry]
    Exc = Integral{eps_xc*rho}    =          -6.42467103 [Ry]
-   Electron-Ion energy           =         -72.49639980 [Ry]
+   Electron-Ion energy           =         -72.49639976 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
    Integral_{2 vtau*tau}         =           0.25472176 [Ry]
    (E(new)-E(old))/atom  =            -0.00000211 [eV]
@@ -718,35 +719,35 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660311 [Ry]
    Energy/atom  =           -44.07354852 [eV]
 
-  0- 13    SRE of pot. & charge weighted pot =   0.1706807990   0.0014519363
+  0- 13    SRE of pot. & charge weighted pot =   0.1706812720   0.0014519446
 
  SCF iter #  14
 
- Diagonalization time [sec] :       0.11,      tdiag_sum =        2.40
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        2.33
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3581 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2811550734       -17.4311396971    1.0000        1
-    2        -0.7092290482        -9.6496285839    1.0000        4
-    3        -0.7092290482        -9.6496285839    1.0000        4
-    4        -0.7092290482        -9.6496285839    1.0000        4
-    5        -0.0076266960        -0.1037673007    0.0000        1
-    6         0.0801886571         1.0910308314    0.0000        4
-    7         0.0801886571         1.0910308314    0.0000        4
-    8         0.0801886571         1.0910308314    0.0000        4
+    1        -1.2811550787       -17.4311397698    1.0000        1
+    2        -0.7092290527        -9.6496286450    1.0000        4
+    3        -0.7092290527        -9.6496286450    1.0000        4
+    4        -0.7092290527        -9.6496286450    1.0000        4
+    5        -0.0076266948        -0.1037672835    0.0000        1
+    6         0.0801886583         1.0910308475    0.0000        4
+    7         0.0801886583         1.0910308475    0.0000        4
+    8         0.0801886583         1.0910308475    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3049E-01   3.1537E-13
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =          -6.81768444 [Ry]
-   Hartree Energy                =          30.52782734 [Ry]
-   Integral_{Vxc*rho}            =          -8.68131580 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -6.42457568 [Ry]
-   Electron-Ion energy           =         -72.49541938 [Ry]
+   Eigenvalue Energy             =          -6.81768447 [Ry]
+   Hartree Energy                =          30.52782738 [Ry]
+   Integral_{Vxc*rho}            =          -8.68131581 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -6.42457569 [Ry]
+   Electron-Ion energy           =         -72.49541945 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
    Integral_{2 vtau*tau}         =           0.25471805 [Ry]
    (E(new)-E(old))/atom  =            -0.00000149 [eV]
@@ -754,35 +755,35 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660366 [Ry]
    Energy/atom  =           -44.07355001 [eV]
 
-  0- 14    SRE of pot. & charge weighted pot =   0.1043049367   0.0013826854
+  0- 14    SRE of pot. & charge weighted pot =   0.1043042105   0.0013826731
 
  SCF iter #  15
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        2.50
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        2.44
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3582 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2814009483       -17.4344850221    1.0000        1
-    2        -0.7094329923        -9.6524034065    1.0000        4
-    3        -0.7094329923        -9.6524034065    1.0000        4
-    4        -0.7094329923        -9.6524034065    1.0000        4
-    5        -0.0076016970        -0.1034271688    0.0000        1
-    6         0.0802289393         1.0915789018    0.0000        4
-    7         0.0802289393         1.0915789018    0.0000        4
-    8         0.0802289393         1.0915789018    0.0000        4
+    1        -1.2814009517       -17.4344850680    1.0000        1
+    2        -0.7094329951        -9.6524034453    1.0000        4
+    3        -0.7094329951        -9.6524034453    1.0000        4
+    4        -0.7094329951        -9.6524034453    1.0000        4
+    5        -0.0076016960        -0.1034271560    0.0000        1
+    6         0.0802289400         1.0915789119    0.0000        4
+    7         0.0802289400         1.0915789119    0.0000        4
+    8         0.0802289400         1.0915789119    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3049E-01   3.9817E-13
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =          -6.81939985 [Ry]
-   Hartree Energy                =          30.52915859 [Ry]
-   Integral_{Vxc*rho}            =          -8.68160111 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -6.42478212 [Ry]
-   Electron-Ion energy           =         -72.49739479 [Ry]
+   Eigenvalue Energy             =          -6.81939987 [Ry]
+   Hartree Energy                =          30.52915862 [Ry]
+   Integral_{Vxc*rho}            =          -8.68160112 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -6.42478213 [Ry]
+   Electron-Ion energy           =         -72.49739484 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
    Integral_{2 vtau*tau}         =           0.25478175 [Ry]
    (E(new)-E(old))/atom  =            -0.00000213 [eV]
@@ -790,71 +791,71 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660444 [Ry]
    Energy/atom  =           -44.07355214 [eV]
 
-  0- 15    SRE of pot. & charge weighted pot =   0.1066528671   0.0009135559
+  0- 15    SRE of pot. & charge weighted pot =   0.1066520751   0.0009135475
 
  SCF iter #  16
 
- Diagonalization time [sec] :       0.13,      tdiag_sum =        2.63
- Iteration time [sec]       :       0.16
+ Diagonalization time [sec] :       0.11,      tdiag_sum =        2.54
+ Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3583 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2816970459       -17.4385136670    1.0000        1
-    2        -0.7096827264        -9.6558012387    1.0000        4
-    3        -0.7096827264        -9.6558012387    1.0000        4
-    4        -0.7096827264        -9.6558012387    1.0000        4
-    5        -0.0075604280        -0.1028656709    0.0000        1
-    6         0.0802719064         1.0921635038    0.0000        4
-    7         0.0802719064         1.0921635038    0.0000        4
-    8         0.0802719064         1.0921635038    0.0000        4
+    1        -1.2816970429       -17.4385136259    1.0000        1
+    2        -0.7096827238        -9.6558012038    1.0000        4
+    3        -0.7096827238        -9.6558012038    1.0000        4
+    4        -0.7096827238        -9.6558012038    1.0000        4
+    5        -0.0075604280        -0.1028656717    0.0000        1
+    6         0.0802719062         1.0921635013    0.0000        4
+    7         0.0802719062         1.0921635013    0.0000        4
+    8         0.0802719062         1.0921635013    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3051E-01   4.6241E-13
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =          -6.82149045 [Ry]
-   Hartree Energy                =          30.53126193 [Ry]
+   Eigenvalue Energy             =          -6.82149043 [Ry]
+   Hartree Energy                =          30.53126191 [Ry]
    Integral_{Vxc*rho}            =          -8.68206236 [Ry]
    Exc = Integral{eps_xc*rho}    =          -6.42512168 [Ry]
-   Electron-Ion energy           =         -72.50065777 [Ry]
+   Electron-Ion energy           =         -72.50065774 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
-   Integral_{2 vtau*tau}         =           0.25483859 [Ry]
+   Integral_{2 vtau*tau}         =           0.25483858 [Ry]
    (E(new)-E(old))/atom  =            -0.00000143 [eV]
 
    Total Energy =           -16.19660497 [Ry]
    Energy/atom  =           -44.07355357 [eV]
 
-  0- 16    SRE of pot. & charge weighted pot =   0.0763659314   0.0002948020
+  0- 16    SRE of pot. & charge weighted pot =   0.0763658311   0.0002948077
 
  SCF iter #  17
 
- Diagonalization time [sec] :       0.16,      tdiag_sum =        2.79
- Iteration time [sec]       :       0.20
+ Diagonalization time [sec] :       0.11,      tdiag_sum =        2.65
+ Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3585 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2820888588       -17.4438445948    1.0000        1
-    2        -0.7100134943        -9.6603016011    1.0000        4
-    3        -0.7100134943        -9.6603016011    1.0000        4
-    4        -0.7100134943        -9.6603016011    1.0000        4
-    5        -0.0074659009        -0.1015795550    0.0000        1
-    6         0.0803429572         1.0931302076    0.0000        4
-    7         0.0803429572         1.0931302076    0.0000        4
-    8         0.0803429572         1.0931302076    0.0000        4
+    1        -1.2820888509       -17.4438444870    1.0000        1
+    2        -0.7100134877        -9.6603015107    1.0000        4
+    3        -0.7100134877        -9.6603015107    1.0000        4
+    4        -0.7100134877        -9.6603015107    1.0000        4
+    5        -0.0074659030        -0.1015795833    0.0000        1
+    6         0.0803429558         1.0931301880    0.0000        4
+    7         0.0803429558         1.0931301880    0.0000        4
+    8         0.0803429558         1.0931301880    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3052E-01   5.1217E-13
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =          -6.82425868 [Ry]
-   Hartree Energy                =          30.53444824 [Ry]
-   Integral_{Vxc*rho}            =          -8.68276553 [Ry]
-   Exc = Integral{eps_xc*rho}    =          -6.42564451 [Ry]
-   Electron-Ion energy           =         -72.50560232 [Ry]
+   Eigenvalue Energy             =          -6.82425863 [Ry]
+   Hartree Energy                =          30.53444817 [Ry]
+   Integral_{Vxc*rho}            =          -8.68276552 [Ry]
+   Exc = Integral{eps_xc*rho}    =          -6.42564450 [Ry]
+   Electron-Ion energy           =         -72.50560222 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
    Integral_{2 vtau*tau}         =           0.25490300 [Ry]
    (E(new)-E(old))/atom  =             0.00000014 [eV]
@@ -862,67 +863,67 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660492 [Ry]
    Energy/atom  =           -44.07355344 [eV]
 
-  0- 17    SRE of pot. & charge weighted pot =   0.0383351631   0.0006302872
+  0- 17    SRE of pot. & charge weighted pot =   0.0383338754   0.0006302687
 
  SCF iter #  18
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        2.89
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        2.75
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3583 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2816651114       -17.4380791729    1.0000        1
-    2        -0.7096526513        -9.6553920424    1.0000        4
-    3        -0.7096526513        -9.6553920424    1.0000        4
-    4        -0.7096526513        -9.6553920424    1.0000        4
-    5        -0.0075261178        -0.1023988533    0.0000        1
-    6         0.0802828137         1.0923119061    0.0000        4
-    7         0.0802828137         1.0923119061    0.0000        4
-    8         0.0802828137         1.0923119061    0.0000        4
+    1        -1.2816651110       -17.4380791677    1.0000        1
+    2        -0.7096526510        -9.6553920387    1.0000        4
+    3        -0.7096526510        -9.6553920387    1.0000        4
+    4        -0.7096526510        -9.6553920387    1.0000        4
+    5        -0.0075261180        -0.1023988569    0.0000        1
+    6         0.0802828134         1.0923119027    0.0000        4
+    7         0.0802828134         1.0923119027    0.0000        4
+    8         0.0802828134         1.0923119027    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3050E-01   5.2177E-13
 
  Hartree potential time [sec]:       0.01
 
    Eigenvalue Energy             =          -6.82124613 [Ry]
-   Hartree Energy                =          30.53129617 [Ry]
+   Hartree Energy                =          30.53129616 [Ry]
    Integral_{Vxc*rho}            =          -8.68201759 [Ry]
    Exc = Integral{eps_xc*rho}    =          -6.42509335 [Ry]
-   Electron-Ion energy           =         -72.50076835 [Ry]
+   Electron-Ion energy           =         -72.50076833 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
-   Integral_{2 vtau*tau}         =           0.25478821 [Ry]
+   Integral_{2 vtau*tau}         =           0.25478820 [Ry]
    (E(new)-E(old))/atom  =            -0.00000044 [eV]
 
    Total Energy =           -16.19660508 [Ry]
    Energy/atom  =           -44.07355387 [eV]
 
-  0- 18    SRE of pot. & charge weighted pot =   0.0108574556   0.0003015905
+  0- 18    SRE of pot. & charge weighted pot =   0.0108574718   0.0003015927
 
  SCF iter #  19
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        3.00
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        2.86
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3584 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2817942071       -17.4398356230    1.0000        1
-    2        -0.7097624846        -9.6568864127    1.0000        4
-    3        -0.7097624846        -9.6568864127    1.0000        4
-    4        -0.7097624846        -9.6568864127    1.0000        4
-    5        -0.0075034033        -0.1020898045    0.0000        1
-    6         0.0803046290         1.0926087212    0.0000        4
-    7         0.0803046290         1.0926087212    0.0000        4
-    8         0.0803046290         1.0926087212    0.0000        4
+    1        -1.2817942080       -17.4398356348    1.0000        1
+    2        -0.7097624853        -9.6568864228    1.0000        4
+    3        -0.7097624853        -9.6568864228    1.0000        4
+    4        -0.7097624853        -9.6568864228    1.0000        4
+    5        -0.0075034032        -0.1020898036    0.0000        1
+    6         0.0803046291         1.0926087226    0.0000        4
+    7         0.0803046291         1.0926087226    0.0000        4
+    8         0.0803046291         1.0926087226    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3052E-01   5.4682E-13
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =          -6.82216332 [Ry]
+   Eigenvalue Energy             =          -6.82216333 [Ry]
    Hartree Energy                =          30.53213490 [Ry]
    Integral_{Vxc*rho}            =          -8.68221792 [Ry]
    Exc = Integral{eps_xc*rho}    =          -6.42523703 [Ry]
@@ -934,35 +935,35 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660513 [Ry]
    Energy/atom  =           -44.07355403 [eV]
 
-  0- 19    SRE of pot. & charge weighted pot =   0.0139947047   0.0000504289
+  0- 19    SRE of pot. & charge weighted pot =   0.0139947916   0.0000504273
 
  SCF iter #  20
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        3.10
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        2.96
  Iteration time [sec]       :       0.14
 
  Fermi level at    -0.3584 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2818004900       -17.4399211063    1.0000        1
-    2        -0.7097672786        -9.6569516393    1.0000        4
-    3        -0.7097672786        -9.6569516393    1.0000        4
-    4        -0.7097672786        -9.6569516393    1.0000        4
-    5        -0.0075014788        -0.1020636200    0.0000        1
-    6         0.0803075590         1.0926485868    0.0000        4
-    7         0.0803075590         1.0926485868    0.0000        4
-    8         0.0803075590         1.0926485868    0.0000        4
+    1        -1.2818004907       -17.4399211158    1.0000        1
+    2        -0.7097672792        -9.6569516477    1.0000        4
+    3        -0.7097672792        -9.6569516477    1.0000        4
+    4        -0.7097672792        -9.6569516477    1.0000        4
+    5        -0.0075014788        -0.1020636208    0.0000        1
+    6         0.0803075590         1.0926485866    0.0000        4
+    7         0.0803075590         1.0926485866    0.0000        4
+    8         0.0803075590         1.0926485866    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3052E-01   5.5807E-13
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =          -6.82220465 [Ry]
-   Hartree Energy                =          30.53216825 [Ry]
+   Eigenvalue Energy             =          -6.82220466 [Ry]
+   Hartree Energy                =          30.53216826 [Ry]
    Integral_{Vxc*rho}            =          -8.68221588 [Ry]
    Exc = Integral{eps_xc*rho}    =          -6.42523707 [Ry]
-   Electron-Ion energy           =         -72.50209988 [Ry]
+   Electron-Ion energy           =         -72.50209989 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
    Integral_{2 vtau*tau}         =           0.25482203 [Ry]
    (E(new)-E(old))/atom  =            -0.00000003 [eV]
@@ -970,32 +971,32 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660514 [Ry]
    Energy/atom  =           -44.07355405 [eV]
 
-  0- 20    SRE of pot. & charge weighted pot =   0.0128690677   0.0000359721
+  0- 20    SRE of pot. & charge weighted pot =   0.0128691714   0.0000359710
 
  SCF iter #  21
 
- Diagonalization time [sec] :       0.09,      tdiag_sum =        3.19
- Iteration time [sec]       :       0.12
+ Diagonalization time [sec] :       0.09,      tdiag_sum =        3.05
+ Iteration time [sec]       :       0.13
 
  Fermi level at    -0.3584 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2818021193       -17.4399432752    1.0000        1
-    2        -0.7097686020        -9.6569696448    1.0000        4
-    3        -0.7097686020        -9.6569696448    1.0000        4
-    4        -0.7097686020        -9.6569696448    1.0000        4
-    5        -0.0075020761        -0.1020717467    0.0000        1
-    6         0.0803080634         1.0926554491    0.0000        4
-    7         0.0803080634         1.0926554491    0.0000        4
-    8         0.0803080634         1.0926554491    0.0000        4
+    1        -1.2818021200       -17.4399432847    1.0000        1
+    2        -0.7097686026        -9.6569696533    1.0000        4
+    3        -0.7097686026        -9.6569696533    1.0000        4
+    4        -0.7097686026        -9.6569696533    1.0000        4
+    5        -0.0075020760        -0.1020717459    0.0000        1
+    6         0.0803080635         1.0926554500    0.0000        4
+    7         0.0803080635         1.0926554500    0.0000        4
+    8         0.0803080635         1.0926554500    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3053E-01   5.6565E-13
 
  Hartree potential time [sec]:       0.01
 
-   Eigenvalue Energy             =          -6.82221585 [Ry]
-   Hartree Energy                =          30.53217205 [Ry]
+   Eigenvalue Energy             =          -6.82221586 [Ry]
+   Hartree Energy                =          30.53217206 [Ry]
    Integral_{Vxc*rho}            =          -8.68221798 [Ry]
    Exc = Integral{eps_xc*rho}    =          -6.42523705 [Ry]
    Electron-Ion energy           =         -72.50211669 [Ry]
@@ -1006,25 +1007,25 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660515 [Ry]
    Energy/atom  =           -44.07355407 [eV]
 
-  0- 21    SRE of pot. & charge weighted pot =   0.0118637167   0.0000480395
+  0- 21    SRE of pot. & charge weighted pot =   0.0118639567   0.0000480380
 
  SCF iter #  22
 
- Diagonalization time [sec] :       0.09,      tdiag_sum =        3.28
+ Diagonalization time [sec] :       0.09,      tdiag_sum =        3.14
  Iteration time [sec]       :       0.12
 
  Fermi level at    -0.3584 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2818071564       -17.4400118086    1.0000        1
-    2        -0.7097728826        -9.6570278863    1.0000        4
-    3        -0.7097728826        -9.6570278863    1.0000        4
-    4        -0.7097728826        -9.6570278863    1.0000        4
-    5        -0.0075029126        -0.1020831276    0.0000        1
-    6         0.0803096152         1.0926765624    0.0000        4
-    7         0.0803096152         1.0926765624    0.0000        4
-    8         0.0803096152         1.0926765624    0.0000        4
+    1        -1.2818071568       -17.4400118138    1.0000        1
+    2        -0.7097728830        -9.6570278909    1.0000        4
+    3        -0.7097728830        -9.6570278909    1.0000        4
+    4        -0.7097728830        -9.6570278909    1.0000        4
+    5        -0.0075029125        -0.1020831268    0.0000        1
+    6         0.0803096153         1.0926765634    0.0000        4
+    7         0.0803096153         1.0926765634    0.0000        4
+    8         0.0803096153         1.0926765634    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3053E-01   5.7001E-13
 
@@ -1042,25 +1043,25 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660515 [Ry]
    Energy/atom  =           -44.07355408 [eV]
 
-  0- 22    SRE of pot. & charge weighted pot =   0.0082048288   0.0000415547
+  0- 22    SRE of pot. & charge weighted pot =   0.0082049954   0.0000415537
 
  SCF iter #  23
 
- Diagonalization time [sec] :       0.08,      tdiag_sum =        3.36
+ Diagonalization time [sec] :       0.08,      tdiag_sum =        3.22
  Iteration time [sec]       :       0.12
 
  Fermi level at    -0.3584 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2818156415       -17.4401272552    1.0000        1
-    2        -0.7097800707        -9.6571256865    1.0000        4
-    3        -0.7097800707        -9.6571256865    1.0000        4
-    4        -0.7097800707        -9.6571256865    1.0000        4
-    5        -0.0075031259        -0.1020860304    0.0000        1
-    6         0.0803136937         1.0927320538    0.0000        4
-    7         0.0803136937         1.0927320538    0.0000        4
-    8         0.0803136937         1.0927320538    0.0000        4
+    1        -1.2818156412       -17.4401272514    1.0000        1
+    2        -0.7097800705        -9.6571256834    1.0000        4
+    3        -0.7097800705        -9.6571256834    1.0000        4
+    4        -0.7097800705        -9.6571256834    1.0000        4
+    5        -0.0075031259        -0.1020860301    0.0000        1
+    6         0.0803136937         1.0927320536    0.0000        4
+    7         0.0803136937         1.0927320536    0.0000        4
+    8         0.0803136937         1.0927320536    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3053E-01   5.7346E-13
 
@@ -1078,25 +1079,25 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660515 [Ry]
    Energy/atom  =           -44.07355408 [eV]
 
-  0- 23    SRE of pot. & charge weighted pot =   0.0007423083   0.0000127699
+  0- 23    SRE of pot. & charge weighted pot =   0.0007424209   0.0000127699
 
  SCF iter #  24
 
- Diagonalization time [sec] :       0.08,      tdiag_sum =        3.44
+ Diagonalization time [sec] :       0.08,      tdiag_sum =        3.30
  Iteration time [sec]       :       0.11
 
  Fermi level at    -0.3584 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2818147361       -17.4401149365    1.0000        1
-    2        -0.7097792993        -9.6571151910    1.0000        4
-    3        -0.7097792993        -9.6571151910    1.0000        4
-    4        -0.7097792993        -9.6571151910    1.0000        4
-    5        -0.0075029158        -0.1020831721    0.0000        1
-    6         0.0803144976         1.0927429911    0.0000        4
-    7         0.0803144976         1.0927429911    0.0000        4
-    8         0.0803144976         1.0927429911    0.0000        4
+    1        -1.2818147361       -17.4401149369    1.0000        1
+    2        -0.7097792994        -9.6571151915    1.0000        4
+    3        -0.7097792994        -9.6571151915    1.0000        4
+    4        -0.7097792994        -9.6571151915    1.0000        4
+    5        -0.0075029158        -0.1020831722    0.0000        1
+    6         0.0803144976         1.0927429919    0.0000        4
+    7         0.0803144976         1.0927429919    0.0000        4
+    8         0.0803144976         1.0927429919    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3053E-01   5.7536E-13
 
@@ -1114,11 +1115,11 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660515 [Ry]
    Energy/atom  =           -44.07355408 [eV]
 
-  0- 24    SRE of pot. & charge weighted pot =   0.0002358791   0.0000057518
+  0- 24    SRE of pot. & charge weighted pot =   0.0002359287   0.0000057514
 
  SCF iter #  25
 
- Diagonalization time [sec] :       0.08,      tdiag_sum =        3.52
+ Diagonalization time [sec] :       0.08,      tdiag_sum =        3.38
  Iteration time [sec]       :       0.11
 
  Fermi level at    -0.3584 [Ry]
@@ -1129,10 +1130,10 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
     2        -0.7097787032        -9.6571070803    1.0000        4
     3        -0.7097787032        -9.6571070803    1.0000        4
     4        -0.7097787032        -9.6571070803    1.0000        4
-    5        -0.0075027693        -0.1020811779    0.0000        1
-    6         0.0803150051         1.0927498970    0.0000        4
-    7         0.0803150051         1.0927498970    0.0000        4
-    8         0.0803150051         1.0927498970    0.0000        4
+    5        -0.0075027693        -0.1020811784    0.0000        1
+    6         0.0803150051         1.0927498969    0.0000        4
+    7         0.0803150051         1.0927498969    0.0000        4
+    8         0.0803150051         1.0927498969    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3053E-01   5.7685E-13
 
@@ -1150,25 +1151,25 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660515 [Ry]
    Energy/atom  =           -44.07355408 [eV]
 
-  0- 25    SRE of pot. & charge weighted pot =   0.0005134685   0.0000024774
+  0- 25    SRE of pot. & charge weighted pot =   0.0005134784   0.0000024773
 
  SCF iter #  26
 
- Diagonalization time [sec] :       0.08,      tdiag_sum =        3.59
- Iteration time [sec]       :       0.11
+ Diagonalization time [sec] :       0.08,      tdiag_sum =        3.46
+ Iteration time [sec]       :       0.12
 
  Fermi level at    -0.3584 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2818141511       -17.4401069774    1.0000        1
+    1        -1.2818141511       -17.4401069773    1.0000        1
     2        -0.7097788620        -9.6571092409    1.0000        4
     3        -0.7097788620        -9.6571092409    1.0000        4
     4        -0.7097788620        -9.6571092409    1.0000        4
-    5        -0.0075028660        -0.1020824939    0.0000        1
-    6         0.0803151649         1.0927520712    0.0000        4
-    7         0.0803151649         1.0927520712    0.0000        4
-    8         0.0803151649         1.0927520712    0.0000        4
+    5        -0.0075028660        -0.1020824944    0.0000        1
+    6         0.0803151649         1.0927520710    0.0000        4
+    7         0.0803151649         1.0927520710    0.0000        4
+    8         0.0803151649         1.0927520710    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3053E-01   5.7833E-13
 
@@ -1176,7 +1177,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
    Eigenvalue Energy             =          -6.82230147 [Ry]
    Hartree Energy                =          30.53220235 [Ry]
-   Integral_{Vxc*rho}            =          -8.68222163 [Ry]
+   Integral_{Vxc*rho}            =          -8.68222162 [Ry]
    Exc = Integral{eps_xc*rho}    =          -6.42523913 [Ry]
    Electron-Ion energy           =         -72.50216277 [Ry]
    Ion-Ion Energy                =          19.15576191 [Ry]
@@ -1186,22 +1187,22 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660515 [Ry]
    Energy/atom  =           -44.07355408 [eV]
 
-  0- 26    SRE of pot. & charge weighted pot =   0.0006384690   0.0000015370
+  0- 26    SRE of pot. & charge weighted pot =   0.0006384722   0.0000015370
 
  SCF iter #  27
 
- Diagonalization time [sec] :       0.08,      tdiag_sum =        3.67
- Iteration time [sec]       :       0.11
+ Diagonalization time [sec] :       0.16,      tdiag_sum =        3.61
+ Iteration time [sec]       :       0.19
 
  Fermi level at    -0.3584 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
     1        -1.2818144224       -17.4401106686    1.0000        1
-    2        -0.7097791364        -9.6571129744    1.0000        4
-    3        -0.7097791364        -9.6571129744    1.0000        4
-    4        -0.7097791364        -9.6571129744    1.0000        4
-    5        -0.0075030942        -0.1020855985    0.0000        1
+    2        -0.7097791364        -9.6571129745    1.0000        4
+    3        -0.7097791364        -9.6571129745    1.0000        4
+    4        -0.7097791364        -9.6571129745    1.0000        4
+    5        -0.0075030942        -0.1020855988    0.0000        1
     6         0.0803148701         1.0927480592    0.0000        4
     7         0.0803148701         1.0927480592    0.0000        4
     8         0.0803148701         1.0927480592    0.0000        4
@@ -1222,25 +1223,25 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660515 [Ry]
    Energy/atom  =           -44.07355408 [eV]
 
-  0- 27    SRE of pot. & charge weighted pot =   0.0001780704   0.0000015184
+  0- 27    SRE of pot. & charge weighted pot =   0.0001780644   0.0000015183
 
  SCF iter #  28
 
- Diagonalization time [sec] :       0.08,      tdiag_sum =        3.75
- Iteration time [sec]       :       0.11
+ Diagonalization time [sec] :       0.20,      tdiag_sum =        3.81
+ Iteration time [sec]       :       0.24
 
  Fermi level at    -0.3584 [Ry]
 
    State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
-    1        -1.2818148233       -17.4401161235    1.0000        1
-    2        -0.7097795366        -9.6571184194    1.0000        4
-    3        -0.7097795366        -9.6571184194    1.0000        4
-    4        -0.7097795366        -9.6571184194    1.0000        4
-    5        -0.0075031500        -0.1020863586    0.0000        1
-    6         0.0803149277         1.0927488433    0.0000        4
-    7         0.0803149277         1.0927488433    0.0000        4
-    8         0.0803149277         1.0927488433    0.0000        4
+    1        -1.2818148233       -17.4401161232    1.0000        1
+    2        -0.7097795366        -9.6571184193    1.0000        4
+    3        -0.7097795366        -9.6571184193    1.0000        4
+    4        -0.7097795366        -9.6571184193    1.0000        4
+    5        -0.0075031501        -0.1020863590    0.0000        1
+    6         0.0803149277         1.0927488432    0.0000        4
+    7         0.0803149277         1.0927488432    0.0000        4
+    8         0.0803149277         1.0927488432    0.0000        4
 
  Max and min values of charge density [e/bohr^3]:   3.3053E-01   5.8071E-13
 
@@ -1258,19 +1259,19 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
    Total Energy =           -16.19660515 [Ry]
    Energy/atom  =           -44.07355408 [eV]
 
-  0- 28    SRE of pot. & charge weighted pot =   0.0000840847   0.0000003013
+  0- 28    SRE of pot. & charge weighted pot =   0.0000840907   0.0000003014
 
 Self-consistency convergence achieved.
 
-Time for self-consistent field [sec] :       6.77,    tdiag_sum =        3.75
+Time for self-consistent field [sec] :       6.04,    tdiag_sum =        3.81
 Time spent on Hartree potential [sec] :        0.34
 
  Tot. charge (user input) [e] =   0.00000000
  Tot. charge (computed) [e] =   0.00000000
  Dipole components [Debye]:
  x-component =   0.00000000
- y-component =   0.00000000
- z-component =   0.00000000
+ y-component =  -0.00000000
+ z-component =  -0.00000000
 
  Density at the sphere: the sphere adds an estimated 5.5E-07 Ry to the total energy (decay constant 0.85 /bohr: a factor 10 per 0.72 ang)
    Wall share of Domain_Energy_Tolerance (5.0E-04 Ry): within it.
@@ -1281,24 +1282,24 @@ Time spent on Hartree potential [sec] :        0.34
 
  Initial Hamiltonian component timings [sec]
  --------------------------------------------------
- Finite-difference (-nabla^2) :     0.012879
- V_ion diagonal/local         :     0.006190
- V_ion nonlocal projectors    :     0.023813
- Initial V_xc (LIBXC:MGGA_X_TPSS+MGGA_C_TPSS)             :     0.719912
- Component subtotal             :     0.762794
+ Finite-difference (-nabla^2) :     0.022041
+ V_ion diagonal/local         :     0.005055
+ V_ion nonlocal projectors    :     0.017969
+ Initial V_xc (LIBXC:MGGA_X_TPSS+MGGA_C_TPSS)             :     0.728979
+ Component subtotal             :     0.774044
  --------------------------------------------------
 
  SCF timing analysis [sec]
  --------------------------------------------------
- Initial Hartree potential      :     0.055097
- Initial exchange-correlation   :     0.719912
- Hamiltonian binding subtotal  :     0.091944
- Diagonalization subtotal       :     3.746195
- Occupation/density subtotal   :     0.330441
- Hartree potential subtotal     :     0.342525
- Exchange-correlation subtotal  :     0.126231
- Mixing/energy subtotal         :     0.133611
- SCF wall time                   :     6.438952
+ Initial Hartree potential      :     0.015118
+ Initial exchange-correlation   :     0.728979
+ Hamiltonian binding subtotal  :     0.088836
+ Diagonalization subtotal       :     3.812436
+ Occupation/density subtotal   :     0.343106
+ Hartree potential subtotal     :     0.340883
+ Exchange-correlation subtotal  :     0.134761
+ Mixing/energy subtotal         :     0.140976
+ SCF wall time                   :     5.636056
  --------------------------------------------------
 
 Forces and MPI statistics
@@ -1314,28 +1315,28 @@ are not calculated by this Python single-point implementation.
  Total H application time [sec] =     0.000000
  Average H application [sec] =     0.000000
  Local-potential updates =           28
- Local update time [sec] =     0.002026
+ Local update time [sec] =     0.002007
  Per-H device timing = disabled (would synchronize every recurrence)
  GPU initial-eigensolver calls =            4
- GPU initial-eigensolver synchronized time [sec] =     1.025985
+ GPU initial-eigensolver synchronized time [sec] =     0.958076
  GPU SUBSPACE calls =          108
- GPU SUBSPACE synchronized time [sec] =     2.650804
+ GPU SUBSPACE synchronized time [sec] =     2.786543
  GPU representation scheduler batches =           28
- GPU representation scheduler wall time [sec] =     3.687797
+ GPU representation scheduler wall time [sec] =     3.755882
  Final active states by representation = 7 6 6 7
- Requested-eigenpair download [sec] =     0.004938
+ Requested-eigenpair download [sec] =     0.005017
  GPU density builds =           56
- GPU density build/download [sec] =     0.015735
- Final wavefunction download [sec] =     0.314460
+ GPU density build/download [sec] =     0.016034
+ Final wavefunction download [sec] =     0.381464
  Accelerated Hartree solves =           29
- Accelerated Hartree total [sec] =     0.396988
- Hartree boundary/RHS [sec] =     0.062021
- Hartree linear solve [sec] =     0.331572
+ Accelerated Hartree total [sec] =     0.355452
+ Hartree boundary/RHS [sec] =     0.022575
+ Hartree linear solve [sec] =     0.329482
  Host-to-device time [sec] =     0.000000
- Device kernel time [sec] =     3.676790
- Device-to-host time [sec] =     0.004938
- Pre-SCF setup/reporting wall time [sec] :   10.301721
- Post-SCF finalization/reporting [sec] :    0.060326
- Total accelerated Python wall time [sec] :       17.16
+ Device kernel time [sec] =     3.744620
+ Device-to-host time [sec] =     0.005017
+ Pre-SCF setup/reporting wall time [sec] :   10.152511
+ Post-SCF finalization/reporting [sec] :    0.034553
+ Total accelerated Python wall time [sec] :       16.22
  parsec.dat: examples/0d_meta_gga/CH4/tpss/parsec.dat (potential and density of 1 spin channel(s) on 1788656 points, 4 wavefunction(s))
 Text log: examples/0d_meta_gga/CH4/tpss/parsec.out

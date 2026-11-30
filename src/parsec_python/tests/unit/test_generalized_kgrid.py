@@ -354,15 +354,112 @@ class ParserTests(unittest.TestCase):
                 self.assertTrue(any("Kpoint_Method generalized" in note for note in translation.warnings))
                 self.assertLess(len(problem.kpoints), 64)
 
-    def test_forces_take_the_whole_grid(self) -> None:
-        translation = self._parse(
-            "Kpoint_Method: generalized\nKpoint_Min_Distance: 29 bohr", "Use_Fortran_Routines: .false.\nSkip_Force: .false."
-        )
+    def test_forces_take_the_whole_grid_under_off(self) -> None:
+        import os
+        from unittest import mock
+
+        with mock.patch.dict(os.environ, {"PARSEC_GENERALIZED_FORCE_WEDGE": "off"}):
+            translation = self._parse(
+                "Kpoint_Method: generalized\nKpoint_Min_Distance: 29 bohr",
+                "Use_Fortran_Routines: .false.\nSkip_Force: .false.",
+            )
         problem = translation.problem
         self.assertIsNone(problem.space_group)
+        self.assertFalse(problem.kpoint_wedge_list)
         weights = np.asarray(problem.kpoint_weights)
         np.testing.assert_allclose(weights, weights[0])
         self.assertEqual(len(weights) * 1, len(problem.kpoints))
+
+    def test_forces_take_the_wedge_on_both_routines(self) -> None:
+        from parsec_python.Forces.periodic import reduced_kpoint_operations
+        from parsec_python.Grid.kpoints import kpoint_sampling
+
+        request = "Kpoint_Method: generalized\nKpoint_Min_Distance: 29 bohr"
+        for routines in (".false.", ".true."):
+            with self.subTest(routines=routines):
+                # (the perfect crystal: its forces vanish by symmetry, the route is that of every structure)
+                translation = self._parse(request, f"Use_Fortran_Routines: {routines}\nSkip_Force: .false.")
+                problem = translation.problem
+                self.assertTrue(problem.kpoint_wedge_list)
+                self.assertTrue(problem.scf.symmetrize_density)
+                self.assertIsNotNone(problem.space_group)
+                k_points, weights = kpoint_sampling(problem)
+                self.assertAlmostEqual(float(np.sum(weights)), 1.0, places=12)
+                self.assertLess(len(problem.kpoints), 64)
+                note = next(text for text in translation.warnings if "Kpoint_Method generalized" in text)
+                self.assertIn("forces of the points are completed and averaged", note)
+                # the forces of the points are completed over the group even where their weights are equal
+                system = type("System", (), {"input": problem, "atoms": problem.atoms})()
+                equal = type("Result", (), {"k_points": k_points, "k_weights": np.full(len(k_points), 1.0 / len(k_points))})()
+                self.assertIsNotNone(reduced_kpoint_operations(system, equal))
+
+    def test_forces_keep_the_grid_of_before(self) -> None:
+        import os
+        import re
+        from unittest import mock
+
+        from parsec_python.Input.parsec_input import parse_parsec_input
+
+        # the atom at (1/4, 1/4, 1/4) moved along (1, 1, 1): C3v and its forces
+        path = self.directory / "moved.in"
+        pins = {}
+        for routines in (".false.", ".true."):
+            text = _SI_INPUT.format(
+                kpoints="Kpoint_Method: generalized\nKpoint_Min_Distance: 29 bohr",
+                extra=f"Use_Fortran_Routines: {routines}\nSkip_Force: .false.",
+            ).replace("2.565 2.565 2.565", "2.605 2.605 2.605")
+            path.write_text(text, encoding="utf-8")
+            for value in ("auto", "off"):
+                with mock.patch.dict(os.environ, {"PARSEC_GENERALIZED_FORCE_WEDGE": value}):
+                    translation = parse_parsec_input(path)
+                note = next(w for w in translation.warnings if "Kpoint_Method generalized" in w)
+                pins[routines, value] = (
+                    re.search(r"begin Kpoint_Superlattice / (.*?) / end Kpoint_Superlattice, "
+                              r"begin Kpoint_Superlattice_Shift / (.*?) / end", note).groups(),
+                    len(translation.problem.kpoints),
+                    translation.problem.kpoint_wedge_list,
+                )
+            # the grid the forces took before, reduced by the group: the same grid, fewer points solved (on the
+            # Fortran-derived routines the move gives a fractional translation no grid spacing takes: the average is
+            # refused and the whole grid runs on both values)
+            self.assertEqual(pins[routines, "auto"][0], pins[routines, "off"][0], routines)
+            if routines == ".false.":
+                self.assertTrue(pins[routines, "auto"][2])
+                self.assertLess(pins[routines, "auto"][1], pins[routines, "off"][1])
+            else:
+                self.assertEqual(pins[routines, "auto"][1:], pins[routines, "off"][1:])
+
+    def test_forces_with_move_flags(self) -> None:
+        from parsec_python.Input.parsec_input import parse_parsec_input
+
+        text = _SI_INPUT.format(
+            kpoints="Kpoint_Method: generalized\nKpoint_Min_Distance: 29 bohr", extra="Minimization: bfgs\nMovement_Num: 2\n{extra}"
+        )
+        found = {}
+        for routines in (".false.", ".true."):
+            for flag in ("", "Move_Flag: 1\n"):
+                path = self.directory / "flags.in"
+                path.write_text(
+                    text.replace("{extra}", f"Use_Fortran_Routines: {routines}").replace(
+                        "Local_Component: p\n", "Local_Component: p\n" + flag
+                    ),
+                    encoding="utf-8",
+                )
+                found[routines, bool(flag)] = parse_parsec_input(path)
+        # the default routines: the operations that keep the fixed atom apart from the movable one (fewer)
+        default = found[".false.", True].problem
+        free = found[".false.", False].problem
+        self.assertTrue(default.kpoint_wedge_list)
+        self.assertTrue(free.kpoint_wedge_list)
+        self.assertIsNotNone(default.space_group)
+        self.assertLess(default.space_group.order, free.space_group.order)
+        self.assertGreaterEqual(len(default.kpoints), len(free.kpoints))
+        # the Fortran-derived routines: the group exchanges the two atoms, so the whole grid of equal weights
+        self.assertTrue(found[".true.", False].problem.kpoint_wedge_list)
+        fortran = found[".true.", True].problem
+        self.assertFalse(fortran.kpoint_wedge_list)
+        weights = np.asarray(fortran.kpoint_weights)
+        np.testing.assert_allclose(weights, weights[0])
 
     def test_refusals(self) -> None:
         from parsec_python.Input.parsec_input import ParsecInputError

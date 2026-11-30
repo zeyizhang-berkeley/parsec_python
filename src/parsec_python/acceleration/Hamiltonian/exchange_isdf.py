@@ -31,6 +31,21 @@ of the fits (:data:`PIVOT_TOLERANCE`): a tolerance below it ends at ``Exx_Max_It
 interpolation error, which falls fast with ``c`` (Hu, Lin, Yang, Table 1: Si216 HSE06 4.1e-5 Ha/atom at ``c = 10``,
 7.9e-7 at 20).
 
+Columns of the ACE (``PARSEC_FOCK_ISDF_ACE``).  ``auto`` (default): the right factor ``Q`` of the fit, the weights of
+the points and the ACE take the occupied states of each sector and its lowest empty ones only (:func:`ace_positions`,
+:func:`.exchange_device.compress_device_exchange`); the ACE of those columns applies the interpolated ``V_x`` to every
+occupied orbital as its build does, so ``<a|V_ACE|i> = <a|W_i>`` for every vector ``a`` and the occupied manifold and
+the energies do not need the columns above, whose levels see the Nystrom approximation of the operator.  Measured
+(A100, C185H124 PBE0 at ``c = 8``, 2026-11-28): with every column (the 43 empty states of ``States_Num`` 475) the
+outer loop took 9 iterations against 4 of the pair solves, its dexx negative from the third on and creeping to the
+tolerance; with ``States_Num`` 440 (8 empty states) 4 iterations and forces twice as close to the pair solves'
+(6.6e-5 against 1.3e-4 Ry/bohr); with the right factor cut alone and ``W`` of every column in the ACE, 6 or 7
+iterations and forces 1.5e-4 to 4.1e-4 Ry/bohr off (the symmetric part of ``M`` takes the unfitted ``W`` of the
+columns above).  The empty columns of the block, whose products the fixed points fit worst and whose span moves from
+one inner loop to the next with the convergence of the top of the block, drove the outer loop: with ``auto`` the same
+run takes 5 outer iterations, its forces 5.6e-5 Ry/bohr from the pair solves' (C87H76 at 8: 4 against 7; at 12 4
+against 5 for both).  ``all``: every column, as before.
+
 Rank.  ``N = 2 c n_occ`` points for a channel of ``n_occ`` occupied orbitals: ``c`` points per electron of a closed
 shell, the convention of the papers (``PARSEC_FOCK_ISDF=on`` takes :data:`DEFAULT_RANK`); a spin channel, whose pairs
 are as many as those of the unpolarized orbitals, takes as many.  A channel whose ``N`` is not below the pair solves
@@ -122,6 +137,41 @@ SLICE_SHARE = 0.5
 SLICE_BYTES = 4 * 1024**3
 #: Share of a device's memory a build leaves free beside its blocks, accumulators and work (CuPy's pool, cuBLAS).
 MEMORY_MARGIN = 0.05
+#: ``PARSEC_FOCK_ISDF_ACE=auto``: the empty states of each sector that the fit and the ACE take beside the occupied
+#: ones, this share of the sector's occupied states (rounded up), at least :data:`ACE_MINIMUM`.
+ACE_SHARE = 0.02
+ACE_MINIMUM = 1
+
+
+def ace_positions(orbitals) -> dict | None:
+    """The columns (local positions per sector index) of the ACE of the interpolated exchange of a channel, ``None``
+    for every column (``PARSEC_FOCK_ISDF_ACE=all``).
+
+    ``auto`` (the default): the occupied states of each sector and its lowest empty ones (in the order of the
+    channel's states), ``ceil(ACE_SHARE n_occ)`` of them and at least ``ACE_MINIMUM``.  The ACE built on these columns
+    alone applies ``V_x`` exactly to the occupied orbitals and so gives ``<a|V_ACE|i> = <a|W_i>`` for every vector
+    ``a``: the occupied manifold and the energy of the Fock loop do not need the columns above (the levels there see the
+    Nystrom approximation of the operator), whose products the interpolation fits worst and whose drift from one inner
+    loop to the next kept the outer loop going (module text)."""
+
+    from parsec_python.V_xc.exact_exchange import isdf_ace_setting
+
+    if isdf_ace_setting() == "all":
+        return None
+    partner = np.asarray(orbitals.partner_occupations(), dtype=np.float64)
+    threshold = exchange_occupation_threshold()
+    found = {}
+    for index, sector in enumerate(orbitals.sectors):
+        states = np.asarray(sector.states, dtype=np.int64)
+        if not states.size:
+            continue
+        occupied = partner[states] > threshold
+        empty = np.flatnonzero(~occupied)
+        empty = empty[np.argsort(states[empty], kind="stable")]
+        extra = max(ACE_MINIMUM, int(math.ceil(ACE_SHARE * int(np.count_nonzero(occupied)))))
+        chosen = np.concatenate([np.flatnonzero(occupied), empty[:extra]])
+        found[index] = np.sort(chosen).astype(np.int64)
+    return found
 
 
 def isdf_planned_bytes(*, full_size: int, rows: int | None, group_order: int, states: int, rank: float,
@@ -436,7 +486,8 @@ class FitBlocks:
     ``blocks[a]`` every column of source ``a`` (the sectors, then the coset images of weighted sectors; rows x
     columns, C order), ``occupied[a]`` the positions of its occupied columns and ``weights[a]`` their pair weights
     ``f``; the first ``targets`` sources are the sectors (``W`` is formed for them only); ``at_points[a]`` the rows of
-    the points of the fit at hand.
+    the points of the fit at hand.  ``right[b]`` (``None``: every column) the columns of block ``b`` that its right
+    factor ``Q`` takes (:func:`ace_positions`).
     """
 
     blocks: list
@@ -444,11 +495,24 @@ class FitBlocks:
     weights: list
     targets: int = 0
     at_points: list = field(default_factory=list)
+    right: list | None = None
 
     def left(self, xp, index: int):
         """``(f q_i(r_mu))^T``: the occupied columns of block ``index`` at the points, weighted (columns x points)."""
 
         return (self.at_points[index][:, self.occupied[index]] * self.weights[index][None, :]).T
+
+    def right_at_points(self, index: int):
+        """The columns of the right factor of block ``index`` at the points."""
+
+        values = self.at_points[index]
+        return values if self.right is None or self.right[index] is None else values[:, self.right[index]]
+
+    def right_rows(self, index: int, rows: slice):
+        """The columns of the right factor of block ``index`` on the rows ``rows``."""
+
+        values = self.blocks[index][rows]
+        return values if self.right is None or self.right[index] is None else values[:, self.right[index]]
 
 
 def fit_gram(xp, data: FitBlocks, pairs) -> Any:
@@ -466,7 +530,8 @@ def fit_gram(xp, data: FitBlocks, pairs) -> Any:
             continue
         q = None
         for b in right:
-            term = data.at_points[b] @ data.at_points[b].T
+            values = data.right_at_points(b)
+            term = values @ values.T
             q = term if q is None else q + term
         if q is None:
             continue
@@ -485,7 +550,7 @@ def _products(xp, data: FitBlocks, pairs, rows: slice):
             continue
         q = None
         for b in right:
-            term = data.blocks[b][rows] @ data.at_points[b].T
+            term = data.right_rows(b, rows) @ data.right_at_points(b).T
             q = term if q is None else q + term
         if q is None:
             continue
@@ -850,8 +915,12 @@ BOUND_FACTOR = 100.0
 EIGENVALUE_FLOOR = 1.0e-10
 
 
-def consistent_columns(cp, orbitals, applied) -> tuple[float, int]:
+def consistent_columns(cp, orbitals, applied, ace: dict | None = None) -> tuple[float, int]:
     """``W`` of every sector made consistent with an exchange operator for its ACE; ``(asymmetry, confined)``.
+
+    ``ace`` (:func:`ace_positions`; ``None``: every column) limits each sector to the columns of its ACE: its ``W`` is
+    cut to them once, here (nothing reads the others: the energy takes the occupied columns,
+    :func:`~parsec_python.acceleration.Hamiltonian.exchange_device.compress_device_exchange` the cut block as it is).
 
     The antisymmetric part ``X`` of ``Psi^T W`` is removed (``W <- W - Psi X``), so that ``M = -Psi^T W`` is
     symmetric and the ACE gives ``E_x`` back at its own orbitals.  For the exact operator ``V_x <= 0``,
@@ -872,6 +941,13 @@ def consistent_columns(cp, orbitals, applied) -> tuple[float, int]:
             continue
         with cp.cuda.Device(int(sector.device)):
             positions = np.arange(count, dtype=np.int64)
+            subset = None if ace is None else ace.get(index)
+            if subset is not None and subset.size < count:
+                if not subset.size:
+                    continue
+                positions = np.asarray(subset, dtype=np.int64)
+                # (the block of every column goes once its ACE columns are copied: one copy of them, no second)
+                applied[index] = cp.asfortranarray(applied[index][:, cp.asarray(positions)])
             target = applied[index]
             overlap = sector.products(cp, positions, target)
             skew = 0.5 * (overlap - overlap.T)
@@ -972,7 +1048,14 @@ class IsdfExchange:
                 continue
             values = block[rows]
             if index < data.targets:
-                every += (values * values) @ cp.ones(int(values.shape[1]), dtype=cp.float64)
+                # (the columns of the right factor, PARSEC_FOCK_ISDF_ACE: by a mask, not a copy of them on every row)
+                columns = None if data.right is None else data.right[index]
+                if columns is None:
+                    every += (values * values) @ cp.ones(int(values.shape[1]), dtype=cp.float64)
+                else:
+                    mask = cp.zeros(int(values.shape[1]), dtype=cp.float64)
+                    mask[columns] = 1.0
+                    every += (values * values) @ mask
             if len(positions):
                 chosen = values[:, positions]
                 occupied += (chosen * chosen) @ weights
@@ -1007,8 +1090,10 @@ class IsdfExchange:
             cp.cuda.Device(device).synchronize()
         home = devices[0]
         stage = perf_counter()
+        # the columns of the ACE and of the right factor of the fit (PARSEC_FOCK_ISDF_ACE; None: every column)
+        ace = ace_positions(orbitals)
         with cp.cuda.Device(home):
-            data = self._data(cp, layout, orbitals)
+            data = self._data(cp, layout, orbitals, ace)
         statistics.gather_seconds += perf_counter() - stage
         stage = perf_counter()
         with cp.cuda.Device(home):
@@ -1023,9 +1108,9 @@ class IsdfExchange:
         if callable(record):
             record("isdf")
         applied, timing = self._build(cp, layout, orbitals, solvers, devices, points, data, statistics)
-        _asymmetry, statistics.confined = consistent_columns(cp, orbitals, applied)
+        _asymmetry, statistics.confined = consistent_columns(cp, orbitals, applied, ace)
         energy = 0.0
-        for value in sector_exchange_energies(orbitals, applied).values():
+        for value in sector_exchange_energies(orbitals, applied, positions=ace).values():
             energy += value
         energy *= 0.5 * orbitals.spin_weight
         statistics.vectors = points.vectors
@@ -1041,19 +1126,21 @@ class IsdfExchange:
             poisson_seconds=float(max(timing.values(), default=0.0)),
             seconds=float(perf_counter() - started),
             isdf=points,
+            ace_positions=ace,
         )
 
     @staticmethod
-    def _data(cp, layout: Layout, orbitals) -> FitBlocks:
+    def _data(cp, layout: Layout, orbitals, ace: dict | None = None) -> FitBlocks:
         """The :class:`FitBlocks` of the channel on the current device, one block per group of the layout (the points
-        not yet)."""
+        not yet); ``ace`` (:func:`ace_positions`) the columns of the right factor of the sectors' blocks."""
 
         pair_weights = orbitals.pair_weights()
         partner = orbitals.partner_occupations()
         threshold = exchange_occupation_threshold()
-        blocks, occupied, weights = [], [], []
+        sectors = len(orbitals.sectors)
+        blocks, occupied, weights, right = [], [], [], []
         for members in layout.groups:
-            parts, positions, values = [], [], []
+            parts, positions, values, columns = [], [], [], []
             offset = 0
             for index in members:
                 source = orbitals.source(index)
@@ -1061,12 +1148,19 @@ class IsdfExchange:
                 kept = np.flatnonzero(partner[source.states] > threshold)
                 positions.append(kept + offset)
                 values.append(pair_weights[source.states[kept]])
-                offset += int(source.local.size)
+                count = int(source.local.size)
+                chosen = None if ace is None or index >= sectors else ace.get(int(index))
+                columns.append((np.arange(count, dtype=np.int64) if chosen is None else chosen) + offset)
+                offset += count
             blocks.append(parts[0] if len(parts) == 1 else cp.ascontiguousarray(cp.concatenate(parts, axis=1)))
             del parts
             occupied.append(cp.asarray(np.concatenate(positions).astype(np.int64)))
             weights.append(cp.asarray(np.concatenate(values), dtype=cp.float64))
-        return FitBlocks(blocks, occupied, weights, targets=int(layout.targets))
+            joined = np.concatenate(columns).astype(np.int64)
+            right.append(None if joined.size == offset else cp.asarray(joined))
+        return FitBlocks(
+            blocks, occupied, weights, targets=int(layout.targets), right=None if ace is None else right
+        )
 
     @staticmethod
     def _copy(cp, data: FitBlocks) -> FitBlocks:
@@ -1087,6 +1181,7 @@ class IsdfExchange:
             [moved(values) for values in data.occupied],
             [moved(values) for values in data.weights],
             targets=data.targets,
+            right=None if data.right is None else [None if values is None else moved(values) for values in data.right],
         )
 
     def _build(self, cp, layout: Layout, orbitals, solvers, devices, points: ChannelPoints, data: FitBlocks,
@@ -1322,9 +1417,12 @@ from .exchange_device import DeviceExchangeApplication  # noqa: E402  (the datac
 
 @dataclass
 class IsdfApplication(DeviceExchangeApplication):
-    """An application of the ISDF exchange: ``W`` of every column (``isdf``: the points of the channel)."""
+    """An application of the ISDF exchange: ``W`` of every column (``isdf``: the points of the channel;
+    ``ace_positions`` the columns its ACE takes per sector, :func:`ace_positions`, ``None`` for every column; the ``W``
+    of a sector with fewer is cut to those, in their order)."""
 
     isdf: Any = None
+    ace_positions: Any = None
 
     def completed(self, orbitals) -> "IsdfApplication":
         """The application of every column (consumed: its ``W`` goes to the result)."""
@@ -1341,6 +1439,7 @@ class IsdfApplication(DeviceExchangeApplication):
             poisson_seconds=self.poisson_seconds,
             seconds=self.seconds,
             isdf=self.isdf,
+            ace_positions=self.ace_positions,
         )
         self.applied = [None] * len(self.applied)
         return result

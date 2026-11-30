@@ -621,6 +621,34 @@ the Fortran-derived routines (`Use_Fortran_Routines: .true.`, the same cell with
 `examples/3d_meta_gga`, two k-points, h 0.3, `Forces.compute_forces`) the differences are 2.1e-3 (PBE) and 2.6e-3
 Ry/bohr (SCAN): the meta-GGA adds nothing to what those routines show for PBE.
 
+The table compares the printed forces, from which the net force is removed (`F_a - F_net/N`, item 4 of the periodic
+forces below); the force before the removal (`forces_total + forces_net/N` of the archive) is the derivative of the
+energy. A triclinic two-atom Si cell at the Gamma point (POTRE, `Grid_Spacing` 0.5 bohr, 14^3 points, a structure
+whose inversion maps the grid onto itself, atom 0 moved along x, SCF and eigensolver to 1e-11 Ry, 28 November 2026):
+the derivative of the energy with the orbitals frozen at a moved structure is the sum of the force terms to 1e-10, and
+the central differences of SCAN's energy miss the force of the symmetric structure by 3.4e-7, 1.3e-6, 5.3e-6 and
+2.1e-5 Ry/bohr at steps of 1.25e-4, 2.5e-4, 5e-4 and 1e-3 bohr, the `h^2` term of a force that is strongly curved
+there (the Richardson value of the two smallest steps 1e-9 Ry/bohr). The curvature is local to the symmetric
+structure: within about 1e-2 bohr of it the energy is concave along the move (`E''` -0.07 Ry/bohr^2 against +0.67 at
+0.1 bohr) and the net force reaches 5e-3 Ry/bohr at 0.01 bohr (PBE on the same grid 1e-5), so there the printed force
+and the slope of the energy for one moved atom part by up to 2.6e-3 Ry/bohr; 0.1 bohr from it the force is linear in
+the move, the slope misses it by 1.7e-9 Ry/bohr at a step of 5e-4 bohr (2.6e-11 after Richardson extrapolation) and
+the net force is 6e-3 Ry/bohr. A hypothesis, not shown: the self-consistent density answers the move most at the
+points where SCAN's `alpha` lies between 0.8 and 0.9, the steep part of its switching function, the grid sensitivity
+that rSCAN and r2SCAN remove (A. P. Bartók and J. R. Yates, J. Chem. Phys. 150, 161101 (2019); J. W. Furness et al.,
+J. Phys. Chem. Lett. 11, 8208 (2020)). r2SCAN (libxc) on the same grid misses the force of the symmetric structure by
+2.9e-10 and 5.7e-9 Ry/bohr at 2.5e-4 and 1e-3 bohr and converges in 24 SCF iterations at every step, libxc's SCAN gives
+the digits of the native one, and with SCAN the 16-atom 2x2x2 supercell of the same cell and grid and cubic Si8 at
+h 0.5 bohr meet the slope within 2e-7 and 5e-8 Ry/bohr (of `E - TS`).
+
+The moved structures of that cell take more SCF iterations with SCAN than the symmetric one (37 at 1e-11 Ry), and far
+more on the GPU than on the CPU at the same criterion: moved by +1e-3 and -1e-3 bohr, at 1e-6 Ry with
+`Diag_Tolerance` 1e-6, 28 and 35 iterations on the CPU and 123 and 226 on an A100; with `Diag_Tolerance` 1e-10 the
+CPU takes 28 and 38 and the A100 does not converge in 300 (SRE 1.3e-5 to 4e-5); at 2e-4 Ry both take 8 or 9; at
+1e-11 Ry the CPU takes 54 to 76 iterations, the A100 300 without converging at +-1e-3 bohr (61 and 63 at +-4e-3).
+The two routes agree at the first iteration (the SRE to 5e-8) and part from the first later eigensolve on (levels
+2.5e-8 to 3.6e-7 Ry apart in iteration 2). Why the loop of the device does not converge there is open.
+
 ## Periodic cells
 
 A periodic cell has forces, relaxation and molecular dynamics through the periodic backend
@@ -673,7 +701,16 @@ Forces (`Forces.compute_periodic_forces`; the Fortran routines are `forpbc.f90`,
    `F_a = 4 sum_k w_k sum_n f_nk sum_q s_q Re[conj(<beta_q|u_nk>) <grad beta_q|u_nk>]`. A k-point run keeps no eigenvectors,
    so `run_scf_kpoints(..., compute_forces=True)` accumulates the term from them at the end of the SCF loop
    (`result.nonlocal_forces`). The row-distributed MPI k-point solver does not support it; the MPI k-point pools do
-   (since 2026-11-17: each rank adds the terms of its columns, summed over the ranks).
+   (since 2026-11-17: each rank adds the terms of its columns, summed over the ranks). The Fortran-derived routines
+   (`Forces/periodic.py`) take the orbitals of every k-point from a one-process loop (`keep_wavefunctions`); under
+   `--mpi` (since 2026-11-28) their scalar and collinear spin k-point loops sum the same nonlocal term of the columns of
+   each rank in the last step instead (`compute_forces="fortran"`, `KPointNonlocalForceTerms`, both channels of a spin
+   loop; `Relaxation.fortran_periodic_backend`), so the forces, relaxations and dynamics of a spin-polarized bulk cell
+   with k-points, or at the Gamma point as its 1x1x1 run (`PARSEC_SPIN_IONIC_KPOINT`), run on the pools (refused under
+   `--mpi` before; those of a scalar bulk cell on these routines stopped after the SCF there). A wire or slab without
+   spin keeps no orbitals on the pools: its forces solve every k-point again from the returned potential
+   (`Forces/wire_slab.py`), so its relaxations and dynamics run under `--mpi` as its single points did (before they
+   stopped after the first SCF loop); with spin they stay refused under `--mpi`.
 4. The **net force is removed**, as Fortran does for a crystal, and no torque is reported; the force report prints
    `(Ewald forces included)` as Fortran's. The `(net) force` line is the sum over the atoms before the removal. Each term
    is the derivative of the energy on the grid, so that sum is the derivative of the energy under a rigid shift of all
@@ -708,7 +745,10 @@ Forces (`Forces.compute_periodic_forces`; the Fortran routines are `forpbc.f90`,
    whose operations all turn the stencil, such as a hexagonal cell with C3 alone, runs the whole mesh and averages its
    forces over them);
    `PARSEC_SCALAR_KPOINT_WEDGE=grid` takes every operation that maps the grid for the k-point sum too, as before, whose
-   wedge lies at the order of the discretization from the whole mesh (3.4e-5 Ry/bohr along c there). A relaxation
+   wedge lies at the order of the discretization from the whole mesh (3.4e-5 Ry/bohr along c there). The
+   Fortran-derived routines where the input did not request them (a shifted mesh) take the same wedge, shortest
+   images and force group for scalar and collinear-spin orbitals of an oblique cell (`PARSEC_FORTRAN_MESH_WEDGE=auto`;
+   `Use_Fortran_Routines: .true.` keeps PARSEC 1.5's wedge of every operation unless `all`). A relaxation
    whose `Move_Flag` fixes atoms that an operation exchanges with movable ones takes the wedge of the operations that
    map the fixed atoms onto fixed atoms and the grid's finite-difference operators onto themselves (on an oblique grid
    a subgroup: hcp Au2 4 of 12), which every structure keeps (`PARSEC_MOVE_FLAG_SPACE_GROUP=auto`, since 2026-11-21;

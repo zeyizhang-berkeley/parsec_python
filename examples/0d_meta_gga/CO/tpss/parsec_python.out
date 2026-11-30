@@ -4,7 +4,7 @@
   PARSEC-PYTHON - Modular real-space DFT program
   PARSEC-like report; Python real-space implementation
 
- starting run on 24-Nov-2026 03:48:41 -0800
+ starting run on 29-Nov-2026 03:25:53 -0800
  input file: examples/0d_meta_gga/CO/tpss/parsec.in
 
  =================================================================
@@ -65,6 +65,7 @@
  libxc 7.1.2 ($PARSEC_LIBXC_LIBRARY): S. Lehtola, C. Steigemann, M. J. T. Oliveira, and M. A. L. Marques,  SoftwareX 7, 1–5 (2018) doi:10.1016/j.softx.2017.11.002
  tau from the orbitals; the first iteration with PBE (vtau = 0)
  density gradient: density form (auto: the functional has a kink at tau = tau_W)
+ a functional of z = tau_W/tau: tau -> tau + tau_r exp(-tau/tau_r), tau_r = 0.003 tau_unif (PARSEC_META_GGA_TAU_REGULARIZATION)
 
  Other input data:
  -----------------
@@ -183,21 +184,21 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  Setup timings [sec]
  --------------------------------------------------
- Pseudopotential loading       :     0.023416
- Grid-domain construction      :     0.033739
- Finite-difference construction:     0.009172
- Local ionic potential setup   :     0.311524
- Nonlocal ionic projector setup:     0.024802
- Initial valence-density setup :     0.055933
- Core-density setup            :     0.000578
- Ion-ion energy setup           :     0.000100
- Hartree boundary estimate/tail :     0.060696
- Preparation wall time          :     0.210967
+ Pseudopotential loading       :     0.057424
+ Grid-domain construction      :     0.035184
+ Finite-difference construction:     0.012207
+ Local ionic potential setup   :     0.089489
+ Nonlocal ionic projector setup:     0.027575
+ Initial valence-density setup :     0.022426
+ Core-density setup            :     0.001349
+ Ion-ion energy setup           :     0.000105
+ Hartree boundary estimate/tail :     0.107905
+ Preparation wall time          :     0.329421
  --------------------------------------------------
 
  The symmetry block above lists PARSEC's Abelian subgroup; the orbitals use the weighted sectors that symmetry_detection names below.
 
- The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.368137, wait at its join [sec] = 0.000023.
+ The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.113377, wait at its join [sec] = 0.000028.
 
  The reference setup above describes the constructed full grid.  The GPU orbital solve is decomposed into the exact symmetry representations reported below.
 
@@ -221,7 +222,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
  hartree_symmetry = normalized Cartesian axis-reflection wedge
  native_openmp_max_threads = 16
  Detailed backend settings: set Output_Level: 2
- Backend initialization [sec] =     0.164807
+ Backend initialization [sec] =     0.074322
 
  Execution resources:
  --------------------
@@ -231,8 +232,8 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #   1
 
- Diagonalization time [sec] :       0.94,      tdiag_sum =        0.94
- Iteration time [sec]       :       1.06
+ Diagonalization time [sec] :       0.88,      tdiag_sum =        0.88
+ Iteration time [sec]       :       0.98
 
  Eigensolver residual max [Ry] :   6.5559e-04
 
@@ -269,7 +270,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.14,      tdiag_sum =        1.08
+ Diagonalization time [sec] :       0.14,      tdiag_sum =        1.03
  Iteration time [sec]       :       0.20
 
  Fermi level at    -0.4681 [Ry]
@@ -306,7 +307,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.14,      tdiag_sum =        1.22
+ Diagonalization time [sec] :       0.14,      tdiag_sum =        1.16
  Iteration time [sec]       :       0.19
 
  Fermi level at    -0.4238 [Ry]
@@ -343,8 +344,8 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.14,      tdiag_sum =        1.35
- Iteration time [sec]       :       0.20
+ Diagonalization time [sec] :       0.14,      tdiag_sum =        1.30
+ Iteration time [sec]       :       0.21
 
  Fermi level at    -0.3992 [Ry]
 
@@ -380,7 +381,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.14,      tdiag_sum =        1.49
+ Diagonalization time [sec] :       0.14,      tdiag_sum =        1.43
  Iteration time [sec]       :       0.20
 
  Fermi level at    -0.4082 [Ry]
@@ -417,7 +418,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #   6
 
- Diagonalization time [sec] :       0.14,      tdiag_sum =        1.62
+ Diagonalization time [sec] :       0.14,      tdiag_sum =        1.57
  Iteration time [sec]       :       0.20
 
  Fermi level at    -0.4045 [Ry]
@@ -454,7 +455,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #   7
 
- Diagonalization time [sec] :       0.13,      tdiag_sum =        1.76
+ Diagonalization time [sec] :       0.13,      tdiag_sum =        1.70
  Iteration time [sec]       :       0.20
 
  Fermi level at    -0.4061 [Ry]
@@ -491,7 +492,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #   8
 
- Diagonalization time [sec] :       0.14,      tdiag_sum =        1.89
+ Diagonalization time [sec] :       0.14,      tdiag_sum =        1.84
  Iteration time [sec]       :       0.20
 
  Fermi level at    -0.4077 [Ry]
@@ -528,7 +529,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #   9
 
- Diagonalization time [sec] :       0.14,      tdiag_sum =        2.03
+ Diagonalization time [sec] :       0.14,      tdiag_sum =        1.97
  Iteration time [sec]       :       0.20
 
  Fermi level at    -0.4068 [Ry]
@@ -565,7 +566,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  10
 
- Diagonalization time [sec] :       0.14,      tdiag_sum =        2.17
+ Diagonalization time [sec] :       0.13,      tdiag_sum =        2.11
  Iteration time [sec]       :       0.20
 
  Fermi level at    -0.4075 [Ry]
@@ -602,7 +603,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  11
 
- Diagonalization time [sec] :       0.13,      tdiag_sum =        2.30
+ Diagonalization time [sec] :       0.13,      tdiag_sum =        2.24
  Iteration time [sec]       :       0.20
 
  Fermi level at    -0.4074 [Ry]
@@ -639,7 +640,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  12
 
- Diagonalization time [sec] :       0.14,      tdiag_sum =        2.44
+ Diagonalization time [sec] :       0.14,      tdiag_sum =        2.38
  Iteration time [sec]       :       0.20
 
  Fermi level at    -0.4076 [Ry]
@@ -676,7 +677,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  13
 
- Diagonalization time [sec] :       0.14,      tdiag_sum =        2.57
+ Diagonalization time [sec] :       0.13,      tdiag_sum =        2.51
  Iteration time [sec]       :       0.20
 
  Fermi level at    -0.4078 [Ry]
@@ -713,7 +714,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  14
 
- Diagonalization time [sec] :       0.13,      tdiag_sum =        2.70
+ Diagonalization time [sec] :       0.13,      tdiag_sum =        2.64
  Iteration time [sec]       :       0.19
 
  Fermi level at    -0.4078 [Ry]
@@ -750,7 +751,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  15
 
- Diagonalization time [sec] :       0.12,      tdiag_sum =        2.82
+ Diagonalization time [sec] :       0.12,      tdiag_sum =        2.76
  Iteration time [sec]       :       0.18
 
  Fermi level at    -0.4078 [Ry]
@@ -787,7 +788,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  16
 
- Diagonalization time [sec] :       0.11,      tdiag_sum =        2.93
+ Diagonalization time [sec] :       0.11,      tdiag_sum =        2.87
  Iteration time [sec]       :       0.18
 
  Fermi level at    -0.4078 [Ry]
@@ -824,7 +825,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  17
 
- Diagonalization time [sec] :       0.11,      tdiag_sum =        3.04
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        2.98
  Iteration time [sec]       :       0.17
 
  Fermi level at    -0.4078 [Ry]
@@ -861,7 +862,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  18
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        3.14
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        3.07
  Iteration time [sec]       :       0.16
 
  Fermi level at    -0.4078 [Ry]
@@ -898,7 +899,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  19
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        3.23
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        3.17
  Iteration time [sec]       :       0.16
 
  Fermi level at    -0.4078 [Ry]
@@ -935,7 +936,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  20
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        3.33
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        3.27
  Iteration time [sec]       :       0.16
 
  Fermi level at    -0.4078 [Ry]
@@ -972,8 +973,8 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  21
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        3.43
- Iteration time [sec]       :       0.15
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        3.37
+ Iteration time [sec]       :       0.16
 
  Fermi level at    -0.4078 [Ry]
 
@@ -1009,7 +1010,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  22
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        3.53
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        3.46
  Iteration time [sec]       :       0.16
 
  Fermi level at    -0.4078 [Ry]
@@ -1046,7 +1047,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  23
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        3.62
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        3.56
  Iteration time [sec]       :       0.16
 
  Fermi level at    -0.4078 [Ry]
@@ -1083,7 +1084,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  24
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        3.72
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        3.66
  Iteration time [sec]       :       0.16
 
  Fermi level at    -0.4078 [Ry]
@@ -1120,7 +1121,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  25
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        3.82
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        3.76
  Iteration time [sec]       :       0.16
 
  Fermi level at    -0.4078 [Ry]
@@ -1157,7 +1158,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  26
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        3.92
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        3.85
  Iteration time [sec]       :       0.16
 
  Fermi level at    -0.4078 [Ry]
@@ -1194,7 +1195,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  27
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        4.01
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        3.95
  Iteration time [sec]       :       0.16
 
  Fermi level at    -0.4078 [Ry]
@@ -1231,7 +1232,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  28
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        4.11
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        4.05
  Iteration time [sec]       :       0.16
 
  Fermi level at    -0.4078 [Ry]
@@ -1268,7 +1269,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  29
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        4.21
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        4.15
  Iteration time [sec]       :       0.16
 
  Fermi level at    -0.4078 [Ry]
@@ -1305,7 +1306,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #  30
 
- Diagonalization time [sec] :       0.10,      tdiag_sum =        4.31
+ Diagonalization time [sec] :       0.10,      tdiag_sum =        4.24
  Iteration time [sec]       :       0.16
 
  Fermi level at    -0.4078 [Ry]
@@ -1342,7 +1343,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
 Self-consistency convergence achieved.
 
-Time for self-consistent field [sec] :       7.46,    tdiag_sum =        4.31
+Time for self-consistent field [sec] :       7.00,    tdiag_sum =        4.24
 Time spent on Hartree potential [sec] :        0.83
 
  Tot. charge (user input) [e] =   0.00000000
@@ -1361,24 +1362,24 @@ Time spent on Hartree potential [sec] :        0.83
 
  Initial Hamiltonian component timings [sec]
  --------------------------------------------------
- Finite-difference (-nabla^2) :     0.009172
- V_ion diagonal/local         :     0.311524
- V_ion nonlocal projectors    :     0.024802
- Initial V_xc (LIBXC:MGGA_X_TPSS+MGGA_C_TPSS)             :     0.529822
- Component subtotal             :     0.875320
+ Finite-difference (-nabla^2) :     0.012207
+ V_ion diagonal/local         :     0.089489
+ V_ion nonlocal projectors    :     0.027575
+ Initial V_xc (LIBXC:MGGA_X_TPSS+MGGA_C_TPSS)             :     0.526388
+ Component subtotal             :     0.655659
  --------------------------------------------------
 
  SCF timing analysis [sec]
  --------------------------------------------------
- Initial Hartree potential      :     0.136425
- Initial exchange-correlation   :     0.529822
- Hamiltonian binding subtotal  :     0.086936
- Diagonalization subtotal       :     4.305074
- Occupation/density subtotal   :     0.512785
- Hartree potential subtotal     :     0.832354
- Exchange-correlation subtotal  :     0.169291
- Mixing/energy subtotal         :     0.324890
- SCF wall time                   :     7.232665
+ Initial Hartree potential      :     0.028928
+ Initial exchange-correlation   :     0.526388
+ Hamiltonian binding subtotal  :     0.086249
+ Diagonalization subtotal       :     4.242549
+ Occupation/density subtotal   :     0.534194
+ Hartree potential subtotal     :     0.830571
+ Exchange-correlation subtotal  :     0.158145
+ Mixing/energy subtotal         :     0.335701
+ SCF wall time                   :     6.782460
  --------------------------------------------------
 
 Forces and MPI statistics
@@ -1394,28 +1395,28 @@ are not calculated by this Python single-point implementation.
  Total H application time [sec] =     0.000000
  Average H application [sec] =     0.000000
  Local-potential updates =           30
- Local update time [sec] =     0.003997
+ Local update time [sec] =     0.004324
  Per-H device timing = disabled (would synchronize every recurrence)
  GPU initial-eigensolver calls =            3
- GPU initial-eigensolver synchronized time [sec] =     0.935922
+ GPU initial-eigensolver synchronized time [sec] =     0.878576
  GPU SUBSPACE calls =           87
- GPU SUBSPACE synchronized time [sec] =     3.300084
+ GPU SUBSPACE synchronized time [sec] =     3.295173
  GPU representation scheduler batches =           30
- GPU representation scheduler wall time [sec] =     4.245042
+ GPU representation scheduler wall time [sec] =     4.183095
  Final active states by representation = 9 6 8
- Requested-eigenpair download [sec] =     0.003992
+ Requested-eigenpair download [sec] =     0.004052
  GPU density builds =           60
- GPU density build/download [sec] =     0.022251
- Final wavefunction download [sec] =     0.208588
+ GPU density build/download [sec] =     0.022236
+ Final wavefunction download [sec] =     0.206986
  Accelerated Hartree solves =           31
- Accelerated Hartree total [sec] =     0.968018
- Hartree boundary/RHS [sec] =     0.134358
- Hartree linear solve [sec] =     0.827551
+ Accelerated Hartree total [sec] =     0.858818
+ Hartree boundary/RHS [sec] =     0.025952
+ Hartree linear solve [sec] =     0.826741
  Host-to-device time [sec] =     0.000000
- Device kernel time [sec] =     4.236006
- Device-to-host time [sec] =     0.003992
- Pre-SCF setup/reporting wall time [sec] :    9.222549
- Post-SCF finalization/reporting [sec] :    0.060811
- Total accelerated Python wall time [sec] :       16.76
+ Device kernel time [sec] =     4.173749
+ Device-to-host time [sec] =     0.004052
+ Pre-SCF setup/reporting wall time [sec] :    9.066631
+ Post-SCF finalization/reporting [sec] :    0.029328
+ Total accelerated Python wall time [sec] :       16.10
  parsec.dat: examples/0d_meta_gga/CO/tpss/parsec.dat (potential and density of 1 spin channel(s) on 1387496 points, 5 wavefunction(s))
 Text log: examples/0d_meta_gga/CO/tpss/parsec.out

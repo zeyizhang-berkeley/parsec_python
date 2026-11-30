@@ -6,6 +6,7 @@
     python -m parsec_python.acceleration.tests.pool_check guard RANKS SECTOR_POOLS PLAIN_POOLS
     python -m parsec_python.acceleration.tests.pool_check buffers RANKS [EXCHANGE_BYTES]
     python -m parsec_python.acceleration.tests.pool_check start SIZES
+    python -m parsec_python.acceleration.tests.pool_check spin_orbit_projectors RANKS
 
 Run it with ``OPENBLAS_NUM_THREADS=1`` (test_kpoint_pools.py does): the package imports NumPy before
 this module, so the settings below come too late for the BLAS of a ``-m`` run (:mod:`.thread_mpi`).  The
@@ -571,9 +572,75 @@ def check_spinor(name: str, ranks: int, pools: int, forces: bool, sectors: bool 
         names.append(type(made).__name__)
         return made
 
-    with mock.patch.object(mpi, "context", context), mock.patch.object(kpoint_parallel, "_plain_solver", plain):
+    # the spin-orbit pairs of a k-point built by the ranks of its pool together: (ranks of the pool, atoms of each)
+    dealt = []
+    builder = MPIPoolKPointSolver.spin_orbit_projector_builder
+
+    def counted(self, *arguments, **keywords):
+        built = builder(self, *arguments, **keywords)
+        dealt.append(int(self.group.size))
+        return built
+
+    with (
+        mock.patch.object(mpi, "context", context),
+        mock.patch.object(kpoint_parallel, "_plain_solver", plain),
+        mock.patch.object(MPIPoolKPointSolver, "spin_orbit_projector_builder", counted),
+    ):
         pooled = run_ranks(ranks, rank)
-    return {"serial": serial, "pooled": pooled, "solvers": sorted(set(names))}
+    return {"serial": serial, "pooled": pooled, "solvers": sorted(set(names)), "pool_builds": sorted(dealt)}
+
+
+def check_fortran_forces(name: str, ranks: int, pools: int, sectors: bool = False) -> dict:
+    """The forces of the Fortran-derived routines (:func:`parsec_python.Forces.periodic.compute_periodic_forces`) of
+    the scalar (``scalar``) or collinear spin (``spin_polarized``) k-point loop of the two Au atoms of
+    :func:`_spinor_cell` at two k-points: in one process from the orbitals of every k-point
+    (``keep_wavefunctions``), on ``ranks`` ranks in ``pools`` pools from the nonlocal force the ranks sum over their
+    columns in the last step (``compute_forces="fortran"``, :class:`parsec_python.Forces.periodic.KPointNonlocalForceTerms`).
+    ``POOL_CHECK_UNEQUAL=1``: k-points of unequal weights; ``sectors``: the k-points split into the sectors of their
+    little groups (any size) in both runs."""
+    from parsec_python.acceleration.SCF import kpoint_sectors
+    from parsec_python.acceleration.SCF.kpoint_sectors import sector_solver
+    from parsec_python.acceleration.tests import test_kpoint_parallel as fixtures
+    from parsec_python.Forces.periodic import compute_periodic_forces
+
+    driver, flags, _ = fixtures.DRIVERS[name]
+    if sectors:
+        os.environ["PARSEC_KPOINT_SECTORS"] = "auto"
+        os.environ["PARSEC_KPOINT_SECTOR_GUARD"] = "off"
+        kpoint_sectors._MINIMUM_ENTRIES = 0
+    system = _spinor_cell(False, symmetric=sectors, **flags)
+    if sectors:
+        k_points = 2.0 * np.pi / 16.0 * np.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.25]])
+    else:
+        k_points = 2.0 * np.pi / fixtures._BOX * np.array([[0.0, 0.0, 0.0], [0.25, 0.25, 0.0]])
+    weights = np.array([0.25, 0.75]) if os.environ.get("POOL_CHECK_UNEQUAL") == "1" else np.array([0.5, 0.5])
+    os.environ["PARSEC_KPOINT_POOLS"] = str(pools)
+
+    def summary(found) -> dict:
+        forces = compute_periodic_forces(system, found)
+        detail = getattr(found.timings, "detail", {}) or {}
+        return dict(
+            _summary(found),
+            forces=np.asarray(forces.total, dtype=float).tolist(),
+            nonlocal_forces=None
+            if getattr(found, "nonlocal_forces", None) is None
+            else np.asarray(found.nonlocal_forces, dtype=float).tolist(),
+            tasks=float(detail.get("kpoint_sector_tasks", 0.0)),
+        )
+
+    serial = summary(driver(system, k_points, weights, keep_wavefunctions=True))
+
+    def solver(job, **options):
+        made = sector_solver(job, _thread_solver, **options)
+        return _thread_solver(job, **options) if made is None else made
+
+    def rank(context):
+        _LOCAL.context, _LOCAL.pools = context, pools
+        return summary(driver(system, k_points, weights, compute_forces="fortran"))
+
+    with mock.patch("parsec_python.SCF.kpoints.make_kpoint_solver", solver):
+        pooled = run_ranks(ranks, rank)
+    return {"serial": serial, "pooled": pooled}
 
 
 def check_ldau(spin: bool, ranks: int, pools: int) -> dict:
@@ -617,6 +684,38 @@ def check_ldau(spin: bool, ranks: int, pools: int) -> dict:
     with mock.patch.object(mpi, "context", context):
         pooled = run_ranks(ranks, rank)
     return {"serial": serial, "pooled": pooled}
+
+
+def check_spin_orbit_projectors(ranks: int) -> dict:
+    """The spin-orbit projector pairs of the two Au atoms of :func:`_spinor_cell` at a k-point, built with the atoms
+    dealt over a pool of ``ranks`` ranks (:meth:`MPIPoolKPointSolver.spin_orbit_projector_builder`), against one
+    build: the same atoms, rows and values, bit for bit."""
+    from parsec_python.Eigensolvers.perturbative_soc import build_spin_orbit_projectors
+    from parsec_python.SCF.kpoint_solver import KPointJob
+    from parsec_python.acceleration.tests import test_kpoint_parallel as fixtures
+
+    system = _spinor_cell(True)
+    k_point = 2.0 * np.pi / fixtures._BOX * np.array([0.25, 0.25, 0.0])
+    arguments = (system.grid, system.cell_atoms, system.pseudopotentials, system.input.pseudopotentials,
+                 system.input.periodic_cell.lattice_vectors)
+    whole = build_spin_orbit_projectors(*arguments, k_point=k_point)
+
+    def rank(context):
+        solver = MPIPoolKPointSolver(
+            KPointJob(1, 4, lambda *a: None, lambda *a: None, lambda *a: None), problem_size=system.grid.size,
+            context=context,
+        )
+        solver._pool_comm = context.comm
+        solver.group = ColumnGroup(context.comm, np)
+        built = solver.spin_orbit_projector_builder(*arguments, k_point=k_point)
+        same = len(built) == len(whole) and all(
+            a.atom_index == b.atom_index and np.array_equal(a.support_rows, b.support_rows)
+            and np.array_equal(a.v_ion, b.v_ion) and np.array_equal(a.v_so, b.v_so) and tuple(a.sign) == tuple(b.sign)
+            for a, b in zip(built, whole)
+        )
+        return {"same": bool(same), "atoms": [int(item.atom_index) for item in built]}
+
+    return {"ranks": run_ranks(ranks, rank), "atoms": [int(item.atom_index) for item in whole]}
 
 
 def check_projectors(ranks: int) -> dict:
@@ -709,6 +808,10 @@ def main() -> None:
         payload = check_guard(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
     elif mode == "ldau":
         payload = check_ldau(sys.argv[2] == "spin", int(sys.argv[3]), int(sys.argv[4]))
+    elif mode == "fortranforces":
+        if "unequal" in sys.argv[5:]:
+            os.environ["POOL_CHECK_UNEQUAL"] = "1"
+        payload = check_fortran_forces(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), "sectors" in sys.argv[5:])
     elif mode == "spinor":
         if "fortran" in sys.argv[6:]:
             # the forces of the Fortran-derived routines (check_spinor)
@@ -727,6 +830,8 @@ def main() -> None:
         )
     elif mode == "projectors":
         payload = check_projectors(int(sys.argv[2]))
+    elif mode == "spin_orbit_projectors":
+        payload = check_spin_orbit_projectors(int(sys.argv[2]))
     elif mode == "start":
         payload = check_start(sys.argv[2])
     elif mode == "buffers":

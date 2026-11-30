@@ -4,7 +4,7 @@
   PARSEC-PYTHON - Modular real-space DFT program
   PARSEC-like report; Python real-space implementation
 
- starting run on 24-Nov-2026 03:47:42 -0800
+ starting run on 29-Nov-2026 03:24:41 -0800
  input file: examples/0d_meta_gga/O2/tpss/parsec.in
 
  =================================================================
@@ -65,6 +65,7 @@
  libxc 7.1.2 ($PARSEC_LIBXC_LIBRARY): S. Lehtola, C. Steigemann, M. J. T. Oliveira, and M. A. L. Marques,  SoftwareX 7, 1–5 (2018) doi:10.1016/j.softx.2017.11.002
  tau from the orbitals; the first iteration with PBE (vtau = 0)
  density gradient: density form (auto: the functional has a kink at tau = tau_W)
+ a functional of z = tau_W/tau: tau -> tau + tau_r exp(-tau/tau_r), tau_r = 0.003 tau_unif (PARSEC_META_GGA_TAU_REGULARIZATION)
 
  Other input data:
  -----------------
@@ -185,21 +186,21 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  Setup timings [sec]
  --------------------------------------------------
- Pseudopotential loading       :     0.011281
- Grid-domain construction      :     0.034450
- Finite-difference construction:     0.010086
- Local ionic potential setup   :     0.012618
- Nonlocal ionic projector setup:     0.017176
- Initial valence-density setup :     0.045098
- Core-density setup            :     0.003401
- Ion-ion energy setup           :     0.000133
- Hartree boundary estimate/tail :     0.061877
- Preparation wall time          :     0.164858
+ Pseudopotential loading       :     0.010802
+ Grid-domain construction      :     0.034473
+ Finite-difference construction:     0.011057
+ Local ionic potential setup   :     0.011583
+ Nonlocal ionic projector setup:     0.025309
+ Initial valence-density setup :     0.025842
+ Core-density setup            :     0.001778
+ Ion-ion energy setup           :     0.000110
+ Hartree boundary estimate/tail :     0.097452
+ Preparation wall time          :     0.229673
  --------------------------------------------------
 
  The symmetry block above lists PARSEC's Abelian subgroup; the orbitals use the weighted sectors that symmetry_detection names below.
 
- The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.061263, wait at its join [sec] = 0.000024.
+ The local ionic, density and ion-ion setups above ran on a thread beside the symmetry and sector setup and are not part of the preparation wall time.  Thread [sec] = 0.039329, wait at its join [sec] = 0.000025.
 
  The reference setup above describes the constructed full grid.  The GPU orbital solve is decomposed into the exact symmetry representations reported below.
 
@@ -223,7 +224,7 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
  hartree_symmetry = normalized Cartesian axis-reflection wedge
  native_openmp_max_threads = 16
  Detailed backend settings: set Output_Level: 2
- Backend initialization [sec] =     0.043775
+ Backend initialization [sec] =     0.040366
 
  Execution resources:
  --------------------
@@ -233,8 +234,8 @@ WARNING: Use_LibXC: PARSEC 1.5 evaluates the first SCF iteration of every libxc 
 
  SCF iter #   1
 
- Diagonalization time [sec] :       3.03,      tdiag_sum =        3.03
- Iteration time [sec]       :       3.15
+ Diagonalization time [sec] :       2.71,      tdiag_sum =        2.71
+ Iteration time [sec]       :       2.84
 
  Eigensolver residual max [Ry] :   2.7265e-05
 
@@ -294,8 +295,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   2
 
- Diagonalization time [sec] :       0.28,      tdiag_sum =        3.31
- Iteration time [sec]       :       0.37
+ Diagonalization time [sec] :       0.27,      tdiag_sum =        2.98
+ Iteration time [sec]       :       0.36
 
  Electrons in up, down spins:    7.00    5.00
  Net magnetic moment (in Bohr magnetons):    2.00
@@ -354,7 +355,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   3
 
- Diagonalization time [sec] :       0.26,      tdiag_sum =        3.57
+ Diagonalization time [sec] :       0.26,      tdiag_sum =        3.24
  Iteration time [sec]       :       0.36
 
  Electrons in up, down spins:    7.00    5.00
@@ -414,7 +415,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   4
 
- Diagonalization time [sec] :       0.26,      tdiag_sum =        3.83
+ Diagonalization time [sec] :       0.26,      tdiag_sum =        3.51
  Iteration time [sec]       :       0.36
 
  Electrons in up, down spins:    7.00    5.00
@@ -474,8 +475,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   5
 
- Diagonalization time [sec] :       0.26,      tdiag_sum =        4.09
- Iteration time [sec]       :       0.36
+ Diagonalization time [sec] :       0.26,      tdiag_sum =        3.77
+ Iteration time [sec]       :       0.37
 
  Electrons in up, down spins:    7.00    5.00
  Net magnetic moment (in Bohr magnetons):    2.00
@@ -534,7 +535,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   6
 
- Diagonalization time [sec] :       0.26,      tdiag_sum =        4.36
+ Diagonalization time [sec] :       0.26,      tdiag_sum =        4.03
  Iteration time [sec]       :       0.36
 
  Electrons in up, down spins:    7.00    5.00
@@ -594,8 +595,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   7
 
- Diagonalization time [sec] :       0.26,      tdiag_sum =        4.62
- Iteration time [sec]       :       0.36
+ Diagonalization time [sec] :       0.27,      tdiag_sum =        4.30
+ Iteration time [sec]       :       0.37
 
  Electrons in up, down spins:    7.00    5.00
  Net magnetic moment (in Bohr magnetons):    2.00
@@ -654,8 +655,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   8
 
- Diagonalization time [sec] :       0.26,      tdiag_sum =        4.89
- Iteration time [sec]       :       0.36
+ Diagonalization time [sec] :       0.26,      tdiag_sum =        4.56
+ Iteration time [sec]       :       0.37
 
  Electrons in up, down spins:    7.00    5.00
  Net magnetic moment (in Bohr magnetons):    2.00
@@ -714,7 +715,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #   9
 
- Diagonalization time [sec] :       0.27,      tdiag_sum =        5.15
+ Diagonalization time [sec] :       0.26,      tdiag_sum =        4.83
  Iteration time [sec]       :       0.36
 
  Electrons in up, down spins:    7.00    5.00
@@ -774,8 +775,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  10
 
- Diagonalization time [sec] :       0.26,      tdiag_sum =        5.42
- Iteration time [sec]       :       0.36
+ Diagonalization time [sec] :       0.26,      tdiag_sum =        5.09
+ Iteration time [sec]       :       0.37
 
  Electrons in up, down spins:    7.00    5.00
  Net magnetic moment (in Bohr magnetons):    2.00
@@ -834,7 +835,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  11
 
- Diagonalization time [sec] :       0.26,      tdiag_sum =        5.68
+ Diagonalization time [sec] :       0.26,      tdiag_sum =        5.36
  Iteration time [sec]       :       0.36
 
  Electrons in up, down spins:    7.00    5.00
@@ -894,7 +895,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  12
 
- Diagonalization time [sec] :       0.27,      tdiag_sum =        5.95
+ Diagonalization time [sec] :       0.26,      tdiag_sum =        5.62
  Iteration time [sec]       :       0.36
 
  Electrons in up, down spins:    7.00    5.00
@@ -954,7 +955,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  13
 
- Diagonalization time [sec] :       0.26,      tdiag_sum =        6.21
+ Diagonalization time [sec] :       0.26,      tdiag_sum =        5.88
  Iteration time [sec]       :       0.36
 
  Electrons in up, down spins:    7.00    5.00
@@ -1014,8 +1015,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  14
 
- Diagonalization time [sec] :       0.26,      tdiag_sum =        6.47
- Iteration time [sec]       :       0.36
+ Diagonalization time [sec] :       0.26,      tdiag_sum =        6.15
+ Iteration time [sec]       :       0.37
 
  Electrons in up, down spins:    7.00    5.00
  Net magnetic moment (in Bohr magnetons):    2.00
@@ -1074,8 +1075,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  15
 
- Diagonalization time [sec] :       0.26,      tdiag_sum =        6.74
- Iteration time [sec]       :       0.36
+ Diagonalization time [sec] :       0.26,      tdiag_sum =        6.41
+ Iteration time [sec]       :       0.37
 
  Electrons in up, down spins:    7.00    5.00
  Net magnetic moment (in Bohr magnetons):    2.00
@@ -1134,7 +1135,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  16
 
- Diagonalization time [sec] :       0.25,      tdiag_sum =        6.99
+ Diagonalization time [sec] :       0.25,      tdiag_sum =        6.66
  Iteration time [sec]       :       0.35
 
  Electrons in up, down spins:    7.00    5.00
@@ -1194,8 +1195,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  17
 
- Diagonalization time [sec] :       0.24,      tdiag_sum =        7.22
- Iteration time [sec]       :       0.33
+ Diagonalization time [sec] :       0.24,      tdiag_sum =        6.90
+ Iteration time [sec]       :       0.34
 
  Electrons in up, down spins:    7.00    5.00
  Net magnetic moment (in Bohr magnetons):    2.00
@@ -1254,8 +1255,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  18
 
- Diagonalization time [sec] :       0.23,      tdiag_sum =        7.45
- Iteration time [sec]       :       0.33
+ Diagonalization time [sec] :       0.22,      tdiag_sum =        7.12
+ Iteration time [sec]       :       0.32
 
  Electrons in up, down spins:    7.00    5.00
  Net magnetic moment (in Bohr magnetons):    2.00
@@ -1314,7 +1315,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  19
 
- Diagonalization time [sec] :       0.21,      tdiag_sum =        7.66
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        7.33
  Iteration time [sec]       :       0.31
 
  Electrons in up, down spins:    7.00    5.00
@@ -1374,7 +1375,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  20
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =        7.86
+ Diagonalization time [sec] :       0.20,      tdiag_sum =        7.53
  Iteration time [sec]       :       0.30
 
  Electrons in up, down spins:    7.00    5.00
@@ -1434,7 +1435,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  21
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =        8.06
+ Diagonalization time [sec] :       0.20,      tdiag_sum =        7.73
  Iteration time [sec]       :       0.28
 
  Electrons in up, down spins:    7.00    5.00
@@ -1494,7 +1495,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  22
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =        8.26
+ Diagonalization time [sec] :       0.20,      tdiag_sum =        7.93
  Iteration time [sec]       :       0.29
 
  Electrons in up, down spins:    7.00    5.00
@@ -1554,7 +1555,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  23
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =        8.45
+ Diagonalization time [sec] :       0.20,      tdiag_sum =        8.13
  Iteration time [sec]       :       0.29
 
  Electrons in up, down spins:    7.00    5.00
@@ -1614,8 +1615,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  24
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =        8.65
- Iteration time [sec]       :       0.30
+ Diagonalization time [sec] :       0.23,      tdiag_sum =        8.36
+ Iteration time [sec]       :       0.33
 
  Electrons in up, down spins:    7.00    5.00
  Net magnetic moment (in Bohr magnetons):    2.00
@@ -1674,8 +1675,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  25
 
- Diagonalization time [sec] :       0.25,      tdiag_sum =        8.90
- Iteration time [sec]       :       0.35
+ Diagonalization time [sec] :       0.20,      tdiag_sum =        8.56
+ Iteration time [sec]       :       0.30
 
  Electrons in up, down spins:    7.00    5.00
  Net magnetic moment (in Bohr magnetons):    2.00
@@ -1734,8 +1735,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  26
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =        9.10
- Iteration time [sec]       :       0.29
+ Diagonalization time [sec] :       0.21,      tdiag_sum =        8.77
+ Iteration time [sec]       :       0.31
 
  Electrons in up, down spins:    7.00    5.00
  Net magnetic moment (in Bohr magnetons):    2.00
@@ -1794,8 +1795,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  27
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =        9.29
- Iteration time [sec]       :       0.29
+ Diagonalization time [sec] :       0.22,      tdiag_sum =        8.99
+ Iteration time [sec]       :       0.32
 
  Electrons in up, down spins:    7.00    5.00
  Net magnetic moment (in Bohr magnetons):    2.00
@@ -1854,7 +1855,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  28
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =        9.49
+ Diagonalization time [sec] :       0.20,      tdiag_sum =        9.19
  Iteration time [sec]       :       0.30
 
  Electrons in up, down spins:    7.00    5.00
@@ -1914,7 +1915,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  29
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =        9.69
+ Diagonalization time [sec] :       0.20,      tdiag_sum =        9.38
  Iteration time [sec]       :       0.30
 
  Electrons in up, down spins:    7.00    5.00
@@ -1974,7 +1975,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  30
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =        9.88
+ Diagonalization time [sec] :       0.20,      tdiag_sum =        9.58
  Iteration time [sec]       :       0.30
 
  Electrons in up, down spins:    7.00    5.00
@@ -2034,7 +2035,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  31
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =       10.08
+ Diagonalization time [sec] :       0.20,      tdiag_sum =        9.78
  Iteration time [sec]       :       0.30
 
  Electrons in up, down spins:    7.00    5.00
@@ -2094,7 +2095,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  32
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =       10.28
+ Diagonalization time [sec] :       0.20,      tdiag_sum =        9.98
  Iteration time [sec]       :       0.30
 
  Electrons in up, down spins:    7.00    5.00
@@ -2154,7 +2155,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  33
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =       10.48
+ Diagonalization time [sec] :       0.20,      tdiag_sum =       10.18
  Iteration time [sec]       :       0.30
 
  Electrons in up, down spins:    7.00    5.00
@@ -2214,7 +2215,7 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
  SCF iter #  34
 
- Diagonalization time [sec] :       0.20,      tdiag_sum =       10.68
+ Diagonalization time [sec] :       0.20,      tdiag_sum =       10.38
  Iteration time [sec]       :       0.30
 
  Electrons in up, down spins:    7.00    5.00
@@ -2274,8 +2275,8 @@ dn State   Eigenvalue [Ry]      Eigenvalue [eV]    Occup.     Repr.
 
 Self-consistency convergence achieved.
 
-Time for self-consistent field [sec] :      16.94,    tdiag_sum =       10.68
-Time spent on Hartree potential [sec] :        0.78
+Time for self-consistent field [sec] :      16.63,    tdiag_sum =       10.38
+Time spent on Hartree potential [sec] :        0.77
 
  Tot. charge (user input) [e] =   0.00000000
  Tot. charge (computed) [e] =  -0.00000000
@@ -2293,24 +2294,24 @@ Time spent on Hartree potential [sec] :        0.78
 
  Initial Hamiltonian component timings [sec]
  --------------------------------------------------
- Finite-difference (-nabla^2) :     0.010086
- V_ion diagonal/local         :     0.012618
- V_ion nonlocal projectors    :     0.017176
- Initial V_xc (LIBXC:MGGA_X_TPSS+MGGA_C_TPSS)             :     1.338349
- Component subtotal             :     1.378230
+ Finite-difference (-nabla^2) :     0.011057
+ V_ion diagonal/local         :     0.011583
+ V_ion nonlocal projectors    :     0.025309
+ Initial V_xc (LIBXC:MGGA_X_TPSS+MGGA_C_TPSS)             :     1.367843
+ Component subtotal             :     1.415792
  --------------------------------------------------
 
  SCF timing analysis [sec]
  --------------------------------------------------
- Initial Hartree potential      :     0.065523
- Initial exchange-correlation   :     1.338349
- Hamiltonian binding subtotal  :     0.273073
- Diagonalization subtotal       :    10.681752
- Occupation/density subtotal   :     1.183504
- Hartree potential subtotal     :     0.778156
- Exchange-correlation subtotal  :     0.240410
- Mixing/energy subtotal         :     0.818481
- SCF wall time                   :    16.224787
+ Initial Hartree potential      :     0.030223
+ Initial exchange-correlation   :     1.367843
+ Hamiltonian binding subtotal  :     0.277975
+ Diagonalization subtotal       :    10.378911
+ Occupation/density subtotal   :     1.193749
+ Hartree potential subtotal     :     0.773415
+ Exchange-correlation subtotal  :     0.281243
+ Mixing/energy subtotal         :     0.828850
+ SCF wall time                   :    15.912805
  --------------------------------------------------
 
 Forces and MPI statistics
@@ -2326,28 +2327,28 @@ are not calculated by this Python single-point implementation.
  Total H application time [sec] =     0.000000
  Average H application [sec] =     0.000000
  Local-potential updates =           68
- Local update time [sec] =     0.008950
+ Local update time [sec] =     0.008750
  Per-H device timing = disabled (would synchronize every recurrence)
  GPU initial-eigensolver calls =           12
- GPU initial-eigensolver synchronized time [sec] =     3.016632
+ GPU initial-eigensolver synchronized time [sec] =     2.698805
  GPU SUBSPACE calls =          396
- GPU SUBSPACE synchronized time [sec] =     7.523508
+ GPU SUBSPACE synchronized time [sec] =     7.540638
  GPU representation scheduler batches =           68
- GPU representation scheduler wall time [sec] =    10.579100
+ GPU representation scheduler wall time [sec] =    10.278775
  Final active states by representation = up: 8 6 7 6 8 8; down: 8 6 7 6 8 8
- Requested-eigenpair download [sec] =     0.018252
+ Requested-eigenpair download [sec] =     0.018431
  GPU density builds =          272
- GPU density build/download [sec] =     0.065368
- Final wavefunction download [sec] =     0.608333
+ GPU density build/download [sec] =     0.066060
+ Final wavefunction download [sec] =     0.605047
  Accelerated Hartree solves =           35
- Accelerated Hartree total [sec] =     0.839254
- Hartree boundary/RHS [sec] =     0.063126
- Hartree linear solve [sec] =     0.769450
+ Accelerated Hartree total [sec] =     0.799042
+ Hartree boundary/RHS [sec] =     0.028132
+ Hartree linear solve [sec] =     0.764099
  Host-to-device time [sec] =     0.000000
- Device kernel time [sec] =    10.540139
- Device-to-host time [sec] =     0.018252
- Pre-SCF setup/reporting wall time [sec] :    8.681522
- Post-SCF finalization/reporting [sec] :    0.058746
- Total accelerated Python wall time [sec] :       25.71
+ Device kernel time [sec] =    10.239443
+ Device-to-host time [sec] =     0.018431
+ Pre-SCF setup/reporting wall time [sec] :    8.993672
+ Post-SCF finalization/reporting [sec] :    0.029755
+ Total accelerated Python wall time [sec] :       25.65
  parsec.dat: examples/0d_meta_gga/O2/tpss/parsec.dat (potential and density of 2 spin channel(s) on 1413968 points, 12 wavefunction(s))
 Text log: examples/0d_meta_gga/O2/tpss/parsec.out

@@ -127,9 +127,15 @@ def _multiplication_table_by_pairs(matrices, modulus) -> np.ndarray:
     return table
 
 
+def _identity(table: np.ndarray) -> int:
+    """The identity of the group of ``table``: the one ``g`` with ``g x = x`` for the first element ``x``
+    (cancellation), the element whose row is ``0, 1, 2, ...`` (one column read instead of the whole table)."""
+
+    return int(np.flatnonzero(table[:, 0] == 0)[0])
+
+
 def _identity_and_inverses(table: np.ndarray) -> tuple[int, np.ndarray]:
-    order = table.shape[0]
-    identity = int(np.flatnonzero(np.all(table == np.arange(order)[None, :], axis=1))[0])
+    identity = _identity(table)
     # the first (the only) j with g j = e in every row
     inverse = np.argmax(table == identity, axis=1).astype(np.int64)
     return identity, inverse
@@ -233,7 +239,7 @@ def real_irreducible_characters(table: np.ndarray) -> list[RealRepresentation]:
 
 
 def _closure(table: np.ndarray, generators) -> frozenset[int]:
-    identity, _ = _identity_and_inverses(table)
+    identity = _identity(table)
     members = {identity}
     frontier = [identity]
     generators = [int(g) for g in generators]
@@ -297,11 +303,74 @@ def subgroups(table: np.ndarray, start=()) -> list[frozenset[int]]:
     return sorted(found, key=lambda s: (len(s), sorted(s)))
 
 
+def subgroup_classes(table: np.ndarray, normal) -> list[frozenset[int]]:
+    """One subgroup of every conjugacy class of the subgroups that contain the normal subgroup ``normal`` (element
+    indices), the largest first (then by the sorted members of the one found first).
+
+    The subgroups that contain ``normal`` are the preimages of the subgroups of the quotient ``G / normal``, and
+    conjugate subgroups have the same plan (:func:`_plan_for`: conjugation by ``g`` carries the sectors, weights
+    and costs of one onto the other), so the classes of the quotient are enough.  They are found as in
+    :func:`subgroups`, extending one subgroup of every class found: a subgroup ``K`` has a chain from
+    ``normal``, and the conjugate of every step by the element that carries the class found onto its member is an
+    extension of that member by one element (the 1536 operations of a diamond supercell with every translation of
+    order four: 99 classes in a few tenths of a second, against minutes for the plans of every subgroup).
+    """
+
+    order = table.shape[0]
+    normal = np.unique(np.asarray(sorted(int(g) for g in normal) or [_identity(table)], dtype=np.int64))
+    coset = np.full(order, -1, dtype=np.int64)
+    leaders = []
+    for g in range(order):
+        if coset[g] < 0:
+            coset[table[g, normal]] = len(leaders)
+            leaders.append(g)
+    if np.any(coset[table[np.asarray(leaders)[:, None], normal[None, :]]] != np.arange(len(leaders))[:, None]):
+        raise ValueError("the required elements are no subgroup")
+    leaders = np.asarray(leaders, dtype=np.int64)
+    quotient = coset[table[leaders[:, None], leaders[None, :]]]
+    # (a normal subgroup: the cosets multiply, g N h N = g h N, and every product of two cosets is one coset)
+    if np.any(coset[table[table[leaders[:, None], normal[None, :]][:, :, None], leaders[None, None, :]]]
+              != quotient[:, None, :]):
+        raise ValueError("the required elements are no normal subgroup")
+    size = quotient.shape[0]
+    _, inverse = _identity_and_inverses(quotient)
+    every = np.arange(size, dtype=np.int64)
+
+    def conjugates(group: frozenset[int]) -> set[frozenset[int]]:
+        members = np.fromiter(sorted(group), dtype=np.int64)
+        images = quotient[quotient[every[:, None], members[None, :]], inverse[:, None]]
+        return {frozenset(row.tolist()) for row in images}
+
+    trivial = _closure(quotient, ())
+    found = conjugates(trivial)
+    classes = [trivial]
+    frontier = [trivial]
+    while frontier:
+        fresh = []
+        for group in frontier:
+            members = np.zeros(size, dtype=bool)
+            members[list(group)] = True
+            tried = members.copy()
+            group_members = np.flatnonzero(members)
+            for g in range(size):
+                if tried[g]:
+                    continue
+                tried[quotient[g, group_members]] = True
+                extended = _extended(quotient, members, g)
+                if extended not in found:
+                    found |= conjugates(extended)
+                    fresh.append(extended)
+                    classes.append(extended)
+        frontier = fresh
+    lifted = [frozenset(np.flatnonzero(np.isin(coset, sorted(group))).tolist()) for group in classes]
+    return sorted(lifted, key=lambda s: (-len(s), sorted(s)))
+
+
 def one_dimensional_characters(table: np.ndarray, members) -> list[dict[int, int]]:
     """The real one-dimensional characters (homomorphisms to {+1, -1}) of the subgroup ``members``."""
 
     members = sorted(int(m) for m in members)
-    identity, _ = _identity_and_inverses(table)
+    identity = _identity(table)
     generators: list[int] = []
     span = _closure(table, ())
     for g in members:
@@ -733,7 +802,8 @@ def abelian_split_sectors(
 
 
 def orbital_group_plan(
-    operations, modulus=None, required=(), units: str | None = None, sector_cost: float = 0.0
+    operations, modulus=None, required=(), units: str | None = None, sector_cost: float = 0.0, *,
+    table: np.ndarray | None = None, classes: bool = False,
 ) -> OrbitalGroupPlan:
     """The admitted subgroup of ``operations`` (a point group of signed permutations) of the least cost.
 
@@ -751,9 +821,16 @@ def orbital_group_plan(
     :func:`.axis_reflection.sector_overhead_entries`): the plan of the least ``cost + sector_cost x sectors`` is
     chosen, among the subgroups of more than one element (the trivial one is the full grid, which is not a plan of
     sectors).  ``0`` (the default) chooses as before.  ``cost`` stays the rows times states of the chosen plan.
+
+    ``table``: the multiplication table of ``operations``, where the caller has it.  ``classes`` (the large groups of
+    :mod:`.supercell_group`, whose ``required`` is a normal subgroup): one subgroup of every conjugacy class
+    (:func:`subgroup_classes`, the largest first), and none smaller than a size at which the least cost a plan can
+    have, ``sum_Gamma levels(Gamma) / (|G| |H|)`` (every representation in one solved sector at least), exceeds the
+    best found; ``abelian_cost`` is then that of the largest reflection group among those tried.
     """
 
-    table = multiplication_table(operations, modulus=modulus)
+    if table is None:
+        table = multiplication_table(operations, modulus=modulus)
     order = table.shape[0]
     representations = real_irreducible_characters(table)
     inverses = _identity_and_inverses(table)
@@ -762,9 +839,15 @@ def orbital_group_plan(
     best_total = None
     least = None
     abelian = None
-    for members in subgroups(table, required):
+    candidates = subgroup_classes(table, required) if classes else subgroups(table, required)
+    # (the least cost of any plan, times |H|: every representation of G held once by a solved sector)
+    floor = float(sum(rep.levels for rep in representations)) / order
+    for members in candidates:
         if sector_cost > 0.0 and len(members) <= 1:
             continue
+        if classes and least is not None and floor / len(members) > max(least.cost, best_total) + 1e-12:
+            # (the classes come largest first: no smaller subgroup does better)
+            break
         characters = one_dimensional_characters(table, members)
         plan = _plan_for(table, representations, members, order, characters=characters, inverses=inverses)
         if plan is None:
@@ -810,6 +893,7 @@ __all__ = [
     "one_dimensional_characters",
     "orbital_group_plan",
     "real_irreducible_characters",
+    "subgroup_classes",
     "subgroup_sector_cosets",
     "subgroups",
 ]

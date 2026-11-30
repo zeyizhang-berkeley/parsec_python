@@ -138,7 +138,18 @@ class EigvalSettings:
 
 
 @dataclass(frozen=True)
-class ConvergedFirstSolveSettings(EigvalSettings):
+class BandStageSettings(EigvalSettings):
+    """:class:`EigvalSettings` of the band and ``nscf`` k-points (:func:`parsec_python.SCF.bands.converged_band_settings`),
+    which no SCF step follows: the stage that ``PARSEC_FIRST_SOLVE_LOCKING=auto`` locks the converged columns of
+    (:func:`parsec_python.Eigensolvers.filter_plan.first_solve_locks`), also where the first solve is the one of
+    ``Eigensolver: chebdav``, whose device solvers converge it as the CHEBFF cycles of these stages do.  The values
+    of every field are those of the SCF; a distinct type, so that the settings of an SCF are those of before."""
+
+    band_stage: bool = True
+
+
+@dataclass(frozen=True)
+class ConvergedFirstSolveSettings(BandStageSettings):
     """:class:`EigvalSettings` whose CHEBFF first solve is a converged one (the band and ``nscf`` k-points under
     ``PARSEC_BAND_CONVERGENCE=auto``, :mod:`parsec_python.SCF.bands`).
 

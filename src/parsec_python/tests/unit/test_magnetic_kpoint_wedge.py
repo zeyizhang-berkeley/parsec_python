@@ -12,12 +12,15 @@ Checked here:
   rotations of the k-points a group, the wedge against the orbits counted by brute force;
 * the averages: invariant under every element (``n(g r) = n(r)``, ``m(g r) = s U' m(r)``) and idempotent, the
   channels of a collinear loop exchanged by the elements that turn the moment over;
-* the parser: the wedge, the notes, the species that differ in their polarization alone, the cases that keep the
-  whole mesh (``off``, forces, ``Ignore_Symmetry``, ``Symmetrize_Charge_Density: .false.``, a wedge with more points
-  than the mesh), the value of the switch;
+* the parser: the wedge, the notes, the species that differ in their polarization alone, the wedge of forces and
+  relaxations (``PARSEC_MAGNETIC_KPOINT_FORCE_WEDGE``; the subgroup of ``Move_Flag``, the force average over every
+  element of a supercell's group), the cases that keep the whole mesh (``off``, molecular dynamics, ``manual``,
+  ``Ignore_Symmetry``, ``Symmetrize_Charge_Density: .false.``, a wedge with more points than the mesh), the values
+  of the switches;
 * runs on the CPU: the energy, density and magnetization of the wedge against the whole mesh (an Au atom with
   spin-orbit coupling in a cube with its moment along z, x and [111], both loops; an antiferromagnetic Au pair; the
-  ties of the zone boundary against the whole mesh with every image of them).
+  ties of the zone boundary against the whole mesh with every image of them; the forces of a ferromagnetic Au pair
+  moved off its axis against the whole mesh).
 """
 
 from __future__ import annotations
@@ -34,13 +37,17 @@ import numpy as np
 
 from parsec_python.Grid.kpoints import irreducible_monkhorst_pack, kpoint_sampling, tie_shared_points
 from parsec_python.Grid.magnetic_group import (
+    MAGNETIC_KPOINT_FORCE_WEDGE_ENV,
     MAGNETIC_KPOINT_WEDGE_ENV,
     MagneticSpaceGroup,
     channel_signs,
     compact_translations,
+    every_element,
+    magnetic_kpoint_force_wedge_setting,
     magnetic_kpoint_wedge_setting,
     magnetic_space_group,
     mesh_keeping_elements,
+    movable_subgroup,
     symmetrize_collinear_channels,
     symmetrize_magnetic,
     with_every_translation,
@@ -353,13 +360,18 @@ class ParserTests(_Directory):
                 self.assertEqual(len(kpoint_sampling(off)[0]), whole)
 
     def test_the_whole_mesh_where_the_wedge_does_not_apply(self) -> None:
-        for text, words in (
-            (_atom_text(extra="Calculate_Force: .true."), "a single point without forces"),
-            (_atom_text(extra="Ignore_Symmetry: .true."), "a single point without forces"),
-            (_atom_text(extra="Symmetrize_Charge_Density: .false."), "a single point without forces"),
+        dynamics = "Molecular_Dynamics: .true.\nTinit: 300\nT_Final: 300\nT_Step: 10\nTime_Step: 20\nStep_Num: 2"
+        for text, environment in (
+            (_atom_text(extra="Calculate_Force: .true."), {MAGNETIC_KPOINT_FORCE_WEDGE_ENV: "off"}),
+            (_atom_text(extra="Calculate_Force: .true."), {"PARSEC_KPOINT_FORCE_WEDGE": "off"}),
+            (_atom_text(extra="Calculate_Force: .true."), {MAGNETIC_KPOINT_WEDGE_ENV: "off"}),
+            (_atom_text(extra=dynamics), None),
+            (_atom_text(extra="Minimization: manual\nMovement_Num: 2"), None),
+            (_atom_text(extra="Ignore_Symmetry: .true."), None),
+            (_atom_text(extra="Symmetrize_Charge_Density: .false."), None),
         ):
-            with self.subTest(extra=text):
-                translation = self.parse(text)
+            with self.subTest(extra=text[-400:], environment=environment):
+                translation = self.parse(text, environment)
                 self.assertNotIsInstance(translation.problem.space_group, MagneticSpaceGroup)
                 self.assertEqual(len(kpoint_sampling(translation.problem)[0]), 9)
         # an Au atom off the centre along x and y: only the mirror z keeps the cell, which turns a moment along x
@@ -372,6 +384,64 @@ class ParserTests(_Directory):
         self.assertIsNone(translation.problem.space_group)
         self.assertIn("is kept whole", self.note(translation))
         self.assertEqual(len(kpoint_sampling(translation.problem)[0]), 4)
+
+    def test_the_wedge_of_forces_and_relaxations(self) -> None:
+        # (input, elements, of them with time reversal, k-points of the wedge, of the mesh): the forces of a single
+        # point and a bfgs or simple relaxation of non-collinear magnetism (PARSEC_MAGNETIC_KPOINT_FORCE_WEDGE=auto)
+        for text, order, anti, points, whole in (
+            (_atom_text(extra="Calculate_Force: .true."), 16, 8, 3, 9),
+            (_atom_text(extra="Minimization: bfgs\nMovement_Num: 2"), 16, 8, 3, 9),
+            (_atom_text(extra="Minimization: simple\nMovement_Num: 2"), 16, 8, 3, 9),
+            (_pair_text(extra="Calculate_Force: .true."), 32, 16, 3, 9),
+            # the first Au atom alone movable: the translation between the two (times time reversal) exchanges a
+            # movable and a fixed atom and leaves the group, the eight elements of each atom's site with it
+            (_pair_text(extra="Minimization: bfgs\nMovement_Num: 2").replace(
+                "Initial_Spin_Polarization: 0.3\n", "Initial_Spin_Polarization: 0.3\nMove_Flag: 1\n"), 16, 8, 3, 9),
+        ):
+            with self.subTest(text=text[-500:]):
+                translation = self.parse(text)
+                problem = translation.problem
+                self.assertFalse(translation.routines.fortran)
+                self.assertIsInstance(problem.space_group, MagneticSpaceGroup)
+                self.assertEqual((problem.space_group.element_count, problem.space_group.antiunitary_count),
+                                 (order, anti))
+                self.assertIsNone(problem.force_space_group)
+                self.assertEqual(len(kpoint_sampling(problem)[0]), points)
+                self.assertIn("the forces are completed and averaged over its elements", self.note(translation))
+                self.assertIn(f"{points} of {whole} points", self.note(translation))
+                if "Move_Flag" in text:
+                    self.assertIn("16 more exchange movable and fixed atoms (Move_Flag)", self.note(translation))
+                off = self.parse(text, {MAGNETIC_KPOINT_FORCE_WEDGE_ENV: "off"}).problem
+                self.assertIsNone(off.space_group)
+                self.assertEqual(len(kpoint_sampling(off)[0]), whole)
+        # the forces complete over every element of a group whose translations are held apart (a supercell)
+        from parsec_python.Forces.periodic import space_group_symmetry_operations
+
+        lattice = 2.0 * _A * np.eye(3)
+        atoms, moments = [], []
+        for cell in itertools.product(range(2), repeat=3):
+            base = np.asarray(cell, dtype=float) * _A
+            atoms += [Atom("Fe", base), Atom("Fe", base + _A / 2)]
+            moments += [(0.0, 0.0, 1.0), (0.0, 0.0, -1.0)]
+        counts, shift = (36, 36, 36), (0.0, 0.0, 0.0)
+        group = with_every_translation(find_grid_space_group(lattice, atoms, counts, shift), lattice, atoms, counts,
+                                       shift)
+        full = magnetic_space_group(group, space_group_atom_images(group, lattice, atoms), np.asarray(moments))
+        compact = compact_translations(full)
+        self.assertGreater(compact.translation_count, 1)
+        self.assertEqual(every_element(compact).order, full.order)
+        operations = space_group_symmetry_operations(atoms, lattice, compact)
+        self.assertEqual(len(operations), full.order)
+        forces = np.random.default_rng(7).standard_normal((len(atoms), 3))
+        from parsec_python.Forces.symmetry import symmetrize_forces
+
+        np.testing.assert_allclose(
+            symmetrize_forces(forces, operations),
+            symmetrize_forces(forces, space_group_symmetry_operations(atoms, lattice, full)), atol=1.0e-13,
+        )
+        # the subgroup of one movable atom: the elements of its site that keep the moments
+        site = movable_subgroup(full, space_group_atom_images(full, lattice, atoms), [True] + [False] * 15)
+        self.assertEqual(site.order, 16)
 
     def test_zero_moments_on_a_mesh_without_its_negatives(self) -> None:
         # zero moments take time reversal, which a shift of a quarter does not keep: the unitary elements whose G
@@ -391,15 +461,18 @@ class ParserTests(_Directory):
                 self.assertAlmostEqual(float(np.sum(weights)), 1.0, places=13)
 
     def test_the_switch(self) -> None:
-        for value, expected in (("", "auto"), (" OFF ", "off"), ("auto", "auto")):
-            with mock.patch.dict(os.environ, {MAGNETIC_KPOINT_WEDGE_ENV: value}):
-                self.assertEqual(magnetic_kpoint_wedge_setting(), expected)
-        with mock.patch.dict(os.environ, {MAGNETIC_KPOINT_WEDGE_ENV: "on"}):
-            with self.assertRaisesRegex(ValueError, "auto or off"):
-                magnetic_kpoint_wedge_setting()
-            # the parser reads it for every input
-            with self.assertRaises(ValueError):
-                self.parse(_atom_text())
+        for name, setting in ((MAGNETIC_KPOINT_WEDGE_ENV, magnetic_kpoint_wedge_setting),
+                              (MAGNETIC_KPOINT_FORCE_WEDGE_ENV, magnetic_kpoint_force_wedge_setting)):
+            with self.subTest(switch=name):
+                for value, expected in (("", "auto"), (" OFF ", "off"), ("auto", "auto")):
+                    with mock.patch.dict(os.environ, {name: value}):
+                        self.assertEqual(setting(), expected)
+                with mock.patch.dict(os.environ, {name: "on"}):
+                    with self.assertRaisesRegex(ValueError, "auto or off"):
+                        setting()
+                    # the parser reads it for every input
+                    with self.assertRaises(ValueError):
+                        self.parse(_atom_text())
 
 
 def _archive(directory: Path):
@@ -411,7 +484,7 @@ def _archive(directory: Path):
 class RunTests(_Directory):
     """Coarse cells on the CPU: the wedge against the whole mesh."""
 
-    def run_cli(self, text: str, environment=None, kpoint_list=None) -> dict:
+    def run_cli(self, text: str, environment=None, kpoint_list=None, forces: bool = False) -> dict:
         from parsec_python.cli import main as cli_main
 
         if kpoint_list is not None:
@@ -437,6 +510,8 @@ class RunTests(_Directory):
                 break
         if "magnetization_mu_b_per_bohr3" in archive:
             result["magnetization"] = np.asarray(archive["magnetization_mu_b_per_bohr3"], dtype=float)
+        if forces:
+            result["forces"] = np.asarray(archive["forces_total"], dtype=float)
         return result
 
     def compare(self, text: str, points: tuple, *, energy: float = 2.0e-9, kpoint_list=None,
@@ -476,6 +551,31 @@ class RunTests(_Directory):
             with self.subTest(loop=loop):
                 self.compare(_pair_text(loop=loop, mesh="1 1 3", polarization=0.5, criterion="1.0e-9", max_iter=800,
                                         temperature=1000.0), (2, 3), antiparallel=True, energy=5.0e-9)
+
+    def test_the_forces_of_a_pair_off_its_axis(self) -> None:
+        # two Au atoms with parallel moments along z, the second moved off the axis along x: the magnetic group of the
+        # mirror y alone times time reversal (k -> (-kx, ky, -kz)), 6 of the 9 points of a 3 x 3 x 1 mesh; the forces
+        # (along x and z) of the wedge against the whole mesh (PARSEC_MAGNETIC_KPOINT_FORCE_WEDGE=off)
+        species = _species("Au", [[_BOX / 2, _BOX / 2, 4.0], [_BOX / 2 + 0.45, _BOX / 2, 11.3]], 0.5,
+                           [(0, 0, 1), (0, 0, 1)])
+        text = _INPUT.format(
+            cell=f"{_BOX} 0 0\n0 {_BOX} 0\n0 0 {2 * _BOX}", spacing=_STEP, states=28, criterion="1.0e-10", diag=1.0e-11,
+            magnetism="Non_Collinear_magnetism: .true.", extra="Calculate_Force: .true.\nMemory_Param: 10", mesh="3 3 1",
+            types=1, species=species, temperature=100.0, max_iter=300,
+        )
+        group = self.parse(text).problem.space_group
+        self.assertEqual((group.element_count, group.antiunitary_count), (2, 1))
+        wedge = self.run_cli(text, forces=True)
+        whole = self.run_cli(text, {MAGNETIC_KPOINT_FORCE_WEDGE_ENV: "off"}, forces=True)
+        self.assertEqual((wedge["k"], whole["k"]), (6, 9))
+        self.assertAlmostEqual(wedge["energy"], whole["energy"], delta=1.0e-9)
+        # (the moments persist: 0.17 bohr magnetons along z, tilted towards x by the moved atom)
+        self.assertGreater(float(np.max(np.abs(whole["magnetization"]))), 1.0e-3)
+        self.assertLess(float(np.max(np.abs(wedge["magnetization"] - whole["magnetization"]))), 1.0e-6)
+        self.assertGreater(float(np.max(np.abs(whole["forces"][:, 0]))), 1.0e-2)
+        np.testing.assert_allclose(wedge["forces"], whole["forces"], atol=1.0e-8)
+        # the mirror y keeps the forces in the xz plane
+        self.assertEqual(float(np.max(np.abs(wedge["forces"][:, 1]))), 0.0)
 
     def test_zero_moments_in_a_cell_without_symmetry(self) -> None:
         # AuH with Au at a general position: only the identity keeps the cell; with zero moments the group is it and

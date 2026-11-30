@@ -101,15 +101,29 @@ class SpinOrbitRadialFunction:
 
 
 def spin_orbit_radial_functions(
-    potential: ParsecPseudopotential, angular_momentum: int, specification: SpeciesPotential, grid
+    potential: ParsecPseudopotential,
+    angular_momentum: int,
+    specification: SpeciesPotential,
+    grid,
+    pair_index: int = 0,
 ) -> tuple[SpinOrbitRadialFunction, SpinOrbitRadialFunction, float]:
-    """``(vionr, vsor, sign)`` of a spin-orbit channel as :class:`SpinOrbitRadialFunction` (``spin_orbit_projectors``
-    of the potential), splined where the species has ``Cubic_Spline`` and ``PARSEC_SOC_PROJECTOR_SPLINE=auto``
-    (:func:`soc_projector_spline_setting`; the padding of PARSEC's spline is ``Expansion_Order/2`` of ``grid``)."""
+    """``(vionr, vsor, sign)`` of a spin-orbit channel as :class:`SpinOrbitRadialFunction` (the set ``pair_index`` of
+    ``spin_orbit_pair_sets`` of the potential: ``spin_orbit_projectors`` for a POTRE table), splined where the species
+    has ``Cubic_Spline`` and ``PARSEC_SOC_PROJECTOR_SPLINE=auto`` (:func:`soc_projector_spline_setting`; the padding of
+    PARSEC's spline is ``Expansion_Order/2`` of ``grid``)."""
 
-    radial_ion, radial_so, sign = potential.spin_orbit_projectors(
-        angular_momentum, specification.local_angular_momentum
-    )
+    if pair_index == 0 and getattr(type(potential), "spin_orbit_pair_sets", None) in (
+        None,
+        ParsecPseudopotential.spin_orbit_pair_sets,
+    ):
+        # a table with one pair per channel (the same numbers as its set 0)
+        radial_ion, radial_so, sign = potential.spin_orbit_projectors(
+            angular_momentum, specification.local_angular_momentum
+        )
+    else:
+        radial_ion, radial_so, sign = potential.spin_orbit_pair_sets(specification.local_angular_momentum)[
+            pair_index
+        ][angular_momentum]
     radii = np.asarray(potential.radii, dtype=np.float64)
     if not (getattr(specification, "use_spline", False) and soc_projector_spline_setting() == "auto"):
         return SpinOrbitRadialFunction(radii, radial_ion), SpinOrbitRadialFunction(radii, radial_so), sign
@@ -171,7 +185,10 @@ class AtomSpinOrbitProjectors:
     ``m_l=-2,-1,0,1,2``, matching ``pls.F90``'s fixed ``lm=1..8`` indexing so
     the ladder-operator index shift ``lm+m`` (``m=+/-1``) stays meaningful.
     ``sign`` holds each l's KB sign, indexed ``[0]`` for l=1 and ``[1]`` for
-    l=2 (``nloc_p_pot%cc(lj,iso)``).
+    l=2 (``nloc_p_pot%cc(lj,iso)``).  ``pair_index`` is the set of
+    ``spin_orbit_pair_sets`` of the species: 0 for a POTRE table (one pair
+    per channel); a UPF table with several projectors per ``(l, j)`` gives
+    an atom one entry per set, and the operator is the sum of the entries.
     """
 
     atom_index: int
@@ -179,6 +196,7 @@ class AtomSpinOrbitProjectors:
     v_ion: np.ndarray
     v_so: np.ndarray
     sign: tuple[float, float]
+    pair_index: int = 0
 
     @cached_property
     def stacked(self) -> np.ndarray:
@@ -284,48 +302,60 @@ def build_spin_orbit_projectors(
         # at the right rows, the way build_nonlocal_projectors's sparse
         # COO->CSC duplicate-row summation does for the ordinary KB case.
         support_rows_union = np.unique(np.concatenate([image[0] for image in images]))
-        v_ion = np.zeros((support_rows_union.size, 8), dtype=complex)
-        v_so = np.zeros((support_rows_union.size, 8), dtype=complex)
-        sign_by_l: dict[int, float] = {}
         column_by_l = {1: 0, 2: 3}
-        for angular_momentum in _SOC_ANGULAR_MOMENTA:
-            if angular_momentum not in potential.spin_orbit_channel_potentials:
-                continue
-            width = 2 * angular_momentum + 1
-            column = column_by_l[angular_momentum]
-            # linear tables, or PARSEC's spline under Cubic_Spline (PARSEC_SOC_PROJECTOR_SPLINE)
-            radial_ion, radial_so, sign = spin_orbit_radial_functions(
-                potential, angular_momentum, specification, grid
-            )
-            sign_by_l[angular_momentum] = sign
+        # one entry per set of pairs (one set for a POTRE table, several for a UPF table)
+        for pair_index, pair_set in enumerate(_pair_set_channels(potential, local_l)):
+            v_ion = np.zeros((support_rows_union.size, 8), dtype=complex)
+            v_so = np.zeros((support_rows_union.size, 8), dtype=complex)
+            sign_by_l: dict[int, float] = {}
+            for angular_momentum in _SOC_ANGULAR_MOMENTA:
+                if angular_momentum not in pair_set:
+                    continue
+                width = 2 * angular_momentum + 1
+                column = column_by_l[angular_momentum]
+                # linear tables, or PARSEC's spline under Cubic_Spline (PARSEC_SOC_PROJECTOR_SPLINE)
+                radial_ion, radial_so, sign = spin_orbit_radial_functions(
+                    potential, angular_momentum, specification, grid, pair_index
+                )
+                sign_by_l[angular_momentum] = sign
 
-            for support_rows, relative_support, radius_support, phase in images:
-                interpolated_ion = radial_ion.values(radius_support)
-                interpolated_so = radial_so.values(radius_support)
-                harmonics = complex_spherical_harmonics(
-                    angular_momentum,
-                    relative_support,
-                    center_radius=projector_center_radius(potential, center_setting, off_radius=0.0),
-                )
-                local_rows = np.searchsorted(support_rows_union, support_rows)
-                phase_column = phase if np.isscalar(phase) else phase[:, None]
-                v_ion[local_rows, column : column + width] += phase_column * (
-                    sqrt_dv * interpolated_ion[:, None] * harmonics
-                )
-                v_so[local_rows, column : column + width] += phase_column * (
-                    sqrt_dv * interpolated_so[:, None] * harmonics
-                )
+                for support_rows, relative_support, radius_support, phase in images:
+                    interpolated_ion = radial_ion.values(radius_support)
+                    interpolated_so = radial_so.values(radius_support)
+                    harmonics = complex_spherical_harmonics(
+                        angular_momentum,
+                        relative_support,
+                        center_radius=projector_center_radius(potential, center_setting, off_radius=0.0),
+                    )
+                    local_rows = np.searchsorted(support_rows_union, support_rows)
+                    phase_column = phase if np.isscalar(phase) else phase[:, None]
+                    v_ion[local_rows, column : column + width] += phase_column * (
+                        sqrt_dv * interpolated_ion[:, None] * harmonics
+                    )
+                    v_so[local_rows, column : column + width] += phase_column * (
+                        sqrt_dv * interpolated_so[:, None] * harmonics
+                    )
 
-        result.append(
-            AtomSpinOrbitProjectors(
-                atom_index=atom_index,
-                support_rows=support_rows_union,
-                v_ion=v_ion,
-                v_so=v_so,
-                sign=(sign_by_l.get(1, 0.0), sign_by_l.get(2, 0.0)),
+            result.append(
+                AtomSpinOrbitProjectors(
+                    atom_index=atom_index,
+                    support_rows=support_rows_union,
+                    v_ion=v_ion,
+                    v_so=v_so,
+                    sign=(sign_by_l.get(1, 0.0), sign_by_l.get(2, 0.0)),
+                    pair_index=pair_index,
+                )
             )
-        )
     return result
+
+
+def _pair_set_channels(potential: ParsecPseudopotential, local_l: int) -> list[frozenset[int]]:
+    """The channels ``l`` of each set of spin-orbit pairs of a species: one set of the spin-orbit channels of a POTRE
+    table (without computing its tables), the sets of ``spin_orbit_pair_sets`` of a UPF table."""
+
+    if getattr(type(potential), "spin_orbit_pair_sets", None) in (None, ParsecPseudopotential.spin_orbit_pair_sets):
+        return [frozenset(potential.spin_orbit_channel_potentials)]
+    return [frozenset(pair_set) for pair_set in potential.spin_orbit_pair_sets(local_l)]
 
 
 def _double_grid_spin_orbit_projectors(
@@ -354,6 +384,11 @@ def _double_grid_spin_orbit_projectors(
             continue
         potential = potentials[atom.symbol]
         local_l = specification.local_angular_momentum
+        if len(_pair_set_channels(potential, local_l)) != 1:
+            raise ValueError(
+                f"{potential.source}: the double grid (Double_Grid_Order above 1) holds one pair of spin-orbit "
+                "projectors per channel, not the several of this UPF table"
+            )
         support_radius = _projector_support_radius(potential)
         position = np.asarray(atom.position, dtype=np.float64)
         translations = (
@@ -387,7 +422,7 @@ def _double_grid_spin_orbit_projectors(
         sign_by_l: dict[int, float] = {}
         column_by_l = {1: 0, 2: 3}
         for angular_momentum in _SOC_ANGULAR_MOMENTA:
-            if angular_momentum not in potential.spin_orbit_channel_potentials:
+            if angular_momentum not in _pair_set_channels(potential, local_l)[0]:
                 continue
             width = 2 * angular_momentum + 1
             column = column_by_l[angular_momentum]

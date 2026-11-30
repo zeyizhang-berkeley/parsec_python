@@ -151,7 +151,121 @@ def noncollinear_sector_stability_setting() -> str:
     if text not in _SETTINGS:
         raise ValueError(f"{SWITCH} must be auto or off, not {text!r}")
     noncollinear_sector_continuation_setting()
+    stability_state_storage_setting()
     return text
+
+
+STORAGE_SWITCH = "PARSEC_STABILITY_STATE_STORAGE"
+#: The value of :data:`STORAGE_SWITCH` where none is named.
+STORAGE_DEFAULT = "auto"
+_STORAGE_SETTINGS = ("auto", "host")
+#: The share of the free memory of the device that the whole-grid states of the test may take there (``auto``), and
+#: the memory (bytes) left free beside them.
+STORAGE_SHARE = 0.4
+STORAGE_RESERVE = 2 * 2 ** 30
+
+
+def stability_state_storage_setting() -> str:
+    """``PARSEC_STABILITY_STATE_STORAGE``: where the Ritz states of the whole grid that the stability test of the
+    non-collinear k-point sectors starts every probe from wait (the sector states unfolded, :meth:`.kpoint_spinor_sectors.
+    SpinorSectorKPointSolver.whole_states`).  ``auto`` (the default): on the current device where they take at most
+    :data:`STORAGE_SHARE` of its free memory and leave :data:`STORAGE_RESERVE` beside them, each k-point moved there as
+    it is unfolded and copied there for each probe (the host holds one k-point at a time), where the k-point solvers solve
+    with CuPy; else on the host.  ``host``:
+    on the host, as before.  The numbers are the same either way (the same arrays, copied exactly).  Another value is an
+    error before the SCF."""
+
+    text = os.environ.get(STORAGE_SWITCH, STORAGE_DEFAULT).strip().lower() or STORAGE_DEFAULT
+    if text not in _STORAGE_SETTINGS:
+        raise ValueError(f"{STORAGE_SWITCH} must be auto or host, not {text!r}")
+    return text
+
+
+def states_on_device(nbytes: float, pool_bytes: float = 0.0) -> bool:
+    """Whether whole-grid states of ``nbytes`` wait on the current CuPy device (:func:`stability_state_storage_setting`):
+    where they take at most :data:`STORAGE_SHARE` of its free memory less :data:`STORAGE_RESERVE`, and where they fit
+    beside what the solver of the test needs there (``pool_bytes``: its subspaces and a transient set, the rule of
+    ``kpoint_parallel._should_spill``) within the share of the device that rule allows; ``False`` without a device or
+    where they do not fit (they then wait on the host and the device holds what it held before)."""
+
+    if stability_state_storage_setting() != "auto":
+        return False
+    try:
+        import cupy as cp
+
+        free, total = cp.cuda.runtime.memGetInfo()
+        pool = cp.get_default_memory_pool()
+        free += pool.free_bytes()
+        limit = int(pool.get_limit() or 0)
+        if limit > 0:
+            # (CUPY_GPU_MEMORY_LIMIT: the share of the device this process may take)
+            total = min(int(total), limit)
+            free = min(int(free), limit - int(pool.used_bytes()))
+    except Exception:  # pragma: no cover - no CuPy, no device
+        return False
+    from .kpoint_parallel import _AUTO_FRACTION
+
+    return (float(nbytes) <= STORAGE_SHARE * float(free) - STORAGE_RESERVE
+            and float(pool_bytes) + float(nbytes) <= _AUTO_FRACTION * float(total))
+
+
+def device_bytes_of(states: dict) -> dict:
+    """The bytes of the device subspaces of ``states`` by device id (what a solver's spill rule counts beside its own
+    subspaces, ``KPointJob.resident_device_bytes``)."""
+
+    found: dict[int, int] = {}
+    for state in states.values():
+        vectors = getattr(state, "vectors", None)
+        if vectors is None or isinstance(vectors, np.ndarray) or not hasattr(vectors, "device"):
+            continue
+        device = int(vectors.device.id)
+        found[device] = found.get(device, 0) + int(vectors.nbytes)
+    return found
+
+
+def solves_on_device(solver) -> bool:
+    """Whether the k-point ``solver`` (or the solver of its sectors, ``_inner``) solves its tasks with CuPy (the
+    workers of :class:`.kpoint_parallel.PooledKPointSolver` on the devices); ``False`` for a host solver."""
+
+    for item in (solver, getattr(solver, "_inner", None)):
+        if item is not None and getattr(item, "backend", None) == "cupy":
+            return True
+    return False
+
+
+def host_states(states: dict) -> dict:
+    """``states`` (by task) with every device subspace copied to the host, for a solver that solves on the host."""
+
+    from dataclasses import replace
+
+    found = {}
+    for task, state in states.items():
+        vectors = getattr(state, "vectors", None)
+        if vectors is None or isinstance(vectors, np.ndarray):
+            found[task] = state
+            continue
+        found[task] = replace(state, vectors=vectors.get())
+    return found
+
+
+def imported_copies(states: dict) -> dict:
+    """The states of a probe from the saved ``states`` (by task): a shallow copy of a host state (the solver uploads
+    its vectors and never writes into the host array), a copy of the vectors of a device state (a filter may write into
+    the block it reads), C-ordered as the upload of a host block is."""
+
+    from dataclasses import replace
+
+    found = {}
+    for task, state in states.items():
+        vectors = getattr(state, "vectors", None)
+        if vectors is None or isinstance(vectors, np.ndarray):
+            found[task] = replace(state)
+            continue
+        import cupy as cp
+
+        with cp.cuda.Device(int(vectors.device.id)):
+            found[task] = replace(state, vectors=cp.ascontiguousarray(vectors).copy())
+    return found
 
 
 def noncollinear_sector_continuation_setting() -> str:
@@ -764,6 +878,7 @@ __all__ = [
     "STALL_FACTOR",
     "STALL_WINDOW",
     "STEPS",
+    "STORAGE_SWITCH",
     "SWITCH",
     "SectorSymmetry",
     "WINDOW",
@@ -771,10 +886,16 @@ __all__ = [
     "energy_metric_ritz",
     "first_direction",
     "flip_pattern",
+    "device_bytes_of",
+    "host_states",
+    "imported_copies",
     "line_search",
     "nearest_atoms",
     "noncollinear_sector_continuation_setting",
     "noncollinear_sector_stability_setting",
     "sector_state_stability",
+    "solves_on_device",
     "spin_rotation_modes",
+    "stability_state_storage_setting",
+    "states_on_device",
 ]

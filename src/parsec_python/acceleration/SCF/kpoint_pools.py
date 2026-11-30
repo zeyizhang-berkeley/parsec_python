@@ -69,6 +69,7 @@ from parsec_python.SCF.kpoint_solver import (
     KPointJob,
     device_solver_supports,
     job_eigval_settings,
+    pool_building,
     residual_max,
     resized_job,
     task_rows,
@@ -788,7 +789,10 @@ class MPIPoolKPointSolver:
         for task in order:
             requested = task_states(self.job, task)
             start = time.perf_counter()
-            hamiltonian = self.job.make_hamiltonian(task, potentials)
+            # every rank of the pool makes the Hamiltonian of this task here: the spinor drivers build its Bloch projectors
+            # with the atoms dealt over them (pool_building, spin_orbit_projector_builder)
+            with pool_building(self):
+                hamiltonian = self.job.make_hamiltonian(task, potentials)
             self._tick("hamiltonian", start)  # the Bloch projectors of a k-point on first use
             start = time.perf_counter()
             gauge = psi_gauge_for(self.job, task, hamiltonian, self.gauges) if self._psi else None
@@ -1221,6 +1225,40 @@ class MPIPoolKPointSolver:
         return NonlocalProjectorOperator(
             sp.hstack(matrices, format="csc"), np.concatenate(signs), tuple(labels)
         )
+
+    def spin_orbit_projector_builder(self, grid, atoms, potentials, specifications, lattice_vectors=None, k_point=None):
+        """:func:`parsec_python.Eigensolvers.perturbative_soc.build_spin_orbit_projectors` with the atoms dealt over the
+        ranks of the pool, as :meth:`projector_builder` deals those of the Kleinman-Bylander projectors: each rank builds
+        the pairs of its contiguous share of the atoms (the pair of an atom does not depend on the others) and the pool
+        gathers them in atom order, the list of one whole build.
+
+        The spinor drivers build both where the ranks of a pool make a k-point's Hamiltonian together
+        (:func:`parsec_python.SCF.kpoint_solver.building_pool`); each rank built them whole before (Ge64 with spin-orbit
+        coupling, 2x2x2 k-points on 16 A100: 10.5 s of the 23.2 s of the run, and four nodes no faster than two).
+        """
+        from parsec_python.Eigensolvers.perturbative_soc import AtomSpinOrbitProjectors, build_spin_orbit_projectors
+
+        atoms = list(atoms)
+        group = self.group
+        if group is None or group.size == 1 or len(atoms) < group.size:
+            return build_spin_orbit_projectors(grid, atoms, potentials, specifications, lattice_vectors, k_point=k_point)
+        start = time.perf_counter()
+        first = len(atoms) * group.rank // group.size
+        last = len(atoms) * (group.rank + 1) // group.size
+        part = build_spin_orbit_projectors(
+            grid, atoms[first:last], potentials, specifications, lattice_vectors, k_point=k_point
+        )
+        pieces = self._pool_comm.allgather(
+            (first, [(item.atom_index, item.support_rows, item.v_ion, item.v_so, tuple(item.sign)) for item in part])
+        )
+        built = []
+        for offset, entries in sorted(pieces, key=lambda piece: piece[0]):
+            for index, rows, v_ion, v_so, sign in entries:
+                built.append(AtomSpinOrbitProjectors(
+                    atom_index=int(index) + int(offset), support_rows=rows, v_ion=v_ion, v_so=v_so, sign=tuple(sign)
+                ))
+        self._tick("projector_build", start)
+        return built
 
     def extras(self) -> list[Any]:
         """The job's extras of every task (``extras_by_columns``: the nonlocal forces), the same on every rank.

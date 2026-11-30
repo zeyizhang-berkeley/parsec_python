@@ -47,6 +47,9 @@ from .space_group import SpaceGroup
 MAGNETIC_KPOINT_WEDGE_ENV = "PARSEC_MAGNETIC_KPOINT_WEDGE"
 #: The value of PARSEC_MAGNETIC_KPOINT_WEDGE without the variable.
 MAGNETIC_KPOINT_WEDGE_DEFAULT = "auto"
+MAGNETIC_KPOINT_FORCE_WEDGE_ENV = "PARSEC_MAGNETIC_KPOINT_FORCE_WEDGE"
+#: The value of PARSEC_MAGNETIC_KPOINT_FORCE_WEDGE without the variable.
+MAGNETIC_KPOINT_FORCE_WEDGE_DEFAULT = "auto"
 #: The largest deviation of a moment of an image from the turned moment, relative to the largest moment, that keeps
 #: an operation in the magnetic group.
 MOMENT_TOLERANCE = 1.0e-6
@@ -62,8 +65,10 @@ def magnetic_kpoint_wedge_setting() -> str:
       finite-difference operators onto themselves), the density and the magnetization averaged over that group
       (:func:`symmetrize_magnetic`, :func:`symmetrize_collinear_channels`).  A mesh with a ``Monkhorst_Pack_Shift``
       block (and an explicit ``Symmetrize_Charge_Density: .true.``) reaches these routines only under
-      ``Use_Fortran_Routines: .false.``.  The symmetric state is not tested for stability: as Quantum ESPRESSO and VASP
-      do by default, the run keeps the magnetic group of its start moments.
+      ``Use_Fortran_Routines: .false.``.  The forces and ``bfgs`` / ``simple`` relaxations of non-collinear magnetism
+      take it under :func:`magnetic_kpoint_force_wedge_setting`.  The symmetric state is not tested for stability by
+      default: as Quantum ESPRESSO and VASP do, the run keeps the magnetic group of its start moments
+      (``PARSEC_MAGNETIC_WEDGE_STABILITY=on`` tests it, :mod:`parsec_python.acceleration.SCF.magnetic_wedge_stability`).
     * ``off``: the whole mesh, as before, bit for bit.
 
     Any other value is refused before the SCF."""
@@ -72,6 +77,28 @@ def magnetic_kpoint_wedge_setting() -> str:
     value = value or MAGNETIC_KPOINT_WEDGE_DEFAULT
     if value not in ("auto", "off"):
         raise ValueError(f"{MAGNETIC_KPOINT_WEDGE_ENV} must be auto or off, got {value!r}")
+    return value
+
+
+def magnetic_kpoint_force_wedge_setting() -> str:
+    """``PARSEC_MAGNETIC_KPOINT_FORCE_WEDGE``: the forces and relaxations of magnetic spinors on the wedge of
+    ``PARSEC_MAGNETIC_KPOINT_WEDGE``.
+
+    * ``auto`` (default): the forces of a single point and a ``bfgs`` or ``simple`` relaxation take that wedge, of the
+      elements of the magnetic group that also map the movable atoms onto movable ones (:func:`movable_subgroup`);
+      the nonlocal force of each k-point is weighted by its own weight and the forces are completed and averaged over
+      every element (:func:`every_element`; a unitary element and one with time reversal turn a force alike, by
+      their spatial part), which keeps a relaxed structure in the group.  Molecular dynamics and ``manual``
+      movements keep the whole mesh (they use no symmetry, as PARSEC).
+    * ``off``: forces and moving atoms keep the whole mesh, as before, bit for bit.
+
+    ``PARSEC_MAGNETIC_KPOINT_WEDGE=off`` and ``PARSEC_KPOINT_FORCE_WEDGE=off`` keep the whole mesh too.  Any other
+    value is refused before the SCF."""
+
+    value = os.environ.get(MAGNETIC_KPOINT_FORCE_WEDGE_ENV, MAGNETIC_KPOINT_FORCE_WEDGE_DEFAULT).strip().lower()
+    value = value or MAGNETIC_KPOINT_FORCE_WEDGE_DEFAULT
+    if value not in ("auto", "off"):
+        raise ValueError(f"{MAGNETIC_KPOINT_FORCE_WEDGE_ENV} must be auto or off, got {value!r}")
     return value
 
 
@@ -457,6 +484,64 @@ def compact_translations(group: MagneticSpaceGroup, *, tolerance: float = 1.0e-6
     )
 
 
+def every_element(group: MagneticSpaceGroup, *, tolerance: float = 1.0e-6) -> MagneticSpaceGroup:
+    """``group`` with every element held (``translation_count`` one): each element of a coset (an operation after
+    the pure translations of :func:`compact_translations`) times each pure translation, ``(M, t + u)``, the identity
+    first.  What the forces and the moved positions are averaged over (a few atoms times the elements, where the
+    grid fields take the cheaper averages of the compact form); ``group`` itself where every element is held."""
+
+    from .space_group import SYMMETRY_TOLERANCE
+
+    if not isinstance(group, MagneticSpaceGroup) or int(group.translation_count) <= 1:
+        return group
+    shifts = [np.asarray(group.translations[index], dtype=np.float64) for index in range(group.translation_count)]
+    order: list[tuple[int, np.ndarray]] = []
+    for coset in group.coset_indices:
+        base = np.asarray(group.translations[coset], dtype=np.float64)
+        for shift in shifts:
+            moved = base + shift
+            moved = moved - np.floor(moved + tolerance)
+            moved[np.abs(moved) < tolerance] = 0.0
+            order.append((coset, moved))
+    last = order[-1][1]
+    return MagneticSpaceGroup(
+        rotations=tuple(group.rotations[index] for index, _ in order),
+        translations=tuple(tuple(float(value) for value in moved) for _, moved in order),
+        cartesian_rotations=tuple(group.cartesian_rotations[index] for index, _ in order),
+        labels=tuple(group.labels[index] for index, _ in order),
+        crystal_system=group.crystal_system,
+        full_holohedry=False,
+        lattice_operations=group.lattice_operations,
+        candidate_numbers=tuple(group.candidate_numbers[index] for index, _ in order),
+        symmorphic=not (abs(last[0]) + abs(last[1]) + abs(last[2]) > SYMMETRY_TOLERANCE),
+        ignored=group.ignored,
+        signs=tuple(group.signs[index] for index, _ in order),
+        time_reversal=group.time_reversal,
+        axis=group.axis,
+        translation_count=1,
+    )
+
+
+def movable_subgroup(group: MagneticSpaceGroup, atom_images, movable) -> MagneticSpaceGroup:
+    """The elements of ``group`` (every element held: ``translation_count`` one) that map every movable atom onto a
+    movable one, a subgroup (the stabilizer of the partition into movable and fixed atoms); ``group`` itself where
+    all do or ``movable`` is ``None``.  ``atom_images`` is ``(order, atoms)``
+    (:func:`~parsec_python.Grid.space_group.space_group_atom_images`), ``movable`` the flags of a relaxation."""
+
+    if movable is None:
+        return group
+    if int(group.translation_count) > 1:
+        raise ValueError("the subgroup of the movable atoms is taken before the translations are set apart")
+    mask = np.asarray(movable, dtype=bool).reshape(-1)
+    images = np.asarray(atom_images, dtype=np.int64).reshape(group.order, -1)
+    if images.shape[1] != mask.size:
+        raise ValueError("one flag per atom is required")
+    kept = [index for index in range(group.order) if np.array_equal(mask[images[index]], mask)]
+    if len(kept) == group.order:
+        return group
+    return element_subset(group, kept)
+
+
 def magnetic_group_of(system) -> MagneticSpaceGroup | None:
     """The magnetic group a prepared system averages its density and magnetization over, or ``None``: the
     ``space_group`` of its input where that is a :class:`MagneticSpaceGroup` and the density is averaged
@@ -580,6 +665,8 @@ def symmetrize_collinear_channels(up, down, grid_symmetry, group: MagneticSpaceG
 
 
 __all__ = [
+    "MAGNETIC_KPOINT_FORCE_WEDGE_DEFAULT",
+    "MAGNETIC_KPOINT_FORCE_WEDGE_ENV",
     "MAGNETIC_KPOINT_WEDGE_DEFAULT",
     "MAGNETIC_KPOINT_WEDGE_ENV",
     "MOMENT_TOLERANCE",
@@ -588,10 +675,13 @@ __all__ = [
     "channel_signs",
     "compact_translations",
     "element_subset",
+    "every_element",
     "magnetic_group_of",
+    "magnetic_kpoint_force_wedge_setting",
     "magnetic_kpoint_wedge_setting",
     "magnetic_space_group",
     "mesh_keeping_elements",
+    "movable_subgroup",
     "symmetrize_collinear_channels",
     "symmetrize_magnetic",
 ]

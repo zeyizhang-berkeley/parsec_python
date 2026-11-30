@@ -226,6 +226,51 @@ class CuPyEigvalSolver:
         self._state = None
         self._growth_start = None
         self._growth_solves = 0
+        self._keep_first_vectors = False
+
+    def allow_atomic_regrow(self, count: int | None = None) -> bool:
+        """Let the next first solve take the pseudo-atomic start again (``PARSEC_ATOMIC_START``), where the saved
+        state is that of a first solve from the start and no later pass followed it.
+
+        The symmetry solver asks this before a sector grows in the spectral bracket (``_ensure_spectral_bracket``,
+        and ``_run_one_sector`` on the rank that solves it): the growth of a first solve is part of that solve.
+        Without it the grown sector started from random vectors (its start spent, and its vectors, which no later
+        pass refined, not kept), and its levels, far above those of the
+        start, raised the cutoff of the bracket, so that the other sectors grew from random vectors as well: a
+        nanodiamond of 663 atoms whose structure was shifted off the centre of its grid (four abelian sectors, the
+        first of which held 284 of the 1020 pairs instead of the 262 states it was given) began from the first
+        density of random vectors.  The start of the larger count slices the Ritz pairs that the gate staged for the
+        sector (``kept_count`` of the operator's source); where they, or the functions of the sector (``usable``), are
+        fewer than ``count``, the growth starts instead from the vectors of this first solve and new random columns
+        (:meth:`stage_growth_start`, ``PARSEC_CUPY_SECTOR_WARM_GROWTH``): they hold the levels of the start.  Without
+        staged pairs (a start that the gate did not form) it is asked for both, and the saved vectors serve where the
+        rebuilt start does not fill the basis.  Returns whether the start is allowed again.
+        """
+
+        state = self._state
+        if state is None or int(state.solves_completed) != 1 or not getattr(self, "_atomic_first", False):
+            return False
+        source = getattr(self.operator, "atomic_start", None)
+        kept = getattr(source, "kept_count", None)
+        kept = kept() if callable(kept) else None
+        usable = getattr(source, "usable", None)
+        usable = usable() if callable(usable) else None
+        if count is not None:
+            if kept is not None:
+                if int(kept) < int(count):
+                    self._keep_first_vectors = True
+                    return False
+            elif usable is not None and int(usable) < int(count):
+                self._keep_first_vectors = True
+                return False
+            else:
+                self._keep_first_vectors = True
+        try:
+            self.operator.atomic_start_regrow = True
+        except AttributeError:
+            return False
+        self._atomic_start_spent = False
+        return True
 
     def stage_growth_start(self, requested_states: int, settings: EigvalSettings | None = None) -> bool:
         """Move the saved vectors to the host for the first solve of a larger count, and drop the saved state.
@@ -248,9 +293,13 @@ class CuPyEigvalSolver:
         self._growth_start = None
         self._growth_solves = 0
         self._state = None
+        # (the vectors of a first solve from the pseudo-atomic start, whose functions cannot fill the larger basis:
+        # allow_atomic_regrow)
+        keep_first = bool(getattr(self, "_keep_first_vectors", False))
+        self._keep_first_vectors = False
         if (
             state is None
-            or state.solves_completed < 2
+            or (state.solves_completed < 2 and not keep_first)
             or self.settings.initial_method != "chebff"
         ):
             return False
@@ -784,8 +833,9 @@ class CuPyEigvalSolver:
                 first_options["start_columns"] = start_columns
             if first_solver is not run_chebdav:
                 # PARSEC_ATOMIC_START: the pseudo-atomic orbitals of the structure the solver was made for start its
-                # first solve only (a later first solve, after a growth or a reset, starts as before); the operator
-                # carries the answer to this call (the channels of a spin loop share it and solve in turn).
+                # first solve only, and the growth of that solve in the spectral bracket (allow_atomic_regrow; a later
+                # first solve, after a later pass or a reset, starts as before); the operator carries the answer to
+                # this call (the channels of a spin loop share it and solve in turn).
                 try:
                     self.operator.atomic_start_blocked = bool(getattr(self, "_atomic_start_spent", False))
                 except AttributeError:  # an operator that takes no attributes has no atomic start either
@@ -836,7 +886,15 @@ class CuPyEigvalSolver:
                     "chebdav orthogonalization failed; explicit chebff "
                     f"fallback: {error}"
                 )
+            try:
+                # (a growth's permission to take the atomic start again holds for this one solve)
+                self.operator.atomic_start_regrow = False
+            except AttributeError:
+                pass
+            self._keep_first_vectors = False
             resolve_device_stages(self.timing_stats)
+            # (whether this first solve started from the pseudo-atomic orbitals: allow_atomic_regrow)
+            self._atomic_first = bool(getattr(first, "atomic_filled", False))
             self._state = self._state_from_first(
                 first,
                 requested_states,
@@ -865,6 +923,10 @@ class CuPyEigvalSolver:
                     handover_steps = [dict(mode="rotation", condition=None, note=f"{solver_path} first solve",
                                            band=None, product=None)]
         else:
+            # (no growth of the first solve follows a later pass: the staged pairs of the pseudo-atomic start go)
+            release_kept = getattr(getattr(self.operator, "atomic_start", None), "release_kept", None)
+            if callable(release_kept):
+                release_kept()
             subspace_options = {"settings": self.settings.subspace}
             if spectral_bound is not None:
                 subspace_options["spectral_bound"] = spectral_bound

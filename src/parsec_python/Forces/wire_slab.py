@@ -49,6 +49,7 @@ from ..Pseudopotential.radial_derivatives import (
     linear_projector_slope,
     linear_slope_setting,
     radial_projector_with_derivative,
+    separable_channel_slopes,
     smooth_center_radius,
     spline_derivative,
     spline_force_center_setting,
@@ -356,12 +357,9 @@ def wire_slab_projector_gradients(
             images.append((rows_here, relative[support], clamped, phase))
         if not images:
             continue
-        for angular_momentum in sorted(potential.radial_wavefunctions):
-            if angular_momentum == local_l:
-                continue
-            radial_grid, radial_slope, sign = radial_projector_with_derivative(
-                potential, angular_momentum, local_l
-            )
+        for channel_entry, radial_slope in separable_channel_slopes(potential, local_l):
+            angular_momentum = channel_entry.angular_momentum
+            radial_grid, sign = channel_entry.table, channel_entry.sign
             spline = (
                 ParsecRadialSpline.from_positive_grid(
                     potential.radii, radial_grid, grid.settings.stencil_half_width
@@ -373,7 +371,7 @@ def wire_slab_projector_gradients(
             column += len(channel)
             for harmonic_index in range(len(channel)):
                 signs.append(sign)
-                labels.append((atom_index, angular_momentum, harmonic_index))
+                labels.append((atom_index, angular_momentum, channel_entry.label_offset + harmonic_index))
             for rows_here, relative, clamped, phase in images:
                 inverse = 1.0 / clamped
                 unit = relative * inverse[:, None]

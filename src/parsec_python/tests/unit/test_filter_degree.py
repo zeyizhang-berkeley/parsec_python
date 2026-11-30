@@ -5,27 +5,43 @@ one per iteration beyond ``Chebyshev_Degree_Decrease_After`` while the weighted 
 criterion, down to the minimum, never raised); ``auto`` must agree with it while the residual halves within
 :data:`STALL_WINDOW` iterations of the residual at the last reset (the anchor), and give the starting degree back, for
 good, after :data:`STALL_WINDOW` iterations without halving it.  The NOTE goes to one record, and to none where
-PARSEC's spectral-width floor already keeps the degree.
+PARSEC's spectral-width floor already keeps the degree.  ``PARSEC_APPROACH_CRITERION`` sets the default approach
+criterion of a loop: 100 (``off``, the default), 10 (``auto``) or 2 (``fortran``) times its criterion, an explicit
+``Convergence_Criterion_Approach`` winning; ``PARSEC_FORTRAN_NUMERICS=on`` takes ``off``; an unknown value is refused,
+by the command line before the SCF and when a loop's schedule is built.
 """
 
 from __future__ import annotations
 
+import contextlib
+import io
 import os
+import shutil
+import tempfile
 import unittest
+from dataclasses import replace
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
 
 import parsec_python.Eigensolvers.subspace as subspace
+from parsec_python.models import SCFSettings
 from parsec_python.SCF.filter_degree import (
+    APPROACH_DEFAULT,
+    APPROACH_SWITCH,
     DEFAULT,
     STALL_DECADE,
     STALL_PROGRESS,
     STALL_WINDOW,
     SWITCH,
     LaterFilterDegree,
+    approach_criterion_setting,
+    approach_factor,
     filter_degree_stall_setting,
 )
+
+_DATA = Path(__file__).resolve().parents[1] / "data"
 
 
 def parsec_rule(residuals, *, degree=15, minimum=10, approach=1.0e-4, after=4):
@@ -187,6 +203,89 @@ class NoteTests(unittest.TestCase):
         self.assertEqual(subspace.last_spectral_width_floor(), 15)
         self.assertEqual(subspace._adapt_polynomial_degree(12, 0.0, 500.0), 12)
         self.assertEqual(subspace.last_spectral_width_floor(), 0)
+
+
+
+class ApproachCriterionTests(unittest.TestCase):
+    def _environment(self, **values):
+        names = (APPROACH_SWITCH, "PARSEC_FORTRAN_NUMERICS")
+        environment = {name: value for name, value in os.environ.items() if name not in names}
+        environment.update(values)
+        return mock.patch.dict(os.environ, environment, clear=True)
+
+    def test_default_and_values(self):
+        with self._environment():
+            self.assertEqual(approach_criterion_setting(), APPROACH_DEFAULT)
+            self.assertEqual(APPROACH_DEFAULT, "off")
+            self.assertEqual(approach_factor(), 100.0)
+        for value, expected, factor in (("auto", "auto", 10.0), (" OFF ", "off", 100.0), ("fortran", "fortran", 2.0),
+                                        ("", "off", 100.0)):
+            with self._environment(**{APPROACH_SWITCH: value}):
+                self.assertEqual(approach_criterion_setting(), expected)
+                self.assertEqual(approach_factor(), factor)
+        for value in ("on", "10", "2x"):
+            with self._environment(**{APPROACH_SWITCH: value}):
+                with self.assertRaisesRegex(ValueError, APPROACH_SWITCH):
+                    approach_criterion_setting()
+                # a loop built through the API refuses it when its schedule is built
+                with self.assertRaisesRegex(ValueError, APPROACH_SWITCH):
+                    LaterFilterDegree.for_loop(15, 10)
+
+    def test_the_umbrella_keeps_the_earlier_factor(self):
+        with self._environment(PARSEC_FORTRAN_NUMERICS="on"):
+            self.assertEqual(approach_criterion_setting(), "off")
+        with self._environment(PARSEC_FORTRAN_NUMERICS="on", **{APPROACH_SWITCH: "fortran"}):
+            self.assertEqual(approach_criterion_setting(), "fortran")
+
+    def test_the_settings_follow_the_switch_and_the_label_wins(self):
+        settings = SCFSettings(convergence_criterion=2.0e-4)
+        written = replace(settings, convergence_criterion_approach=5.0e-3)
+        for value, expected in (("auto", 2.0e-3), ("off", 2.0e-2), ("fortran", 4.0e-4)):
+            with self._environment(**{APPROACH_SWITCH: value}):
+                self.assertAlmostEqual(settings.approach_criterion, expected, delta=1e-18)
+                # a loop criterion (Relaxation_SCF_Upscale) scales it alike
+                self.assertAlmostEqual(
+                    replace(settings, convergence_criterion=1.0e-6).approach_criterion, expected / 200.0, delta=1e-16
+                )
+                self.assertEqual(written.approach_criterion, 5.0e-3)
+        # the default is 100 x the criterion, as before
+        with self._environment():
+            self.assertEqual(settings.approach_criterion, 100.0 * settings.convergence_criterion)
+        # the text of the settings (cache keys of the accelerated driver) does not depend on the switch
+        with self._environment(**{APPROACH_SWITCH: "auto"}):
+            text_auto = repr(settings)
+        with self._environment():
+            self.assertEqual(repr(settings), text_auto)
+
+    def test_off_lowers_the_degree_where_100_times_the_criterion_did(self):
+        residuals = [1e-1, 5e-2, 3e-2, 1.5e-2, 8e-3, 4e-3, 1.5e-3, 6e-4, 3e-4, 1.5e-4]
+        settings = SCFSettings(convergence_criterion=2.0e-4)
+        degrees = {}
+        for value in ("off", "auto", "fortran"):
+            with self._environment(**{APPROACH_SWITCH: value}):
+                degrees[value], _ = schedule_degrees(residuals, restore=False, approach=settings.approach_criterion)
+        self.assertEqual(degrees["off"], parsec_rule(residuals, approach=2.0e-2))
+        self.assertEqual(degrees["auto"], parsec_rule(residuals, approach=2.0e-3))
+        self.assertEqual(degrees["fortran"], parsec_rule(residuals, approach=4.0e-4))
+        # under off from iteration 5, under auto from iteration 7, under fortran from iteration 9
+        self.assertEqual(degrees["off"][4:7], [14, 13, 12])
+        self.assertEqual(degrees["auto"][4:8], [15, 15, 14, 13])
+        self.assertEqual(degrees["fortran"][6:10], [15, 15, 14, 13])
+
+    def test_the_command_line_refuses_an_unknown_value_before_the_scf(self):
+        from parsec_python import cli
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            shutil.copy(_DATA / "H_POTRE.DAT", folder / "H_POTRE.DAT")
+            path = folder / "parsec.in"
+            path.write_text((_DATA / "H_cli_smoke.in").read_text())
+            error = io.StringIO()
+            with self._environment(**{APPROACH_SWITCH: "sometimes"}), contextlib.redirect_stderr(error):
+                status = cli.main([str(path)])
+            self.assertEqual(status, 2)
+            self.assertIn(f"Input error: {APPROACH_SWITCH} must be auto, off or fortran", error.getvalue())
+            self.assertFalse((folder / "parsec.out").exists())
 
 
 if __name__ == "__main__":

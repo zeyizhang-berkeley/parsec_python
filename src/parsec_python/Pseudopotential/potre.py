@@ -143,6 +143,39 @@ def _read_values(lines: list[str], start: int, count: int) -> tuple[np.ndarray, 
 
 
 @dataclass(frozen=True)
+class SeparableChannel:
+    """One separable (Kleinman-Bylander) channel of a species: ``2l+1`` projector columns ``table(r) Y_lm`` with the
+    sign of their denominator (:meth:`ParsecPseudopotential.separable_channels`).
+
+    ``key`` names the channel's tables (:attr:`ParsecPseudopotential.filtered_projectors` and its slopes): the angular
+    momentum for a table with one projector per channel, a pair ``(l, n)`` for a table with several
+    (:class:`~parsec_python.Pseudopotential.upf.UpfPseudopotential`).  ``label_offset`` is added to the harmonic index
+    in the projector labels ``(atom, l, label_offset + m)``, so that the labels of several projectors of one ``l``
+    differ (0 for the first, ``2l+1`` for the second, ...)."""
+
+    angular_momentum: int
+    key: object
+    label_offset: int
+    table: np.ndarray
+    sign: float
+
+
+def separable_channels_of(potential, local_l: int) -> tuple[SeparableChannel, ...]:
+    """:meth:`ParsecPseudopotential.separable_channels` of ``potential``; for an object without that method (a table
+    of another reader) the channels of its ``radial_wavefunctions`` and ``radial_projector``, as the builders took
+    them before."""
+
+    method = getattr(potential, "separable_channels", None)
+    if method is not None:
+        return method(local_l)
+    return tuple(
+        SeparableChannel(angular_momentum, angular_momentum, 0, *potential.radial_projector(angular_momentum, local_l))
+        for angular_momentum in sorted(potential.radial_wavefunctions)
+        if angular_momentum != local_l
+    )
+
+
+@dataclass(frozen=True)
 class ParsecPseudopotential:
     """One norm-conserving PARSEC pseudopotential.
 
@@ -535,9 +568,35 @@ class ParsecPseudopotential:
             projector[:8] = projector[16]
         return projector, float(np.sign(denominator))
 
+    def separable_channels(self, local_l: int) -> tuple[SeparableChannel, ...]:
+        """The separable channels of the species in the column order of the projectors: one per channel ``l`` of the
+        file but the local one, ascending, with the table and sign of :meth:`radial_projector` (key ``l``, label offset
+        0).  Every builder of projectors and of their gradients reads the channels here, so that a table with several
+        projectors per channel (UPF) takes the same routes."""
+
+        return tuple(
+            SeparableChannel(angular_momentum, angular_momentum, 0, *self.radial_projector(angular_momentum, local_l))
+            for angular_momentum in sorted(self.radial_wavefunctions)
+            if angular_momentum != local_l
+        )
+
     @property
     def has_spin_orbit_channels(self) -> bool:
         return bool(self.spin_orbit_channel_potentials)
+
+    def spin_orbit_pair_sets(self, local_l: int) -> tuple[dict[int, tuple[np.ndarray, np.ndarray, float]], ...]:
+        """The spin-orbit projector pairs ``{l: (vionr, vsor, sign)}`` of the species, one dictionary per set of the
+        eight columns (l = 1 and 2) of :class:`~parsec_python.Eigensolvers.perturbative_soc.AtomSpinOrbitProjectors`:
+        one set of :meth:`spin_orbit_projectors` for a relativistic POTRE file, several for a fully relativistic UPF
+        file with several projectors per ``(l, j)``."""
+
+        return (
+            {
+                angular_momentum: self.spin_orbit_projectors(angular_momentum, local_l)
+                for angular_momentum in (1, 2)
+                if angular_momentum in self.spin_orbit_channel_potentials
+            },
+        )
 
     def spin_orbit_projectors(
         self, angular_momentum: int, local_l: int

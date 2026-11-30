@@ -2342,11 +2342,16 @@ def run_exchange_tiles(
     return timing
 
 
-def sector_exchange_energies(orbitals: ChannelOrbitals, applied: list, sectors=None) -> dict[int, float]:
+def sector_exchange_energies(
+    orbitals: ChannelOrbitals, applied: list, sectors=None, positions: dict | None = None
+) -> dict[int, float]:
     """``sum_i f_i <q_i|W_i>`` of every sector (index into ``orbitals.sectors``; unscaled).
 
     ``sectors`` limits the sum to those indices (the sectors an MPI rank
-    owns); a sector without occupied states gives nothing.
+    owns); a sector without occupied states gives nothing.  ``positions``:
+    the sorted columns a sector's ``W`` holds where it holds fewer than its
+    states (the ACE columns of the interpolated exchange, every occupied
+    state among them), ``None`` for every column.
     """
 
     from ..backends.cupy import require_cupy
@@ -2362,10 +2367,17 @@ def sector_exchange_energies(orbitals: ChannelOrbitals, applied: list, sectors=N
         occupied = np.flatnonzero(partner[sector.states] > exchange_occupation_threshold())
         if not occupied.size:
             continue
+        columns = occupied
+        held = None if positions is None else positions.get(index)
+        if held is not None and int(np.size(held)) < int(sector.local.size):
+            held = np.asarray(held, dtype=np.int64)
+            columns = np.searchsorted(held, occupied)
+            if np.any(columns >= held.size) or np.any(held[np.minimum(columns, held.size - 1)] != occupied):
+                raise ValueError("the columns of W do not hold every occupied state")
         with cp.cuda.Device(sector.device):
             # (a sector of weighted sectors with one occupied state: a dot product, OrbitalSector.products)
             products = sector.products(
-                cp, occupied, applied[index][:, occupied], diagonal=True, single_dot=orbitals.weighting is not None
+                cp, occupied, applied[index][:, columns], diagonal=True, single_dot=orbitals.weighting is not None
             )
             values[index] = float(cp.asnumpy(products) @ weights[occupied])
     return values
@@ -2928,7 +2940,10 @@ def compress_device_exchange(
 
     cp, _ = require_cupy()
     orbitals = application.orbitals
-    if len(application.columns) != orbitals.state_count:
+    # The ACE of chosen columns per sector (the interpolated exchange, PARSEC_FOCK_ISDF_ACE: the occupied states and
+    # the lowest empty ones); None: every orbital of the block.
+    subsets = getattr(application, "ace_positions", None)
+    if subsets is None and len(application.columns) != orbitals.state_count:
         raise ValueError("ACE needs V_x applied to every orbital of the block")
     started = perf_counter()
     projectors: dict = {}
@@ -2938,8 +2953,18 @@ def compress_device_exchange(
         if sectors is not None and index not in sectors:
             continue
         applied = application.applied[index]
+        positions = np.arange(sector.local.size)
+        subset = None if subsets is None else subsets.get(index)
         with cp.cuda.Device(sector.device):
-            overlap = -sector.products(cp, np.arange(sector.local.size), applied)
+            if subset is not None and subset.size < sector.local.size:
+                if not subset.size:
+                    application.applied[index] = None
+                    continue
+                positions = np.asarray(subset, dtype=np.int64)
+                if int(applied.shape[1]) != int(positions.size):
+                    # (the interpolated exchange cuts its W to these columns already: exchange_isdf.consistent_columns)
+                    applied = cp.asfortranarray(applied[:, cp.asarray(positions)])
+            overlap = -sector.products(cp, positions, applied)
             scale = float(cp.abs(overlap).max()) if overlap.size else 0.0
             if scale > 0.0:
                 asymmetry = max(asymmetry, float(cp.abs(overlap - overlap.T).max()) / scale)
@@ -2964,7 +2989,7 @@ def compress_device_exchange(
             cp.cuda.get_current_stream().synchronize()
         projectors[sector.representation] = applied
         application.applied[index] = None
-        rank += int(sector.local.size)
+        rank += int(positions.size)
     return DeviceCompressedExchange(
         projectors=projectors,
         fraction=float(fraction),

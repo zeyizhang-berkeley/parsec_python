@@ -207,7 +207,18 @@ class SwitchAndRefusalTests(unittest.TestCase):
 
         with mock.patch.dict(os.environ, {"PARSEC_GAMMA_SPIN_SECTORS": "auto", "PARSEC_SPIN_SECTOR_FORCES": "auto"}):
             self.assertTrue(route())
+            # --mpi: the k-point pools of before (PARSEC_MPI_GAMMA_SPIN=off, the default); on: the single point on
+            # every rank as in one process, its forces and moves on the pools
             self.assertFalse(route(mpi=True))
+            with mock.patch.dict(os.environ, {"PARSEC_MPI_GAMMA_SPIN": "on"}):
+                self.assertTrue(route(mpi=True))
+                self.assertTrue(route())
+                self.assertFalse(route(replace(translation, compute_forces=True), mpi=True))
+                self.assertFalse(route(mpi=True, cupy=False))
+                with mock.patch.dict(os.environ, {"PARSEC_GAMMA_SPIN_SECTORS": "off"}):
+                    self.assertFalse(route(mpi=True))
+            with mock.patch.dict(os.environ, {"PARSEC_MPI_GAMMA_SPIN": "pools"}), self.assertRaises(ValueError):
+                route()
             self.assertFalse(route(cupy=False))
             for name, value in (
                 ("restart_run", True),
@@ -387,12 +398,43 @@ class SwitchAndRefusalTests(unittest.TestCase):
             mock.patch.object(cli, "resolve_backend", return_value=SimpleNamespace(selected="cupy")),
         ):
             self.assertTrue(cli._gamma_spin_on_device(arguments, self.translation))
+            # (--mpi: the k-point pools; PARSEC_MPI_GAMMA_SPIN=on: every rank as one process)
             self.assertFalse(cli._gamma_spin_on_device(SimpleNamespace(backend="auto", mpi=True), self.translation))
+            with mock.patch.dict(os.environ, {"PARSEC_MPI_GAMMA_SPIN": "on"}):
+                self.assertTrue(
+                    cli._gamma_spin_on_device(SimpleNamespace(backend="auto", mpi=True), self.translation)
+                )
         with (
             mock.patch.dict(os.environ, {"PARSEC_GAMMA_SPIN_SECTORS": "auto"}),
             mock.patch.object(cli, "resolve_backend", return_value=SimpleNamespace(selected="native")),
         ):
             self.assertFalse(cli._gamma_spin_on_device(arguments, self.translation))
+
+
+class RankDeviceShareTests(unittest.TestCase):
+    """PARSEC_MPI_GAMMA_SPIN=on: the ranks of a node share its GPUs (gamma_spin.rank_device_share)."""
+
+    def test_the_share_of_each_rank(self) -> None:
+        share = gamma_spin.rank_device_share
+        self.assertEqual([share(range(4), rank, 2) for rank in range(2)], [(0, 1), (2, 3)])
+        self.assertEqual([share(range(4), rank, 4) for rank in range(4)], [(0,), (1,), (2,), (3,)])
+        # fewer GPUs than ranks: the rule of the k-point solvers, device_ids[local_rank % len]
+        self.assertEqual([share((0, 1), rank, 4) for rank in range(4)], [(0,), (1,), (0,), (1,)])
+        # more GPUs than a whole multiple: the rest stay idle
+        self.assertEqual([share(range(4), rank, 3) for rank in range(3)], [(0,), (1,), (2,)])
+        self.assertEqual(share((2, 3), 0, 1), (2, 3))
+
+    def test_the_setting_of_the_rank(self) -> None:
+        setting = gamma_spin.rank_devices_setting_for
+        two = SimpleNamespace(local_rank=1, ranks_per_node=2)
+        self.assertEqual(setting(two, 4, None), "2,3")
+        self.assertEqual(setting(two, 4, "auto"), "2,3")
+        self.assertEqual(setting(two, 4, "0,2"), "2")
+        self.assertIsNone(setting(two, 4, "current"))
+        self.assertIsNone(setting(SimpleNamespace(local_rank=0, ranks_per_node=1), 4, None))
+        self.assertIsNone(setting(None, 4, None))
+        # a rank that sees one GPU (CUDA_VISIBLE_DEVICES per rank) keeps it
+        self.assertIsNone(setting(two, 1, None))
 
 
 class GuardGroupOfACellTests(unittest.TestCase):

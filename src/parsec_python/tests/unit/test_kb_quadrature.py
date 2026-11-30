@@ -197,7 +197,8 @@ class KbQuadratureSetupKeyTests(unittest.TestCase):
 
         def key(value):
             digest = hashlib.sha256()
-            with _env(value):
+            # the tables of the files: the key of the default filter (PARSEC_LOCAL_FILTER=all) holds its value too
+            with _env(value), mock.patch.dict(os.environ, {"PARSEC_LOCAL_FILTER": "off"}):
                 hash_pseudopotential_setup(digest, specification)
             return digest.hexdigest()
 

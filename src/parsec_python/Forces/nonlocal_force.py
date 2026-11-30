@@ -36,6 +36,7 @@ from ..Pseudopotential.radial_derivatives import (
     linear_projector_slope,
     linear_slope_setting,
     radial_projector_with_derivative,
+    separable_channel_slopes,
     spline_derivative,
 )
 from ..V_ion import NonlocalProjectorOperator
@@ -235,7 +236,8 @@ def build_nonlocal_projector_gradients(
     labels: list[tuple[int, int, int]] = []
     column = 0
     sqrt_dv = np.sqrt(grid.volume_element)
-    tables: dict[tuple[str, int], tuple] = {}
+    tables: dict[tuple[str, object], tuple] = {}
+    channel_slopes: dict[str, list] = {}  # separable_channel_slopes of each species
 
     for atom_index in _selected_atoms(atoms, atom_indices):
         atom = atoms[atom_index]
@@ -255,15 +257,14 @@ def build_nonlocal_projector_gradients(
         inverse = 1.0 / clamped
         unit = relative * inverse[:, None]
 
-        for angular_momentum in sorted(potential.radial_wavefunctions):
-            if angular_momentum == local_l:
-                continue
+        if atom.symbol not in channel_slopes:
+            channel_slopes[atom.symbol] = separable_channel_slopes(potential, local_l)
+        for channel, channel_slope in channel_slopes[atom.symbol]:
+            angular_momentum = channel.angular_momentum
             # The radial tables belong to the species, not to the atom.
-            key = (atom.symbol, angular_momentum)
+            key = (atom.symbol, channel.key)
             if key not in tables:
-                radial_grid, radial_slope, sign = radial_projector_with_derivative(
-                    potential, angular_momentum, local_l
-                )
+                radial_grid, radial_slope, sign = channel.table, channel_slope, channel.sign
                 spline = (
                     ParsecRadialSpline.from_positive_grid(
                         potential.radii, radial_grid, grid.settings.stencil_half_width
@@ -285,7 +286,7 @@ def build_nonlocal_projector_gradients(
             )
             for harmonic_index in range(2 * angular_momentum + 1):
                 signs.append(sign)
-                labels.append((atom_index, angular_momentum, harmonic_index))
+                labels.append((atom_index, angular_momentum, channel.label_offset + harmonic_index))
                 gradient = sqrt_dv * (
                     radial[:, None] * harmonic_gradients[:, harmonic_index, :]
                     + (slope * harmonics[:, harmonic_index])[:, None] * unit
@@ -489,7 +490,8 @@ def build_periodic_projector_gradients(
     labels: list[tuple[int, int, int]] = []
     column = 0
     sqrt_dv = np.sqrt(grid.volume_element)
-    tables: dict[tuple[str, int], tuple] = {}
+    tables: dict[tuple[str, object], tuple] = {}
+    channel_slopes: dict[str, list] = {}  # separable_channel_slopes of each species
 
     for atom_index in _selected_atoms(atoms, atom_indices):
         atom = atoms[atom_index]
@@ -531,14 +533,13 @@ def build_periodic_projector_gradients(
         if not images:
             continue
 
-        for angular_momentum in sorted(potential.radial_wavefunctions):
-            if angular_momentum == local_l:
-                continue
-            key = (atom.symbol, angular_momentum)
+        if atom.symbol not in channel_slopes:
+            channel_slopes[atom.symbol] = separable_channel_slopes(potential, local_l)
+        for channel, channel_slope in channel_slopes[atom.symbol]:
+            angular_momentum = channel.angular_momentum
+            key = (atom.symbol, channel.key)
             if key not in tables:
-                radial_grid, radial_slope, sign = radial_projector_with_derivative(
-                    potential, angular_momentum, local_l
-                )
+                radial_grid, radial_slope, sign = channel.table, channel_slope, channel.sign
                 spline = (
                     ParsecRadialSpline.from_positive_grid(
                         potential.radii, radial_grid, grid.settings.stencil_half_width
@@ -552,7 +553,7 @@ def build_periodic_projector_gradients(
             column += len(channel_columns)
             for harmonic_index in range(len(channel_columns)):
                 signs.append(sign)
-                labels.append((atom_index, angular_momentum, harmonic_index))
+                labels.append((atom_index, angular_momentum, channel.label_offset + harmonic_index))
 
             for support_rows, unit, clamped, inverse, phase, inside in images:
                 if spline is not None:

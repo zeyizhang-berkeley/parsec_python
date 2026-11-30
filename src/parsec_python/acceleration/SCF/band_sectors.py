@@ -38,6 +38,8 @@ from typing import Callable
 
 import numpy as np
 
+from ..Hamiltonian.device_bloch import kpoint_host_memory_setting
+
 _SWITCH = "PARSEC_BAND_KPOINT_SECTORS"
 # what the last call of solve_band_sectors did (last_band_sector_record), for the log of the band stage
 _LAST_RECORD: dict = {}
@@ -447,6 +449,12 @@ def solve_band_sectors(
                     of_reported = of_reported and not in_sectors
                     values = solver.solve({"V": potential}, degree)
                     norms = solver.residuals()
+            if kpoint_host_memory_setting() == "auto":
+                # PARSEC_KPOINT_HOST_MEMORY=auto: the sector operators of the chunk's k-points go with its solver, not when
+                # the garbage collector finds the reference cycles that hold them (3.4 GB of a 1,728-atom diamond cube)
+                for part in parts:
+                    if part is not None:
+                        part.release_operators()
             for offset, k_index in enumerate(indices):
                 levels = np.asarray(values[offset], dtype=np.float64)[: int(number_of_states)]
                 eigenvalues[k_index, : levels.size] = levels

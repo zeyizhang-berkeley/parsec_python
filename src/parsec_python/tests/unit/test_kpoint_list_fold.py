@@ -413,8 +413,11 @@ class MeshGuardTests(_Directory):
 
     def test_a_mesh_without_such_a_level_is_untouched(self) -> None:
         text = _text(cell="fcc", spacing=0.6, **_SCALAR).replace("Expansion_Order: 6", "Expansion_Order: 12")
-        translation = self.parse(text)
-        off = self.parse(text, {"PARSEC_KPOINT_MESH_GUARD": "off"})
+        # (the guard alone: PARSEC_FORTRAN_MESH_WEDGE takes the exact wedge of this mesh by default,
+        # test_fortran_mesh_wedge)
+        wedge = {"PARSEC_FORTRAN_MESH_WEDGE": "off"}
+        translation = self.parse(text, wedge)
+        off = self.parse(text, {**wedge, "PARSEC_KPOINT_MESH_GUARD": "off"})
         self.assertTrue(translation.routines.fortran)
         self.assertFalse(translation.problem.kpoint_shortest_representatives)
         self.assertEqual(self.notes(translation), [])

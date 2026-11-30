@@ -296,10 +296,20 @@ class CutMultipletTests(unittest.TestCase):
     full grid, whether the sectors list 21 states (PARSEC_WEIGHTED_STATE_COUNT=auto: the triplet shares the state
     left, and the SCF has the full grid's levels and Fermi level) or its 22 partners (off).  (The full grid, which
     solves two of the three partners, stalls at a residual of about 2e-8 and ends unconverged after Max_Iter, as
-    before; the sectors converge.)"""
+    before; the sectors converge.)
+
+    The two empty triplets above the gap are the halves of the six-fold folded X level of diamond, which the grid
+    splits: 18 points per side put a/4 at 4.5 spacings, so the grid lacks the inversion about a bond centre (16, 20
+    and 24 points per side keep the level six-fold).  The weighted sectors take solved states of one weight within
+    1e-4 Ry of the last one as one level, rightly for a split as small as the one the local potential and projectors
+    filtered to the grid leave (the default since 2026-11-24: 1.95e-5 Ry): they share the five states left over both
+    halves, and the Fermi level in the gap of 5.5e-2 Ry lies 9.7e-7 Ry from that of the full grid, which takes three
+    and two of them (the energies 1e-10 Ry apart).  This test is about a cut triplet of its own, so it runs with the
+    tables as they are read (``PARSEC_LOCAL_FILTER=off``), where the two halves lie 5.23e-4 Ry apart."""
 
     def test_the_bands_get_the_states_and_the_fermi_level_of_the_full_grid(self) -> None:
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as name:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as name, \
+                mock.patch.dict(os.environ, {"PARSEC_LOCAL_FILTER": "off"}):
             root = Path(name)
             full = _run(root / "full", BANDS, "off", settings=CUT_SETTINGS)
             sectors = _run(root / "sectors", BANDS, "auto", settings=CUT_SETTINGS)

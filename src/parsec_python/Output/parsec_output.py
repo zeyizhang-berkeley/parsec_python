@@ -269,10 +269,12 @@ def hybrid_mesh_route_lines(record) -> list[str]:
         )
     # the energies of the two routes of a metal are not comparable (both NOTEs at the end of a Fock loop)
     comparison = [
-        "       That lower state is an artefact of the finite mesh (the exchange of a state at one k-point with itself",
-        "       favours integer occupations; it falls with the mesh and the smearing): at a tight Exx_Tolerance, a",
-        "       coarse mesh and a low Fermi_Temp the energies of structures run on the time-reversal pairs (a structure",
-        "       of lower symmetry, molecular dynamics, manual movements, spin with forces, a Kpoint_List, a slab,",
+        "       For the band of a metal that lower state is an artefact of the finite mesh (the exchange of a state at",
+        "       one k-point with itself favours integer occupations; it falls with the mesh and the smearing); a",
+        "       localized level (the pi* level of a molecule in a box) breaks for real, and the time-reversal pairs",
+        "       (PARSEC_HYBRID_KPOINT_WEDGE=off) hold that state.  At a tight Exx_Tolerance, a coarse mesh and a low",
+        "       Fermi_Temp the energies of structures run on the time-reversal pairs (a structure of lower symmetry,",
+        "       molecular dynamics, manual movements, spin with forces, a Kpoint_List, a slab,",
         "       PARSEC_HYBRID_KPOINT_WEDGE=off) are not comparable with those of structures that keep a group and run",
         "       on the wedge, and the forces of the wedge are the slope of the free energy only along displacements",
         "       that keep a subgroup of the wedge's operations.",
@@ -297,22 +299,51 @@ def hybrid_mesh_route_lines(record) -> list[str]:
             if record.pairs_points and record.mesh_points
             else "the time-reversal pairs of the mesh"
         )
+        from ..SCF.wedge_levels import LEVEL_CHANGE_NOTE, wedge_levels_setting
+
+        # PARSEC_HYBRID_WEDGE_LEVELS=auto: the density matrix of each k-point of the wedge is averaged over the
+        # operations its images need in the exchange
+        partners = wedge_levels_setting() != "off"
+        level_change = float(getattr(record, "level_change", 0.0) or 0.0)
+        averaged = (
+            [
+                "       At its last inner loop the average over the operations the images need changed a density "
+                f"matrix of a k-point by {level_change:.2E}:",
+                "       the state the Fock loop approached breaks the symmetry of the wedge (a localized level breaks "
+                "for real), and the",
+                "       time-reversal pairs (PARSEC_HYBRID_KPOINT_WEDGE=off) hold that state.",
+            ]
+            if partners and level_change > LEVEL_CHANGE_NOTE
+            else []
+        )
         unstable = (
             [
                 f"       Its Fock loop became unstable at outer iteration {instability} (dexx rose tenfold): a level may "
                 "have broken",
-                "       within the little group of its k-point, which the wedge allows.",
+                "       within the little group of its k-point, which the wedge allows under "
+                "PARSEC_HYBRID_WEDGE_LEVELS=off.",
             ]
-            if instability is not None
-            else []
+            if instability is not None and not partners
+            else (
+                [f"       Its Fock loop became unstable at outer iteration {instability} (dexx rose tenfold)."]
+                if instability is not None
+                else []
+            )
+        )
+        alike = (
+            "equivalent k-points of the mesh are filled alike and the exchange takes the density matrix of each "
+            "k-point averaged over the operations its images need."
+            if partners
+            else "equivalent k-points of the mesh are filled alike."
         )
         return [
             "",
             f" NOTE: hybrid k-point mesh: the Fock loop on the irreducible wedge of {record.points} k-points "
             f"({record.operations} operations and time reversal)",
             f"       {ends}:",
-            "       a metal, held in the state of the wedge, in which equivalent k-points of the mesh are filled alike.",
+            f"       a metal, held in the state of the wedge, in which {alike}",
             *unstable,
+            *averaged,
             f"       On {pairs} its Fock loop may fill such levels unequally and end lower.",
             *comparison,
             *kept,
@@ -468,6 +499,15 @@ def spin_sector_fallback_lines(record) -> list[str]:
         return [
             "",
             f" NOTE: k-point sectors: {record.reason} (kept):",
+            *(f"       {line}" for line in record.multiplets),
+            "",
+        ]
+    if getattr(record, "route", "spin") == "magnetic_wedge_stability":
+        # PARSEC_MAGNETIC_WEDGE_STABILITY=on: the state of a loop on the wedge of its magnetic group tested
+        return [
+            "",
+            f" NOTE: k-point wedge of the magnetic group: {record.reason}"
+            + (" (kept):" if record.multiplets else "."),
             *(f"       {line}" for line in record.multiplets),
             "",
         ]
@@ -2177,6 +2217,12 @@ def local_filter_lines(potential=None) -> tuple[str, ...]:
             what += " (spin-orbit projectors as the file gives them)"
     else:
         what = "none"
+    from ..Pseudopotential.local_filter import LOCAL_FILTER_MASK_DEFAULT, local_filter_mask_setting
+
+    mask = local_filter_mask_setting()
+    if mask != LOCAL_FILTER_MASK_DEFAULT and what != "none":
+        # PARSEC_LOCAL_FILTER_MASK; the default keeps the line of before
+        what += f" (local potential: the {mask} mask, PARSEC_LOCAL_FILTER_MASK)"
     lines = [f"  Fourier filter         : {what} (PARSEC_LOCAL_FILTER=off: the tables)"]
     note = getattr(potential, "local_filter_note", "") if potential is not None else ""
     if note:
@@ -2706,6 +2752,8 @@ class ParsecTextReporter:
                     (
                         "  pseudopotential format : old Martins"
                         if potential.file_format == "martins_old"
+                        else f"  pseudopotential format : {potential.comment}"
+                        if potential.file_format == "upf"
                         else "  pseudopotential format : new Martins"
                     ),
                     f"  pseudopotential file   : {potential.source}",
@@ -3457,6 +3505,7 @@ class ParsecTextReporter:
             else "Maximum SCF iterations reached without convergence."
         )
         from .state_truncation import truncated_states_note
+        from ..SCF.meta_gga import vtau_floor_note
 
         lines = [
             # The TS report of parsec.F90 after convergence (Van_Der_Waals).
@@ -3466,6 +3515,8 @@ class ParsecTextReporter:
             status,
             # (a loop that did not converge with its highest computed state occupied: States_Num may cut a multiplet)
             *truncated_states_note(result),
+            # (a meta-GGA whose mixed vtau the floor held: PARSEC_META_GGA_VTAU_FLOOR)
+            *vtau_floor_note(result),
             "",
             (
                 "Time for self-consistent field [sec] : "
@@ -4033,6 +4084,7 @@ class ParsecTextReporter:
             else "Maximum SCF iterations reached without convergence."
         )
         from .state_truncation import truncated_states_note
+        from ..SCF.meta_gga import vtau_floor_note
 
         lines = [
             # The TS report of parsec.F90 after convergence (Van_Der_Waals).
@@ -4041,6 +4093,8 @@ class ParsecTextReporter:
             *hybrid_finish_lines(result),
             status,
             *truncated_states_note(result),
+            # (a meta-GGA whose mixed vtau the floor held: PARSEC_META_GGA_VTAU_FLOOR)
+            *vtau_floor_note(result),
             "",
             f"Time for self-consistent field [sec] : {elapsed_seconds:10.2f}",
             *self._extended_driver_dipole_lines(
@@ -4330,6 +4384,7 @@ class ParsecTextReporter:
             else "Maximum SCF iterations reached without convergence."
         )
         from .state_truncation import truncated_states_note
+        from ..SCF.meta_gga import vtau_floor_note
 
         lines = [
             # The TS report of parsec.F90 after convergence (Van_Der_Waals).
@@ -4339,6 +4394,8 @@ class ParsecTextReporter:
             status,
             # (the spinors of every k-point: a highest computed spinor occupied in a loop that did not converge)
             *truncated_states_note(result),
+            # (a meta-GGA whose mixed vtau the floor held: PARSEC_META_GGA_VTAU_FLOOR)
+            *vtau_floor_note(result),
             "",
             f"Time for self-consistent field [sec] : {elapsed_seconds:10.2f}",
             "",

@@ -44,7 +44,8 @@ def sector_warm_growth_setting() -> str:
 
     ``auto`` starts the CHEBFF first solve of a sector that grows in the spectral bracket from its saved vectors
     and new random columns, where a later pass has refined those vectors.  The vectors of the first solve of a run,
-    which no later pass refined, are not kept.  A CHEBDAV first solve (the input default) grows as before: it draws
+    which no later pass refined, are not kept, except those of a first solve from the pseudo-atomic start whose
+    functions cannot fill the larger basis (``CuPyEigvalSolver.allow_atomic_regrow``).  A CHEBDAV first solve (the input default) grows as before: it draws
     a new trial block only when fewer than a block of active vectors remain, so it would read only the first six
     saved columns, and from those it ran out of its outer restarts in metals (fcc Al of 108 atoms: 14 -> 25 SCF
     steps).  ARPACK has no start block.  ``off`` starts every growth from random vectors, as before.

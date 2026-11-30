@@ -69,6 +69,30 @@ class DeviceChebFFResult:
     # What the Ritz step of each cycle handed over where a hand-over was
     # asked for (PARSEC_CUPY_RITZ_HANDOVER): plain records, else empty.
     handover_cycles: tuple = ()
+    # Whether the trial basis was the pseudo-atomic start (PARSEC_ATOMIC_START): a growth of the sector before any
+    # later pass then takes the start again (CuPyEigvalSolver.allow_atomic_regrow).
+    atomic_filled: bool = False
+
+
+def atomic_fallback(operator: Any, reason: str) -> None:
+    """Count a first solve whose atomic start :func:`atomic_start_worse` refused: it starts again from random vectors."""
+
+    stats = getattr(operator, "timing_stats", None)
+    if stats is not None and hasattr(stats, "atomic_start_fallbacks"):
+        stats.atomic_start_fallbacks += 1
+    try:
+        operator.atomic_start_fallback = str(reason)
+    except AttributeError:
+        pass
+
+
+def atomic_growth_random(operator: Any) -> None:
+    """Count a growth of a first solve from the start that found neither the start of its larger count nor the
+    columns kept for it: it starts from random vectors (``parsec.out`` says how often)."""
+
+    stats = getattr(operator, "timing_stats", None)
+    if stats is not None and hasattr(stats, "atomic_start_growth_random"):
+        stats.atomic_start_growth_random += 1
 
 
 def first_solve_modes(handover: str, cycles: int) -> tuple[str, ...]:
@@ -139,8 +163,39 @@ def run_chebff(
     random stream is not drawn then), their Ritz values set the first window,
     and the cycles are those of ``PARSEC_ATOMIC_START_CYCLES``, one more of
     ``FF_MaxIter`` while the values still move (``atomic_values_moving``).
+    A start that :func:`atomic_start_worse` finds clearly worse (before the
+    first cycle and after the last) is dropped, and the solve runs again from
+    the random vectors of ``atomic_start=False``, bit for bit.
     """
 
+    from parsec_python.Eigensolvers.atomic_start import AtomicStartWorse
+
+    reason = None
+    try:
+        return _run_chebff(
+            operator, wanted_states, settings=settings, spectral_bound=spectral_bound, handover=handover,
+            start_columns=start_columns, atomic_start=atomic_start,
+        )
+    except AtomicStartWorse as error:
+        reason = str(error)
+    # (outside the handler: its traceback would keep the arrays of the refused start)
+    atomic_fallback(operator, reason)
+    return _run_chebff(
+        operator, wanted_states, settings=settings, spectral_bound=spectral_bound, handover=handover,
+        start_columns=start_columns, atomic_start=False,
+    )
+
+
+def _run_chebff(
+    operator: Any,
+    wanted_states: int,
+    *,
+    settings: ChebFFSettings,
+    spectral_bound: LanczosBoundResult | None,
+    handover: str,
+    start_columns: SavedColumns | None,
+    atomic_start: bool,
+) -> DeviceChebFFResult:
     cp, _ = require_cupy()
     dimension = int(operator.shape[0])
     if tuple(operator.shape) != (dimension, dimension):
@@ -151,14 +206,26 @@ def run_chebff(
 
     basis_generator = LapackRandom(settings.basis_seed)
     atomic = None
-    if start_columns is None and atomic_start:
+    # (a growth of a first solve from the start: the start of the larger count, else the columns kept for it)
+    regrow = bool(getattr(operator, "atomic_start_regrow", False))
+    if atomic_start and (start_columns is None or regrow):
         # PARSEC_ATOMIC_START: the trial basis from the pseudo-atomic orbitals where they fill it
         # (Eigensolvers/atomic_start.py), without PARSEC's random stream, whatever the cycles orthonormalize by (QR or
         # the generalized Ritz solve of PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ=1; auto's guards in operator_atomic_start)
         from .atomic_start import operator_atomic_start
 
         atomic = operator_atomic_start(operator, wanted_states)
+    if regrow and atomic is None and start_columns is None:
+        atomic_growth_random(operator)
+    # (a start of fewer columns than the basis: they lead the random columns, and the solve runs as from random)
+    partial = atomic if atomic is not None and getattr(atomic, "partial", False) else None
+    if partial is not None:
+        atomic = None
+        stats = getattr(operator, "timing_stats", None)
+        if stats is not None and hasattr(stats, "atomic_start_partial"):
+            stats.atomic_start_partial += 1
     if atomic is not None:
+        start_columns = None
         vectors = cp.empty((dimension, wanted_states), dtype=cp.float64, order="F")
         atomic.write_into(vectors, 0, settings.random_seed)
         # (the start's arrays and the chunks of its columns back to the device before the filter allocates)
@@ -176,6 +243,11 @@ def run_chebff(
         )
         vectors = cp.asarray(host_trial, dtype=cp.float64, order="F")
         del host_trial
+    if partial is not None:
+        partial.write_into(vectors[:, : int(partial.count)], 0, settings.random_seed)
+        partial.release()
+    seeded = atomic is not None or partial is not None
+    del partial
     if start_columns is not None:
         place_saved_columns(vectors, start_columns)
 
@@ -194,18 +266,28 @@ def run_chebff(
     lower_bound = _initial_filter_lower_bound(smallest_ritz, upper_bound)
     filled = atomic is not None
     previous_values = None if atomic is None else np.asarray(atomic.values)
+    from parsec_python.Eigensolvers.atomic_start import (
+        AtomicStartWorse,
+        atomic_first_cycles,
+        atomic_start_worse,
+        atomic_values_moving,
+    )
+
+    start_values = previous_values
     if filled:
         # The Ritz values of the atomic start, which fills the basis, set the first window as a cycle's would.
         smallest_ritz = float(atomic.values[0])
         lower_bound, upper_bound = _updated_filter_bounds(
             lower_bound, upper_bound, smallest_ritz, float(atomic.values[-1])
         )
+        refusal = atomic_start_worse(start_values, float(bound.lower_bound), lower_bound, upper_bound)
+        if refusal is not None:
+            del vectors, atomic
+            raise AtomicStartWorse(refusal)
     del atomic
     # PARSEC_ATOMIC_START_CYCLES: fewer cycles where the atomic start fills the basis, one more of the input's while
     # its values still move (atomic_values_moving); the triangular hand-over plans its cycles ahead and keeps the
     # input's
-    from parsec_python.Eigensolvers.atomic_start import atomic_first_cycles, atomic_values_moving
-
     extendable = filled and handover == "rotation"
     filter_cycles = atomic_first_cycles(settings.filter_cycles, extendable)
     records: list[ChebFFCycle] = []
@@ -331,6 +413,13 @@ def run_chebff(
         )
 
     assert last_ritz is not None
+    if filled:
+        refusal = atomic_start_worse(
+            start_values, float(bound.lower_bound), lower_bound, upper_bound, cp.asnumpy(last_ritz.eigenvalues)
+        )
+        if refusal is not None:
+            del vectors, last_ritz, eigenvalues
+            raise AtomicStartWorse(refusal)
     state = DeviceChebFFState(
         operator_dimension=dimension,
         wanted_states=wanted_states,
@@ -348,6 +437,7 @@ def run_chebff(
         cycles=tuple(records),
         last_rayleigh_ritz=last_ritz,
         handover_cycles=tuple(handover_cycles),
+        atomic_filled=seeded,
     )
 
 
