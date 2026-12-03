@@ -1138,6 +1138,12 @@ def _geometry_terms(
         ionic_potential = slab_local_ionic_potential(
             grid, atoms, pseudopotentials, problem.pseudopotentials, negative_laplacian, problem.hartree
         )
+        # the tail of every UPF table beyond its split out to 10 bohr, over the in-plane images
+        from ..V_ion.upf_tail import add_real_space_tail
+
+        ionic_potential = add_real_space_tail(
+            ionic_potential, grid, atoms, pseudopotentials, problem.pseudopotentials, lattice_vectors
+        )
     else:
         ionic_potential = ewald_local_ionic_potential(
             grid, atoms, pseudopotentials, problem.pseudopotentials, lattice_vectors

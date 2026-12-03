@@ -70,6 +70,19 @@ MESH_A = 1.0e-4
 MESH_B = 0.005
 #: Relative size of an off-diagonal ``D_ij`` below which a block counts as diagonal (and keeps the file's projectors).
 DIAGONAL_TOLERANCE = 1.0e-12
+#: The split of the local potential of a UPF file (:func:`_local_tail_split`).  Where the outer half of the table is
+#: ``-2 Z/r`` to ``_SPLIT_NOISE_LIMIT x 2 Z`` the split is the Coulomb tail of the noise rule of
+#: :func:`parsec_python.V_ion.ionic_potential.coulomb_tail_radius` (``|r V + 2 Z|`` within ten times its largest value
+#: over the outer half, never below ``1e-10 x 2 Z``); a table whose outer half deviates more (the PseudoDojo Cu and Zn
+#: tables rise to 3e-3 and 3e-4 over their last bohr, the light elements carry 6e-6 to 2e-5) splits after the last
+#: sample of its inner half with ``|r V + 2 Z| > _SPLIT_FALLBACK x 2 Z``.
+_SPLIT_NOISE_FACTOR = 10.0
+_SPLIT_PRECISION = 1.0e-10
+_SPLIT_NOISE_LIMIT = 1.0e-6
+_SPLIT_FALLBACK = 1.0e-5
+#: Samples of the logarithmic mesh that a split keeps below the end of the table, so that the spline of the local
+#: potential hands over to ``-2 Z/r`` (``SPLINE_COULOMB_TAIL_ADVANCE`` samples past the split) inside its table.
+_SPLIT_MARGIN = 16
 
 _TRUE = {"t", "true", ".true.", "1", "yes"}
 
@@ -159,6 +172,15 @@ class UpfPseudopotential(ParsecPseudopotential):
     fully_relativistic: bool = False
     spin_orbit_requested: bool = False
     upf_version: str = ""
+    #: The local potential beyond its split (:func:`_local_tail_split`), which the table of :attr:`channel_potentials`
+    #: leaves out (``-2 Z/r`` there): ``r V + 2 Z`` of the file at its own radii from the split to ``r(msh)`` (zero
+    #: below the split), with Simpson weights times ``dr/di`` (``PP_RAB``) over ``1 ... msh`` as Quantum ESPRESSO
+    #: integrates the table (``rcut = 10`` bohr), and the split radius (bohr).  A 3-D periodic cell adds its periodic
+    #: sum in reciprocal space (:mod:`parsec_python.V_ion.upf_tail`); ``None`` for a table without one.
+    local_tail_radii: np.ndarray | None = None
+    local_tail_values: np.ndarray | None = None
+    local_tail_weights: np.ndarray | None = None
+    local_tail_split: float | None = None
 
     @property
     def upf_support_radius(self) -> float:
@@ -484,6 +506,60 @@ def _diagonalized(
     return result
 
 
+def _local_tail_split(radii: np.ndarray, local_potential: np.ndarray, charge: float) -> float:
+    """The radius (a sample of ``radii``) from which the table of a UPF file is taken as ``-2 Z/r``; the rest of the
+    file's local potential out to ``rcut = 10`` bohr is the tail (:attr:`UpfPseudopotential.local_tail_values`).
+
+    ONCVPSP writes ``r V_loc`` with a noise of 1e-6 to 3e-3 out to the end of its table (the PseudoDojo files), which
+    Quantum ESPRESSO keeps out to ``rcut`` and ABINIT out to the end of the file.  A real-space sum of that noise over
+    the periodic images would reach 10 bohr around every atom (and the clamped end of the spline of the table); the
+    split leaves the table to the radius where it differs from ``-2 Z/r`` by more than the noise (the noise rule of
+    :func:`parsec_python.V_ion.ionic_potential.coulomb_tail_radius`, 1.7 to 3.2 bohr for the PseudoDojo Fe, Co, Ni,
+    Ga and As tables) and the noise beyond it to a sum in reciprocal space.  A table whose outer half deviates by more
+    than ``1e-6 x 2 Z`` (30 of the 120 PseudoDojo v0.4 standard files: Cu 2.9e-3 and Zn 2.8e-4 over their last bohr,
+    the light elements H to F, Al and Cl 6e-6 to 2e-5) splits after the last sample of its inner half with
+    ``|r V + 2 Z| > 1e-5 x 2 Z`` (Cu 1.76, Zn 1.85 bohr).  Never later than :data:`_SPLIT_MARGIN` samples before the
+    end of the table.  Before 2026-12-02 such a table had no Coulomb onset and the periodic sums evaluated its cubic
+    spline out to ``rs(ns-1)`` in every image (fcc Cu -205, diamond -12.9 meV/atom against Quantum ESPRESSO)."""
+
+    two_z = 2.0 * float(charge)
+    scale = max(two_z, 1.0)
+    deviation = np.abs(radii * np.asarray(local_potential, dtype=float) + two_z)
+    latest = radii.size - 1 - _SPLIT_MARGIN
+    outer = radii >= 0.5 * radii[-1]
+    floor = float(np.max(deviation[outer], initial=0.0))
+    following = None
+    if floor <= _SPLIT_NOISE_LIMIT * scale:
+        tolerance = max(_SPLIT_NOISE_FACTOR * floor, _SPLIT_PRECISION * scale)
+        significant = np.flatnonzero(deviation > tolerance)
+        following = int(significant[-1]) + 1 if significant.size else 0
+        if following >= radii.size - 1:
+            following = None
+    if following is None:
+        significant = np.flatnonzero((deviation > _SPLIT_FALLBACK * scale) & ~outer)
+        following = int(significant[-1]) + 1 if significant.size else 0
+    return float(radii[max(0, min(following, latest))])
+
+
+def _qe_tail_mesh(upf_radii: np.ndarray, upf_rab: np.ndarray | None) -> tuple[int, np.ndarray]:
+    """``(msh, w)``: the radii ``1 ... msh`` of the file that Quantum ESPRESSO integrates (``msh`` the first with
+    ``r > rcut = 10`` bohr, made odd by ``2 ((msh + 1)/2) - 1``; ``upflib/read_pseudo.f90``) and the weights of its
+    ``simpson`` there (``rab/3``, ``4 rab/3``, ``2 rab/3``, ..., ``rab/3``)."""
+
+    count = upf_radii.size
+    beyond = np.flatnonzero(upf_radii > TABLE_RADIUS)
+    msh = int(beyond[0]) + 1 if beyond.size else count  # 1-based, as QE's loop leaves it
+    msh = 2 * ((msh + 1) // 2) - 1
+    msh = min(msh, count if count % 2 == 1 else count - 1)
+    rab = np.gradient(upf_radii) if upf_rab is None else np.asarray(upf_rab[:count], dtype=float)
+    factors = np.zeros(msh)
+    for middle in range(1, msh - 1, 2):
+        factors[middle - 1] += 1.0 / 3.0
+        factors[middle] += 4.0 / 3.0
+        factors[middle + 1] += 1.0 / 3.0
+    return msh, factors * rab[:msh]
+
+
 #: A local-only table (no projectors) takes as its cutoff radius the radius from which ``r V_loc`` is ``-2 Z`` to this
 #: share of ``2 Z``.
 LOCAL_ONLY_TOLERANCE = 1.0e-3
@@ -541,6 +617,18 @@ def read_upf_pseudopotential(path: str | Path, *, spin_orbit: bool = False) -> U
 
     local = table("PP_LOCAL", root.find("PP_LOCAL"))
     local_potential = _spline(upf_radii, local, radii)
+    # the split: the table is -2 Z/r from it on, the file's r V + 2 Z beyond it (to QE's r(msh)) is the tail
+    split = _local_tail_split(radii, local_potential, float(header.z_valence))
+    local_potential = np.where(radii >= split, -2.0 * float(header.z_valence) / radii, local_potential)
+    rab_element = None if mesh is None else mesh.find("PP_RAB")
+    upf_rab = None
+    if rab_element is not None and rab_element.text and rab_element.text.split():
+        upf_rab = _values(rab_element, "PP_RAB", source)
+        if upf_rab.size < size:
+            upf_rab = None
+    msh, tail_weights = _qe_tail_mesh(upf_radii, upf_rab)
+    tail_radii = upf_radii[:msh].copy()
+    tail_values = np.where(tail_radii >= split, tail_radii * local[:msh] + 2.0 * float(header.z_valence), 0.0)
 
     nonlocal_block = root.find("PP_NONLOCAL")
     beta_elements = []
@@ -686,6 +774,10 @@ def read_upf_pseudopotential(path: str | Path, *, spin_orbit: bool = False) -> U
         fully_relativistic=header.fully_relativistic,
         spin_orbit_requested=bool(spin_orbit),
         upf_version=header.version,
+        local_tail_radii=tail_radii,
+        local_tail_values=tail_values,
+        local_tail_weights=tail_weights,
+        local_tail_split=split,
     )
 
 

@@ -994,6 +994,15 @@ def _tip_sphere_frame(problem: SinglePointInput, atoms, point_charges):
     return moved_atoms, moved_charges, (offset, spot_charges)
 
 
+def _with_upf_tail(ionic_potential, grid, atoms, pseudopotentials, specifications):
+    """The local ionic potential of a cluster with the tail of every UPF table beyond its split out to 10 bohr
+    (:func:`parsec_python.V_ion.upf_tail.real_space_tail_potential`; the same array without one)."""
+
+    from ..V_ion.upf_tail import add_real_space_tail
+
+    return add_real_space_tail(ionic_potential, grid, atoms, pseudopotentials, specifications)
+
+
 def _with_external_fields(ionic_potential, grid, point_charges, embedding):
     """The local ionic potential with the point charges or the FDET sample field.
 
@@ -1324,6 +1333,7 @@ def prepare_single_point(
             grid, atoms, pseudopotentials, problem.pseudopotentials
         )
     )
+    ionic_potential = _with_upf_tail(ionic_potential, grid, atoms, pseudopotentials, problem.pseudopotentials)
     ionic_potential = _with_external_fields(ionic_potential, grid, point_charges, embedding)
     local_ionic_seconds = time.perf_counter() - stage_start
     stage_start = time.perf_counter()
@@ -1604,6 +1614,9 @@ def complete_single_point(
     ionic_potential = build_local(
         system.grid, system.atoms, system.pseudopotentials, problem.pseudopotentials
     )
+    ionic_potential = _with_upf_tail(
+        ionic_potential, system.grid, system.atoms, system.pseudopotentials, problem.pseudopotentials
+    )
     ionic_potential = _with_external_fields(
         ionic_potential, system.grid, system.point_charges, getattr(system, "embedding", None)
     )
@@ -1770,6 +1783,7 @@ def update_geometry(
     # The point charges stay where they are (parsec.F90 calls ionpot and
     # forceion again after the move); so does a classical FDET field
     # (parsec.F90:2780-2806 reads the same pot.dat again).
+    ionic_potential = _with_upf_tail(ionic_potential, grid, atoms, pseudopotentials, problem.pseudopotentials)
     ionic_potential = _with_external_fields(ionic_potential, grid, point_charges, embedding)
     local_ionic_seconds = time.perf_counter() - stage_start
 

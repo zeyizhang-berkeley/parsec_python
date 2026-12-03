@@ -112,15 +112,26 @@ def periodic_local_forces(
     (unless the splitting parameter ``eta`` is given, which only the readable routine takes).
     """
 
+    terms = None
     if _local_force_provider is not None and eta is None:
-        provided = _local_force_provider(
+        terms = _local_force_provider(
             grid, atoms, potentials, specifications, lattice_vectors, density, xc_potential, tolerance=tolerance
         )
-        if provided is not None:
-            return provided
-    return dense_periodic_local_forces(
-        grid, atoms, potentials, specifications, lattice_vectors, density, xc_potential, eta=eta, tolerance=tolerance
-    )
+    if terms is None:
+        terms = dense_periodic_local_forces(
+            grid, atoms, potentials, specifications, lattice_vectors, density, xc_potential, eta=eta, tolerance=tolerance
+        )
+    return _with_upf_tail(terms, grid, atoms, potentials, specifications, lattice_vectors, density)
+
+
+def _with_upf_tail(terms, grid, atoms, potentials, specifications, lattice_vectors, density):
+    """``terms`` with the force of the tail of the UPF local potentials added to its ionic part: the reciprocal-space
+    series of a 3-D cell, the real-space sums of a slab grid (:func:`parsec_python.V_ion.upf_tail.with_tail_forces`;
+    the same object without a tail)."""
+
+    from ..V_ion.upf_tail import with_tail_forces
+
+    return with_tail_forces(terms, grid, atoms, potentials, specifications, density, lattice_vectors)
 
 
 def dense_periodic_local_forces(

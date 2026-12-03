@@ -1078,7 +1078,8 @@ def self_consistency_estimator(grid, pseudopotentials, specifications, local_for
     """
 
     if local_forces is None:
-        from ..Forces.local import local_forces
+        # the self-consistency term only: the tables' sums without the UPF tail's force (it acts on ``ionic``)
+        from ..Forces.local import _table_local_forces as local_forces
 
     def estimator(density, residual, atoms):
         return local_forces(

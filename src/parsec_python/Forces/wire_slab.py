@@ -753,6 +753,9 @@ def compute_wire_slab_forces(system, result, *, symmetrize: bool = True, operati
         hartree_gradient,
         hartree_potential=hartree_potential,
     )
+    from ..V_ion.upf_tail import with_tail_forces
+
+    local = with_tail_forces(local, system.grid, atoms, system.pseudopotentials, specifications, density)
     if spin_kpoints:
         separable = wire_slab_spin_kpoint_nonlocal_forces(system, result)
     elif kpoints:

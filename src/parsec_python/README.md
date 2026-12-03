@@ -2515,12 +2515,44 @@ Fe, fcc Ni and hcp Co agree within 1.1, 1.4 and 1.8 meV (the 3p levels, split
 by about 1 eV, within 0.6 meV), the z components of the moments within 0.01
 Bohr magnetons, the
 spin-orbit energies `F(SO_PSP) - F(SO_PSP: .false.)` of Fe (-2.502 mRy per
-atom), Ni (-3.476) and Co (-3.052) within 1e-3 mRy, and the free energies
-within 0.8 to 1.5 mRy per atom (Co with the step converged). The filter
-matters for the hard semicore tables: with `PARSEC_LOCAL_FILTER=off` the bcc
-Fe cell of two atoms lies 30 mRy below Quantum ESPRESSO at 0.17 bohr, with
-the filter 1.8 mRy (Ni and Co move by 0.4 and 1.8 mRy); the spin-orbit
-energies agree either way.
+atom), Ni (-3.476) and Co (-3.052) within 1e-3 mRy, and, at 0.12 bohr against
+400 to 500 Ry, the free energies of fcc Ni and hcp Co (scalar, spin average
+and spin-orbit) within 0.1 meV per atom and those of bcc Fe 1.6 meV per atom
+above (since the tail of the local potential follows Quantum ESPRESSO,
+2026-12-02; before, 9 to 19 meV per atom below). The Fe offset is the filter
+of the kinked p projectors of that table and is the same for the isolated
+atom (1.7 meV): with `PARSEC_LOCAL_FILTER=off` the primitive Fe cell
+approaches Quantum ESPRESSO slowly from above (+25.4, +18.6 and +6.7 meV per
+atom at 0.12, 0.10 and 0.08 bohr), with the filter it settles at +1.6 meV per
+atom from 0.12 bohr on; the spin-orbit energies agree either way.
+
+The local potential of a UPF table follows Quantum ESPRESSO (`upflib`,
+`rcut = 10` bohr): the file's `PP_LOCAL` out to `r(msh) = 10.00` bohr and
+`-2Z/r` beyond, in every boundary condition
+([V_ion/upf_tail.py](V_ion/upf_tail.py)). ONCVPSP writes `r V + 2Z` with a
+noise of 1e-6 to 2e-5 out to the end of the file, and some tables of the
+PseudoDojo rise to 3e-3 over their last bohr (Cu, Zn); in a crystal that tail
+acts through the density around every atom (fcc Ni +9.0 meV per atom with the
+scalar table, +16.1 with the fully relativistic one, Cu +205). The reader
+splits the table where it reaches `-2Z/r` to its noise (1.7 to 3.2 bohr for
+the PseudoDojo tables): the table is `-2Z/r` from there on for every
+real-space route, and the rest of the file's local potential, band-limited
+with the mask of the local filter of the grid (which smooths the step at 10
+bohr; reach 10 bohr plus 22 grid steps), is added as a sum in reciprocal
+space for a 3-D cell and as a sum over the atoms and their images along the
+periodic directions for a cluster, wire or slab; the forces are its exact
+derivative. Against Quantum ESPRESSO 7.5 with the files as distributed
+(meV per atom, 0.10 to 0.12 bohr against 300 to 500 Ry): nonmagnetic fcc Ni
++0.05 to +0.08 (scalar and spin average), fcc Cu +0.12 to +0.17, diamond
++0.015, fcc Al +0.005, magnetic Ni and hcp Co within 0.1 with and without
+spin-orbit coupling; the isolated Ni, Zn and Cu atoms (sphere of 20 bohr)
+within 0.15, 0.05 and 0.05 meV of a 30-bohr box. The tail of a bulk cell and
+of the same crystal as a cluster of 30 bohr agree to 0.002 meV per atom (Cu).
+Before 2026-12-02, 30 of the 120 PseudoDojo v0.4 standard tables (H to F, Al,
+Cl, Cu, Zn, Pd and others) had no Coulomb onset and their periodic sums
+evaluated the clamped end of their cubic spline in every image (fcc Cu -205,
+diamond -12.9 meV per atom). `PARSEC_UPF_LOCAL_TAIL=off` keeps the split
+table alone (`-2Z/r` from the split on), the convention of the other formats.
 `Pseudopotential_Format: fhipp` reads an FHI98PP `<Atom_Type>_FHIPP.DAT`
 with `Potential_Num`, `Local_Component`, `Core_Cutoff_Radius`,
 `Electron_Per_Orbital` and, for its core density,

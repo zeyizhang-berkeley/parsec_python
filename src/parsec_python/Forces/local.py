@@ -101,6 +101,24 @@ def local_forces(
     potential_residual: np.ndarray,
     xc_potential: np.ndarray,
 ) -> LocalForceTerms:
+    """:func:`_table_local_forces` plus the force of the tail of the UPF tables beyond their split
+    (:func:`parsec_python.V_ion.upf_tail.real_space_tail_forces`, in ``ionic``; the same terms without one)."""
+
+    from ..V_ion.upf_tail import with_tail_forces
+
+    terms = _table_local_forces(grid, atoms, potentials, specifications, density, potential_residual, xc_potential)
+    return with_tail_forces(terms, grid, atoms, potentials, specifications, density)
+
+
+def _table_local_forces(
+    grid: RealSpaceGrid,
+    atoms: Sequence[Atom],
+    potentials: Mapping[str, ParsecPseudopotential],
+    specifications: Mapping[str, SpeciesPotential],
+    density: np.ndarray,
+    potential_residual: np.ndarray,
+    xc_potential: np.ndarray,
+) -> LocalForceTerms:
     """Evaluate the local-pseudopotential force terms on the full grid.
 
     ``density`` is the valence density of the last SCF step in

@@ -338,6 +338,9 @@ def compute_device_spinor_forces(
         local = local_forces(*fields)
     else:
         local = cupy_local_forces(*fields, device_ids=(device,))
+        from parsec_python.V_ion.upf_tail import with_tail_forces
+
+        local = with_tail_forces(local, system.grid, atoms, system.pseudopotentials, specifications, density)
     clock["local"] = perf_counter() - mark
 
     mark = perf_counter()

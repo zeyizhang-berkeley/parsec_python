@@ -570,8 +570,11 @@ def warn_spline_without_coulomb_tail(potential: ParsecPseudopotential, local_l: 
     """Warn where the periodic sum of a ``Cubic_Spline`` local potential reaches the end of its table.
 
     A table that is not ``-2 Z/r`` at its end (:func:`coulomb_tail_radius` is ``None``) is summed over the images out
-    to ``rs(ns-1)``, where the cubic spline of ``V`` misses ``-2 Z/r`` by up to 1e-5 Ry: the error enters every image
-    (for a silicon crystal 0.05 Ry in the mean potential).  The linear interpolation of ``r V`` has no such error.
+    to ``rs(ns-1)``, where the cubic spline of ``V`` (clamped with zero slope at the last sample, ``-2 Z/r`` has
+    ``2 Z/r^2``) misses the table by up to 1e-3 Ry over the last intervals: the error enters every image (for a
+    silicon crystal 0.05 Ry in the mean potential; fcc Cu with the PseudoDojo UPF table before the UPF tables were
+    split, 2026-12-02: -205 meV/atom against Quantum ESPRESSO).  The UPF tables never get here: the reader makes them
+    ``-2 Z/r`` from their split on (:mod:`parsec_python.V_ion.upf_tail`).  The linear interpolation of ``r V`` has no such error.
     A table with a Coulomb tail is silent even where the erfc reach passes its end (beyond it the sums take
     ``-2 Z/r`` itself).
     """
@@ -585,9 +588,12 @@ def warn_spline_without_coulomb_tail(potential: ParsecPseudopotential, local_l: 
     warnings.warn(
         f"{potential.symbol}: the local potential (l={local_l}) of {getattr(potential, 'source', 'its file')} is not "
         f"-2Z/r at the end of its table, so its periodic images are summed out to {reach:.1f} bohr, where the cubic "
-        "spline (Cubic_Spline: .true., also the default of a species without the label) adds its interpolation error "
-        "(up to 1e-5 Ry per image); Cubic_Spline: .false. (or PARSEC_CUBIC_SPLINE_DEFAULT=off for a species without "
-        "the label) interpolates r V linearly without it",
+        "spline (Cubic_Spline: .true., also the default of a species without the label) is clamped with zero slope at "
+        "the last sample instead of the slope 2Z/r^2 of the Coulomb tail: it misses the table by up to 1e-3 Ry over "
+        "the last intervals, and through the mean density of a crystal that can move the total energy by 0.1 eV per "
+        "atom or more (fcc Cu with a PseudoDojo UPF table read so: -0.2 eV/atom against Quantum ESPRESSO); "
+        "Cubic_Spline: .false. (or PARSEC_CUBIC_SPLINE_DEFAULT=off for a species without the label) interpolates r V "
+        "linearly without that error, and a table that is -2Z/r beyond its core avoids both",
         UserWarning,
         stacklevel=3,
     )

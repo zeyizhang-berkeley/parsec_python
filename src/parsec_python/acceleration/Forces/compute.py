@@ -532,6 +532,10 @@ def compute_forces(
         else:
             local = cupy_local_forces(*fields, device_ids=devices)
             clock["local_points"] = float(system.grid.size)
+        # the tail of the UPF tables beyond their split (local_forces adds it on the host route)
+        from parsec_python.V_ion.upf_tail import with_tail_forces
+
+        local = with_tail_forces(local, system.grid, atoms, system.pseudopotentials, specifications, density)
     else:
         local = local_forces(*fields)
     clock["local"] = perf_counter() - mark

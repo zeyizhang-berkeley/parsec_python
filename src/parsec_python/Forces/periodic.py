@@ -483,6 +483,31 @@ def periodic_local_forces(
     eta: float | None = None,
     tolerance: float = 1.0e-14,
 ) -> LocalForceTerms:
+    """:func:`_split_periodic_local_forces` plus the force of the reciprocal-space tail of the UPF local potentials
+    (:func:`parsec_python.V_ion.upf_tail.upf_tail_forces`, in ``ionic``; the same terms without one)."""
+
+    from .periodic_local import _with_upf_tail
+
+    terms = _split_periodic_local_forces(
+        grid, atoms, potentials, specifications, lattice_vectors, density, potential_residual, xc_potential,
+        eta=eta, tolerance=tolerance,
+    )
+    return _with_upf_tail(terms, grid, atoms, potentials, specifications, lattice_vectors, density)
+
+
+def _split_periodic_local_forces(
+    grid,
+    atoms: Sequence[Atom],
+    potentials: Mapping[str, ParsecPseudopotential],
+    specifications: Mapping[str, SpeciesPotential],
+    lattice_vectors: np.ndarray,
+    density: np.ndarray,
+    potential_residual: np.ndarray,
+    xc_potential: np.ndarray,
+    *,
+    eta: float | None = None,
+    tolerance: float = 1.0e-14,
+) -> LocalForceTerms:
     """The three local terms of a periodic cell on its full grid, Ry/bohr.
 
     ``density`` (e/bohr^3), ``potential_residual`` (``V_out - V_in``, Ry) and

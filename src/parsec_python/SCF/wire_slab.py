@@ -328,6 +328,10 @@ def _atom_dependent_parts(
         )
     gaussian_potential = gaussian_solution.potential
     ionic_potential = short_range.potential - gaussian_potential
+    # the tail of every UPF table beyond its split out to 10 bohr, over the images along the periodic directions
+    from ..V_ion.upf_tail import add_real_space_tail
+
+    ionic_potential = add_real_space_tail(ionic_potential, grid, atoms, pseudopotentials, problem.pseudopotentials)
     if problem.charged_sheets:
         ionic_potential = ionic_potential + charged_sheet_potential(grid, problem.charged_sheets)
     local_ionic_seconds = time.perf_counter() - stage_start
