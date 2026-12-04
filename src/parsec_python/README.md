@@ -841,8 +841,15 @@ wavelengths of a cell where `alpha (1 + q^2/G_min^2) > 2`, which happens in larg
 sloshing) and never in a gapped state (`D = 0`) or a small cell.  The run measures `D` from its levels at every
 iteration: at its own `kT` (zero where no level lies at the Fermi level, also between the shells of a Gamma-point
 cell) and as the mean over the 0.1 Ry below the Fermi level (the material's, smooth over the levels of a coarse mesh),
-and takes the smaller.  `G_min` is the smallest wavevector of the cell, also where the run solves a k-point mesh of
-one or two points per axis as the Gamma point of the supercell (`PARSEC_KPOINT_SUPERCELL`, one GPU): the supercell's
+and takes the smaller.  The material's measure averages over the occupied band, and is zero where the state has none:
+the Gamma point of a half-filled band, one atom's cell whose single occupied level carries a fraction of an electron
+and therefore sits at the Fermi level, gives only the smearing's own `D = 1/(2 kT)`, which is a width of `Fermi_Temp`
+and not a density of states, and Kerker's filter at the `q` of such a `D` lies above every wavevector of a small cell
+and damps all of them: one H in a 6 bohr cube with `Grid_Spacing` 0.6 would take `q` 10.3/bohr against a largest
+wavevector of 9.07/bohr, which leaves 0.0102 of the residual at the cell's longest wavelength and takes more than 40
+iterations where the plain mixer takes 7.  `G_min` is the smallest wavevector of the cell, also where the run solves
+a k-point mesh of one or two points per axis as the Gamma point of the supercell (`PARSEC_KPOINT_SUPERCELL`, one
+GPU): the supercell's
 states repeat the cell, so the k-point route (several GPUs, `--mpi`) and the supercell route of a mesh take the same
 decisions.  Where the plain step is unstable it builds the local density of states once and compares the condition
 numbers of the LDOS model of the response without and with Kerker's filter at `q0 = q` (30 Lanczos steps on the host,

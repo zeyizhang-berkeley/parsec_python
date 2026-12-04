@@ -19,8 +19,13 @@ more slowly with it.
 The class.  The run measures, from the levels of every iteration (pooled over k-points and spin channels with one
 Fermi level, with their count weights), the density of states at the Fermi level at its own smearing, ``D_T``, and
 the material's, ``D_M``, the mean over the 0.1 Ry below the Fermi level
-(:mod:`parsec_python.Occupations.fermi_level_dos`), and takes ``q = (8 pi min(D_T, D_M)/V)^1/2``: a cell screens no more than its material does, and not at all where its
-own occupations leave no level at the Fermi level.  ``G_min`` is the smallest wavevector of the cell: of the grid's
+(:mod:`parsec_python.Occupations.fermi_level_dos`), and takes ``q = (8 pi min(D_T, D_M)/V)^1/2``: a cell screens no
+more than its material does, and not at all where its own occupations leave no level at the Fermi level, nor where
+its levels hold no occupied band whose density of states could be read (``D_M`` 0).  The last is the Gamma point of a
+half-filled band: one atom's cell has a single level at the Fermi level carrying its fractional electron, the
+smearing's own ``D_T = 1/(2 kT)`` is then the only number the levels give, and Kerker's filter at the ``q`` of such a
+number lies above every wavevector a small cell holds and damps all of them instead of the longest ones alone.
+``G_min`` is the smallest wavevector of the cell: of the grid's
 cell, or, where the grid is the supercell that stands for a k-point mesh (``SCF/kpoint_supercell.py``), of the cell
 it repeats (``MixingSettings.class_cell_repeats``), so that the k-point route and the supercell route of a mesh take
 the same decision.

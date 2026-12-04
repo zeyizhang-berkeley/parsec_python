@@ -889,7 +889,9 @@ def _reference_only_features(
         )
     if (
         problem.has_kpoint_sampling
-        and (fortran or not _gamma_point_only(problem))
+        # The Gamma point named as a one-point grid is the Gamma-point calculation of this path under both sets of
+        # routines (the reference k-point solver gives its energy to 1e-8 Ry, and keeps no orbitals).
+        and not _gamma_point_only(problem)
         and not (
             (problem.scf.self_consistent_spin_orbit or problem.scf.noncollinear)
             and problem.periodic_cell is not None
@@ -2439,9 +2441,25 @@ def _run(
     if hybrid_on_device and translation.problem.periodic_cell is not None:
         # PARSEC_GAMMA_HYBRID_SECTORS=kpoint: an unpolarized Gamma-point hybrid of a large bulk cell as the 1x1x1
         # k-point mesh of the reference solver, whose k-point sectors split the Gamma point (SCF/gamma_hybrid_route.py).
+        # Asked before the one-point sampling below is dropped: the route takes the Gamma point of a named mesh
+        # (gamma_hybrid_route._translation_refusal reads the sampling), and the input it hands over is the file itself.
         status = _gamma_hybrid_sector_handover(arguments, translation)
         if status is not None:
             return status
+    if translation.problem.has_kpoint_sampling:
+        # Only the Gamma point named as a one-point sampling gets here (_reference_only_features): this path solves
+        # it with real orbitals and no k-point loop, as the input without a sampling, and reports it so (the
+        # complex-orbital header, the k-point notes and eigen.dat belong to the reference k-point solver).
+        translation = replace(
+            translation,
+            problem=replace(
+                translation.problem,
+                monkhorst_pack_dimensions=None,
+                monkhorst_pack_shift=None,
+                kpoints=None,
+                kpoint_weights=None,
+            ),
+        )
     if translation.problem.periodic_cell is not None:
         from .Parallel import mpi
 

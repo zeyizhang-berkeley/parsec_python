@@ -17,6 +17,15 @@ sector state, or none):
   5.6 mRy of levels above the Fermi level gives 1.0 state/Ry per atom at that width, 5.8 from the window, 6.3 for
   free electrons.
 
+No occupied band, no material measure.  ``D_M`` averages over the occupied band, so its window is capped by the band's
+own width; where that cap falls inside the smearing (``0.8 (mu - e_min) <= 4 kT``, the width of the Fermi function,
+whose weight of one level the thermal measure peaks at ``1/(4 kT)``) the state has no occupied band to average over
+and the window is 0: the measure would be the thermal one again, and the thermal one of a single level at the Fermi
+level is ``1/(2 kT)``, a number of the smearing and not of a spectrum.  That is the Gamma point of a half-filled band
+(one atom in a cell, one level at the Fermi level carrying its fractional electron, the next level far above): the
+levels of such a state do not resolve a Fermi surface, and no density of states can be read from them.  A window of 0
+makes :func:`level_weights` return no weights and both measures of :func:`fermi_level_dos` over it 0.
+
 Fermi-Dirac occupations here are exactly 0 and 1 beyond 36.7 kT, as those of the SCF.  The class of a state by its
 partly filled levels is :mod:`parsec_python.Occupations.electronic_class`; these are the numbers of its screening.
 """
@@ -27,6 +36,10 @@ import numpy as np
 
 #: The window (Ry) below the Fermi level over which the material's density of states is averaged.
 MATERIAL_WINDOW_RY = 0.1
+#: The width of the Fermi function in units of ``kT``: the weight ``f (1 - f)/kT`` of one level in the thermal measure
+#: peaks at ``1/(4 kT)``, so a window of ``4 kT`` reproduces that measure and a narrower one measures the smearing
+#: rather than the spectrum (module docstring).
+SMEARING_WIDTHS_KT = 4.0
 _FERMI_CUTOFF = 36.7
 
 
@@ -44,19 +57,25 @@ def fermi_function(values, level: float, thermal: float) -> np.ndarray:
 
 def material_window(eigenvalues, fermi_level: float, thermal: float) -> float:
     """The window ``w`` (Ry) of the material's density of states below the Fermi level: :data:`MATERIAL_WINDOW_RY`, at
-    most 0.8 of the occupied band width, at least ``kT``."""
+    most 0.8 of the occupied band width; 0 where that width leaves the window inside the smearing
+    (:data:`SMEARING_WIDTHS_KT` ``kT``), which is a state with no occupied band to average over (module
+    docstring)."""
 
     values = np.asarray(eigenvalues, dtype=np.float64).reshape(-1)
     span = float(fermi_level) - float(values.min()) if values.size else 0.0
-    return max(float(thermal), min(MATERIAL_WINDOW_RY, 0.8 * span))
+    window = min(MATERIAL_WINDOW_RY, 0.8 * span)
+    return window if window > SMEARING_WIDTHS_KT * float(thermal) else 0.0
 
 
 def level_weights(eigenvalues, fermi_level: float, thermal: float, window: float | None = None):
     """The weights (1/Ry) of every level in the density of states: ``f (1 - f)/kT`` at the Fermi level
     (``window=None``), or ``(f(e; mu) - f(e; mu - w))/w``, the mean over the window ``w`` below the Fermi level;
-    ``None`` without a smeared Fermi level (``kT`` 0, no finite Fermi level, no levels)."""
+    ``None`` without a smeared Fermi level (``kT`` 0, no finite Fermi level, no levels) and for a window that is not
+    positive (:func:`material_window` of a state with no occupied band)."""
 
     if not thermal > 0.0 or not np.isfinite(fermi_level):
+        return None
+    if window is not None and not float(window) > 0.0:
         return None
     values = np.asarray(eigenvalues, dtype=np.float64).reshape(-1)
     if values.size == 0:
@@ -71,7 +90,7 @@ def fermi_level_dos(eigenvalues, fermi_level: float, thermal: float, electrons: 
                     window: float | None = None) -> float:
     """States/Ry per cell at the Fermi level, ``N_e sum c g / sum c f`` with the weights ``g`` of
     :func:`level_weights` (``window=None``: ``D_T``; ``w``: ``D_M`` over the window ``w``) and the occupations ``f``
-    at ``kT`` (module docstring); 0 without a smeared Fermi level."""
+    at ``kT`` (module docstring); 0 without a smeared Fermi level and over a window that is not positive."""
 
     weights = level_weights(eigenvalues, fermi_level, thermal, window)
     if weights is None:
@@ -86,7 +105,7 @@ def fermi_level_dos(eigenvalues, fermi_level: float, thermal: float, electrons: 
 
 def material_dos(eigenvalues, fermi_level: float, thermal: float, electrons: float, count_weights=None) -> float:
     """``D_M``: :func:`fermi_level_dos` over the window of :func:`material_window`; 0 without levels or a finite
-    Fermi level."""
+    Fermi level, and where the state has no occupied band to average over (no window)."""
 
     if not np.size(eigenvalues) or not np.isfinite(fermi_level):
         return 0.0
@@ -96,6 +115,7 @@ def material_dos(eigenvalues, fermi_level: float, thermal: float, electrons: flo
 
 __all__ = [
     "MATERIAL_WINDOW_RY",
+    "SMEARING_WIDTHS_KT",
     "fermi_function",
     "fermi_level_dos",
     "level_weights",

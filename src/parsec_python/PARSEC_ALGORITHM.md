@@ -720,7 +720,11 @@ smallest wavevector of the cell, also where a supercell stands for its k-point
 mesh) and the LDOS model of the
 response says that the filter halves its condition number, the residual is
 filtered by Kerker's `P(G) = G^2/(G^2 + q^2)` at that `q`; clusters, slabs,
-wires, gapped states and small cells keep the plain mixer bit for bit.  Any
+wires, gapped states and small cells keep the plain mixer bit for bit, as does
+a state whose levels hold no occupied band over which a density of states
+could be measured (one atom's half-filled band at the Gamma point: a single
+occupied level at the Fermi level, whose `1/(2 kT)` is a width of `Fermi_Temp`
+and not a density of states).  Any
 geometry may filter the residual by `Mixing_Preconditioner: kerker`
 (`Mixer/preconditioner.py`, opt-in; Fortran PARSEC has no such option):
 `R -> P R` with `P(G) = (G^2 + q0^2/eps)/(G^2 + q0^2)`, `P(0) = 1`, before the

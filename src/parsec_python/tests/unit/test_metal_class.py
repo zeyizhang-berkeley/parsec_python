@@ -1,10 +1,11 @@
 """The mixing of a bulk cell by the class of its state (``PARSEC_BULK_METAL_PRECONDITIONER``, Mixer/metal_class.py).
 
 The densities of states of the levels (thermal and material width, the spin degeneracy of every loop through the
-electron count), the smallest wavevector of a cell, the stability of the plain step, the LDOS model's condition
-numbers of a homogeneous metal and of a metal with vacuum, the mixer that passes the plain mixer's arguments bit for
-bit while it keeps no filter and Kerker's filter once it takes one, the rechecks, the NOTEs, the keywords and the
-switch, and an SCF of a small bulk cell that ends at the energy of the loop without the rule.
+electron count, and the state with no occupied band whose density of states could be read), the smallest wavevector
+of a cell, the stability of the plain step, the LDOS model's condition numbers of a homogeneous metal and of a metal
+with vacuum, the mixer that passes the plain mixer's arguments bit for bit while it keeps no filter and Kerker's
+filter once it takes one, the rechecks, the NOTEs, the keywords and the switch, and an SCF of a small bulk cell that
+ends at the energy of the loop without the rule.
 """
 
 from __future__ import annotations
@@ -35,7 +36,13 @@ from parsec_python.Mixer.preconditioner import KerkerPreconditioner, Preconditio
 from parsec_python.Mixer.schemes import mixer_note
 from parsec_python.Occupations import fermi_level_dos as dos_module
 from parsec_python.Occupations.fermi_dirac import BOLTZMANN_RYDBERG_PER_KELVIN as KELVIN
-from parsec_python.Occupations.fermi_level_dos import fermi_function, fermi_level_dos, material_window
+from parsec_python.Occupations.fermi_level_dos import (
+    fermi_function,
+    fermi_level_dos,
+    level_weights,
+    material_dos,
+    material_window,
+)
 from parsec_python.models import MixingSettings
 
 DATA = Path(__file__).resolve().parents[1] / "data"
@@ -116,6 +123,31 @@ class LevelTests(unittest.TestCase):
         weighted = fermi_level_dos(np.concatenate([levels, levels]), level, thermal, 96.0,
                                    np.full(2 * levels.size, 0.5))
         self.assertAlmostEqual(weighted, unpolarized, places=10)
+
+    def test_a_half_filled_band_at_the_gamma_point_has_no_material_dos(self) -> None:
+        # one atom in a 6 bohr cube at the default Fermi_Temp (the levels of one H there): one electron in one
+        # level, which its fraction pins to the Fermi level, and the next level 0.85 Ry above.  The occupied levels
+        # have no width, so there is no band below the Fermi level to average over and no material measure; the
+        # thermal measure of such a state is the smearing's own delta, 1/(2 kT).
+        levels = np.array([-0.0638146, 0.7830712, 1.1087583])
+        thermal = 80.0 * KELVIN
+        self.assertEqual(material_window(levels, levels[0], thermal), 0.0)
+        self.assertIsNone(level_weights(levels, levels[0], thermal, 0.0))
+        self.assertEqual(material_dos(levels, levels[0], thermal, 1.0), 0.0)
+        self.assertAlmostEqual(fermi_level_dos(levels, levels[0], thermal, 1.0) * thermal, 0.5, places=10)
+        # no screening estimate: the plain step of the cell is alpha itself, and the cell keeps the plain mixer
+        numbers = screening_numbers(levels, levels[0], thermal, 1.0, np.eye(3) * 6.0)
+        self.assertEqual(numbers.thomas_fermi, 0.0)
+        self.assertFalse(numbers.unstable)
+        # the thermal measure alone would put the filter above every wavevector of that cell (10 points per axis:
+        # the box corner is sqrt(3) pi/0.6 = 9.07/bohr), so it would damp the whole residual and not the longest
+        # wavelengths alone
+        thermal_wavevector = np.sqrt(8.0 * np.pi * numbers.thermal_dos / 6.0**3)
+        self.assertGreater(thermal_wavevector, np.sqrt(3.0) * np.pi / 0.6)
+        # the window is the band's width only while it stays wider than the smearing's own 4 kT
+        hot = 500.0 * KELVIN
+        self.assertEqual(material_window(np.array([0.0, 0.01, 0.3]), 0.01, hot), 0.0)
+        self.assertAlmostEqual(material_window(np.array([0.0, 0.02, 0.3]), 0.02, hot), 0.016, places=12)
 
     def test_no_smeared_level_means_no_dos(self) -> None:
         levels = np.array([-1.0, -0.5, 0.5, 1.0])
@@ -254,6 +286,31 @@ class MixerTests(_ClassFixture):
         (note,) = mixer_note(wrapped)
         self.assertIn("(stable, <= 2): no filter", note)
         self.assertEqual(mixer_note(wrapped), ())
+
+    def test_a_half_filled_band_at_the_gamma_point_keeps_the_plain_mixer(self) -> None:
+        # one atom's cell, one electron in the level at the Fermi level (one H in a 6 bohr cube): the smearing's
+        # density of states would put Kerker's filter at 10.3/bohr, above the largest wavevector of that grid, and
+        # damp the whole residual (0.0102 of it at the cell's longest wavelength) instead of the longest wavelengths
+        # alone.  The run reads no density of states from such levels and keeps the plain mixer, bit for bit.
+        grid = _Grid(np.eye(3) * 6.0, (10, 10, 10))
+        system = _System(grid, self.settings, temperature=80.0, electrons=1.0)
+        wrapped = preconditioned_mixer(make_mixer(self.settings), system)
+        levels = np.array([-0.0638146, 0.7830712, 1.1087583])
+        refresh_ldos(wrapped, lambda target: self.assertIsNone(
+            target.state_weights(levels, levels[0], None, multiply=True)) or [None])
+        self.assertIsNone(wrapped.preconditioner.filter)
+        (note,) = mixer_note(wrapped)
+        self.assertIn("(stable, <= 2): no filter", note)
+        plain = make_mixer(self.settings)
+        rng = np.random.default_rng(3)
+        for iteration in range(1, 4):
+            given, output = rng.standard_normal(grid.size), rng.standard_normal(grid.size)
+            np.testing.assert_array_equal(wrapped.mix(given, output, iteration=iteration),
+                                          plain.mix(given, output, iteration=iteration))
+        # and no recheck follows (the levels keep their shape)
+        for _ in range(2 * metal_class.RECHECK_SPACING):
+            self.assertIsNone(wrapped.preconditioner.state_weights(levels, levels[0], None, multiply=True))
+        self.assertEqual(len(wrapped.preconditioner.decisions), 1)
 
     def test_a_large_homogeneous_metal_takes_kerker_at_its_wavevector(self) -> None:
         wrapped = preconditioned_mixer(make_mixer(self.settings), self.system)
