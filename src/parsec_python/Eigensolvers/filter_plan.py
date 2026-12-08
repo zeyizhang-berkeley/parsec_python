@@ -309,6 +309,178 @@ def plan_level(level: float | None) -> dict:
     return {"occupied_level": float(level)}
 
 
+AUTO_SWITCH = "PARSEC_FILTER_DEGREE_AUTO"
+#: The value without the variable: the degree of an input that names none follows its spectrum (the measurements of
+#: 7 December 2026).  ``off`` is the fixed 15 of before, bit for bit.
+AUTO_DEFAULT = "auto"
+AUTO_VALUES = ("auto", "off")
+#: The damping of the unwanted spectrum per SCF step that the automatic later degree aims at
+#: (:func:`automatic_filter_degree`): the contraction the mixer itself reaches per step on these systems, so that
+#: the filter is not the slower of the two (see the module text of :mod:`parsec_python.SCF.filter_degree`).
+TARGET_DAMPING = 1.85
+TARGET_SWITCH = "PARSEC_FILTER_DEGREE_TARGET"
+#: The lowest and the highest degree the rule gives (before PARSEC's spectral-width floor).
+#: The rule never asks for less than PARSEC's published degree: it raises the degree where the spectrum needs more
+#: and changes nothing where it does not, so that a calculation which converged with the fixed degree keeps its
+#: path.  (The loop still lowers the degree near convergence as PARSEC does, down to max(10, delta + 1).)
+AUTO_MINIMUM = 15
+AUTO_MAXIMUM = 60
+TRACE_SWITCH = "PARSEC_FILTER_DEGREE_TRACE"
+#: The filters of this process, newest last, under ``PARSEC_FILTER_DEGREE_TRACE=on``
+#: (:func:`automatic_degree_trace`): one dictionary per later filter.
+_TRACE: list[dict] = []
+#: What the last later filter of this process decided (:func:`last_automatic_degree`), and the number of filters it
+#: has recorded (:func:`automatic_degree_sequence`), so that a loop reads only the passes of its own run.
+_LAST_AUTO: list[dict | None] = [None]
+_AUTO_SEQUENCE = [0]
+
+
+def filter_degree_auto_setting() -> str:
+    """The value of ``PARSEC_FILTER_DEGREE_AUTO`` (``auto`` or ``off``); any other value is an error.  Read through
+    :func:`~parsec_python.fortran_numerics.switch_value`: ``PARSEC_FORTRAN_NUMERICS=on`` gives PARSEC 1.5's fixed
+    degree (``off``) where the variable is not set."""
+
+    from ..fortran_numerics import switch_value
+
+    value = switch_value(AUTO_SWITCH, AUTO_DEFAULT) or AUTO_DEFAULT
+    if value not in AUTO_VALUES:
+        raise ValueError(f"{AUTO_SWITCH} must be auto or off, got {value!r}")
+    target_damping()
+    return value
+
+
+def target_damping() -> float:
+    """The target damping of the automatic degree: :data:`TARGET_DAMPING`, or the value of
+    ``PARSEC_FILTER_DEGREE_TARGET`` (a number above 1, which asks for a stronger or weaker filter without naming a
+    degree; a value at or below 1 and anything that is not a number are errors)."""
+
+    from ..fortran_numerics import switch_value
+
+    text = switch_value(TARGET_SWITCH, "") or ""
+    if not text:
+        return TARGET_DAMPING
+    try:
+        value = float(text)
+    except ValueError as error:
+        raise ValueError(f"{TARGET_SWITCH} must be a number above 1, got {text!r}") from error
+    if not (np.isfinite(value) and value > 1.0):
+        raise ValueError(f"{TARGET_SWITCH} must be a number above 1, got {text!r}")
+    return value
+
+
+def damping_rate(lower_bound: float, upper_bound: float, level: float) -> float:
+    """``arccosh((c - level)/e)``: the logarithmic damping per degree that a filter of the unwanted interval
+    ``[lower_bound, upper_bound]`` (``c`` its centre, ``e`` its half width) gives a column of Ritz value ``level``.
+
+    0 where ``level`` is not below the interval (no damping is defined there).
+    """
+
+    half_span = 0.5 * (float(upper_bound) - float(lower_bound))
+    if not half_span > 0.0:
+        return 0.0
+    return _rate(level, 0.5 * (float(upper_bound) + float(lower_bound)), half_span)
+
+
+def degree_estimate(rate: float, target: float | None = None) -> int | None:
+    """The degree the damping estimate asks for, before the clamp to [:data:`AUTO_MINIMUM`,
+    :data:`AUTO_MAXIMUM`]: ``ceil(arccosh(target)/rate)``, ``None`` where ``rate`` is not positive."""
+
+    if not rate > 0.0:
+        return None
+    gain = target_damping() if target is None else float(target)
+    if not gain > 1.0:
+        return 1
+    return int(math.ceil(math.acosh(gain) / float(rate) - 1.0e-9))
+
+
+def automatic_filter_degree(
+    lower_bound: float,
+    upper_bound: float,
+    occupied_level: float | None,
+    *,
+    movement: float | None = None,
+    target: float | None = None,
+    minimum: int = AUTO_MINIMUM,
+    maximum: int = AUTO_MAXIMUM,
+) -> int | None:
+    """The later-SCF Chebyshev degree whose damping of the highest occupied column reaches ``target``
+    (:data:`TARGET_DAMPING`), ``None`` where the rule does not apply.
+
+    ``[lower_bound, upper_bound]`` is the unwanted interval of this filter (Ry; the monotone or PARSEC 1.5 lower
+    bound and the short-Lanczos upper bound of the pass) and ``occupied_level`` the highest occupied level of the
+    step before.  The filter multiplies a column of Ritz value ``theta`` below the interval by
+    ``cosh(m kappa(theta))``, ``kappa = arccosh((c - theta)/e)``, and every component inside the interval by at most
+    one, so ``cosh(m kappa)`` is the suppression of the unwanted part of that column per SCF step.  The frontier --
+    the highest occupied column -- is the one with the least suppression of all occupied columns, so its
+    ``m = arccosh(target)/kappa_F`` sets the degree of the pass; the degree split
+    (:func:`~parsec_python.Eigensolvers.chebyshev.subspace_filter_blocks`) still gives the upper half of the blocks
+    ``m + delta`` and the lower half ``m - delta``.
+
+    ``None`` where the occupied level is unknown (no step before), where it is not below the interval (a sector whose
+    saved Ritz values all lie at or below the Fermi level), where the interval is empty, or where the frontier is not
+    yet settled: ``movement`` (how far the highest occupied level moved between the last two steps) above the gap
+    ``lower_bound - occupied_level`` means that the gap the rule would measure is smaller than the uncertainty of
+    its own frontier, which happens in the first steps of a loop while the levels still move far (the displaced MgO
+    cell: the Fermi level fell 2.31 -> 1.69 -> 1.11 Ry over three steps while the gap was 0.13 Ry, and the degree of
+    the rule would have been 53 and 60 there instead of the 26 of the settled loop).  The pass then keeps the degree
+    it was given.  The first later pass of a loop keeps it too, whatever the levels say
+    (:func:`~parsec_python.Eigensolvers.subspace.subspace_filter_degree`): its lower bound is the largest Ritz value
+    of the first solve, which has not yet collected the unwanted spectrum.
+    """
+
+    if occupied_level is None or not np.isfinite(occupied_level):
+        return None
+    gap = float(lower_bound) - float(occupied_level)
+    if movement is not None and np.isfinite(movement) and abs(float(movement)) > gap:
+        return None
+    rate = damping_rate(lower_bound, upper_bound, float(occupied_level))
+    estimate = degree_estimate(rate, target)
+    if estimate is None:
+        return None
+    return int(min(int(maximum), max(int(minimum), estimate)))
+
+
+def automatic_degree_trace() -> list[dict]:
+    """The records of the later filters of this process under ``PARSEC_FILTER_DEGREE_TRACE=on`` (empty otherwise)."""
+
+    return list(_TRACE)
+
+
+def last_automatic_degree() -> dict | None:
+    """What the last later filter of this process decided: ``{"degree", "requested", "automatic", "rate", "lower",
+    "upper", "occupied", "reduction", "floor", "sequence"}``, ``None`` before the first filter of the process.
+    ``automatic`` is ``None`` where the pass kept the degree of its settings (a written degree, or a pass the rule
+    does not apply to), and ``sequence`` counts the filters of the process, so that an SCF loop can tell a pass of
+    its own run from one before it (:meth:`parsec_python.SCF.filter_degree.LaterFilterDegree.automatic_note`)."""
+
+    return _LAST_AUTO[0]
+
+
+def automatic_degree_sequence() -> int:
+    """The number of later filters this process has recorded (:func:`last_automatic_degree`)."""
+
+    return _AUTO_SEQUENCE[0]
+
+
+def record_automatic_degree(record: dict) -> None:
+    """Keep the decision of one later filter (:func:`last_automatic_degree`), and its trace under
+    ``PARSEC_FILTER_DEGREE_TRACE=on``.
+
+    The record is per process, as the spectral-width floor of
+    :func:`~parsec_python.Eigensolvers.subspace.last_spectral_width_floor` is: where the k-point workers filter in
+    threads, the last record is the pass that finished last, so the NOTE of a loop names one of its passes and the
+    trace holds them all. The degree of a pass never depends on the record."""
+
+    _AUTO_SEQUENCE[0] += 1
+    record = dict(record, sequence=_AUTO_SEQUENCE[0])
+    _LAST_AUTO[0] = record
+    from ..fortran_numerics import switch_value
+
+    if (switch_value(TRACE_SWITCH, "off") or "off") == "on":
+        _TRACE.append(dict(record))
+        print("FILTER_DEGREE " + " ".join(f"{key}={value}" for key, value in record.items()), flush=True)
+
+
 LOCKING_SWITCH = "PARSEC_FIRST_SOLVE_LOCKING"
 #: The value without the variable: the converged leading columns of a band or nscf stage's basis of at least
 #: :data:`LOCKING_FLOOR` entries kept as they are.
@@ -404,9 +576,26 @@ def column_work(blocks: Iterable[FilterBlock]) -> int:
 
 
 __all__ = [
+    "AUTO_DEFAULT",
+    "AUTO_MAXIMUM",
+    "AUTO_MINIMUM",
+    "AUTO_SWITCH",
+    "AUTO_VALUES",
     "DEFAULT",
     "DEGREE_MARGIN",
     "GAIN_FLOOR",
+    "TARGET_DAMPING",
+    "TARGET_SWITCH",
+    "TRACE_SWITCH",
+    "automatic_degree_sequence",
+    "automatic_degree_trace",
+    "automatic_filter_degree",
+    "damping_rate",
+    "degree_estimate",
+    "filter_degree_auto_setting",
+    "last_automatic_degree",
+    "record_automatic_degree",
+    "target_damping",
     "LOCKING_DEFAULT",
     "LOCKING_FLOOR",
     "LOCKING_SWITCH",

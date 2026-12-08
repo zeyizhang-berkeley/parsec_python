@@ -236,37 +236,59 @@ def _run_chebff(
         if atomic is not None:
             atomic.release()
         raise NoAtomicStart("no pseudo-atomic start" if atomic is None else "a start of part of the basis")
-    # (a start of fewer columns than the basis: they lead the random columns, and the solve runs as from random)
+    # (a start of fewer columns than the basis: they lead the random columns, and the solve runs as from random,
+    # unless PARSEC_ATOMIC_START_PARTIAL_WINDOW lets a start that fills nearly all of it set the window and the
+    # cycles of a filled start; off by default)
     partial = atomic if atomic is not None and getattr(atomic, "partial", False) else None
+    lead = None
     if partial is not None:
-        atomic = None
+        from parsec_python.Eigensolvers.atomic_start import partial_window
+
         stats = getattr(operator, "timing_stats", None)
         if stats is not None and hasattr(stats, "atomic_start_partial"):
             stats.atomic_start_partial += 1
-    if atomic is not None:
+            stats.atomic_start_random_columns += max(0, wanted_states - int(partial.count))
+        from .atomic_start import occupied_pairs_of
+
+        if partial_window(int(partial.count), wanted_states, occupied_pairs_of(operator)):
+            lead, partial = partial, None
+        else:
+            atomic = None
+    if atomic is not None and lead is None:
         start_columns = None
+        # (the row form of the block before the basis is allocated, so that its two forms do not live beside it)
+        atomic.prepare_columns()
         vectors = cp.empty((dimension, wanted_states), dtype=cp.float64, order="F")
         atomic.write_into(vectors, 0, settings.random_seed)
         # (the start's arrays and the chunks of its columns back to the device before the filter allocates)
         atomic.release()
-    elif device_random_requested():
-        vectors = basis_generator.device_uniform_minus_1_1(
-            (dimension, wanted_states), column_major=True
-        )
-        stats = getattr(operator, "timing_stats", None)
-        if stats is not None:
-            stats.initial_random_device_values += dimension * wanted_states
     else:
-        host_trial = basis_generator.uniform_minus_1_1(
-            (dimension, wanted_states), column_major=True
-        )
-        vectors = cp.asarray(host_trial, dtype=cp.float64, order="F")
-        del host_trial
+        for held in (lead, partial):
+            if held is not None:
+                held.prepare_columns()
+        if device_random_requested():
+            vectors = basis_generator.device_uniform_minus_1_1(
+                (dimension, wanted_states), column_major=True
+            )
+            stats = getattr(operator, "timing_stats", None)
+            if stats is not None:
+                stats.initial_random_device_values += dimension * wanted_states
+        else:
+            host_trial = basis_generator.uniform_minus_1_1(
+                (dimension, wanted_states), column_major=True
+            )
+            vectors = cp.asarray(host_trial, dtype=cp.float64, order="F")
+            del host_trial
+    if lead is not None:
+        # (the random columns of PARSEC's stream with the start's columns before them)
+        start_columns = None
+        lead.write_into(vectors[:, : int(lead.count)], 0, settings.random_seed)
+        lead.release()
     if partial is not None:
         partial.write_into(vectors[:, : int(partial.count)], 0, settings.random_seed)
         partial.release()
     seeded = atomic is not None or partial is not None
-    del partial
+    del partial, lead
     if start_columns is not None:
         place_saved_columns(vectors, start_columns)
 

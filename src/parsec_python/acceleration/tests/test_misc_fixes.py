@@ -59,10 +59,22 @@ class SharedGroupSpinCountTests(unittest.TestCase):
             return symmetry.CuPySymmetrySCFEigensolver._state_fit_bytes(stub, [self.count])[0]
 
     def test_every_shared_route_counts_the_columns_of_both_channels(self) -> None:
+        from parsec_python.acceleration.Eigensolvers import symmetry
         from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import exchange_bytes
 
         share = -(-self.count // 4)
         columns = self.rows * share * 8
+        # The m x m arrays that the dense stage of the block route holds, as that stage itself counts them
+        # (symmetry._BLOCK_DENSE_MATRICES).  Until 2026-12-07 they were eleven; the change that made the dense
+        # stage hold fewer of them (the coefficients are broadcast in the summed pair and the
+        # small solve takes a lean scratch, so its broadcast buffer and that buffer's Fortran-ordered copy are
+        # gone) left nine, and this test's own hard-coded eleven was then 2 m^2 x 8 B = 24,364,096 B above the
+        # count at m = 1,234.  The expectation reads the constant so that the two move together, and imports it
+        # plainly rather than through a default: a test that falls back to a number of its own when the constant
+        # it is checking disappears would pass, or fail, for a reason that has nothing to do with the code, and
+        # asserting against the code's own number is the whole point here.  (An earlier form of this test used a
+        # default where the constant did not exist yet; it does now.)
+        dense = symmetry._BLOCK_DENSE_MATRICES
         for route in ("block", "rounds", "rows"):
             with self.subTest(route=route):
                 one = self.counted(channels=1, route=route)
@@ -71,7 +83,7 @@ class SharedGroupSpinCountTests(unittest.TestCase):
                 self.assertEqual(two - one, columns)
         # The unpolarized counts are those of before.
         self.assertEqual(self.counted(channels=1, route="block"),
-                         columns + 4 * exchange_bytes() + 11 * self.count ** 2 * 8)
+                         columns + 4 * exchange_bytes() + dense * self.count ** 2 * 8)
         self.assertEqual(self.counted(channels=1, route="rounds"),
                          2 * columns + 3 * exchange_bytes() + 2 * self.count ** 2 * 8)
         self.assertEqual(self.counted(channels=1, route="rows"), 4 * columns + 2 * exchange_bytes())

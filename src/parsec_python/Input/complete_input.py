@@ -370,7 +370,11 @@ def complete_input_text(
     # (stored whatever the solver, so written where the input gives them too)
     if filtering or "chebyshev_degree" in scalar or "chebyshev_degree_delta" in scalar:
         lines += [
-            f"Chebyshev_Degree  {int(eigensolver.filter_degree)}",
+            # the automatic degree (Chebyshev_Degree: auto) reads back as the same problem, whatever
+            # PARSEC_FILTER_DEGREE_AUTO says; a number is the number of the run
+            "Chebyshev_Degree  auto"
+            if getattr(eigensolver, "automatic_filter_degree", False)
+            else f"Chebyshev_Degree  {int(eigensolver.filter_degree)}",
             f"Chebyshev_Degree_Delta  {int(eigensolver.filter_degree_delta)}",
         ]
     lines.append(f"Matvec_Blocksize  {int(eigensolver.matvec_block_size)}")

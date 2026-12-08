@@ -116,6 +116,7 @@ def _eigval_settings(
     filter_degree: int,
     tolerance: float | None = None,
     occupied_level: float | None = None,
+    occupied_movement: float | None = None,
 ) -> EigvalSettings:
     # ``tolerance`` replaces Diag_Tolerance (Dynamic_Diag_Tol); CHEBFF and
     # SUBSPACE use none, ARPACK and DIAGLA do.  ``occupied_level``: the highest
@@ -124,7 +125,7 @@ def _eigval_settings(
     if tolerance is None:
         tolerance = eigensolver_settings.tolerance
     chebff_options, chebdav_options, subspace_options = solver_option_fields(
-        eigensolver_settings, tolerance, filter_degree, occupied_level
+        eigensolver_settings, tolerance, filter_degree, occupied_level, occupied_movement
     )
     if eigensolver_settings.method in ("arpack", "diagla"):
         # The complex ARPACK (znaupd) and zdiagla_diag paths.
@@ -371,6 +372,7 @@ def run_self_consistent_soc(
             first_iteration_degree(warm_start, filter_degree, iteration),
             diagonalization_tolerance if dynamic_tolerance else None,
             degree_schedule.occupied_level,
+            degree_schedule.occupied_movement,
         )
         used_potential = input_potential  # what enters this eigenproblem (the mixed one replaces it below)
 

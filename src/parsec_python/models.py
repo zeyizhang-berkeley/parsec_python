@@ -820,6 +820,11 @@ class HartreeSettings:
     ``||r_k|| <= relative_tolerance*||b|| + absolute_tolerance`` with ``b``
     the right-hand side (:func:`parsec_python.Hartree.poisson.cg_stopping_threshold`).  It is not printed by
     ``repr`` at its default.
+
+    ``max_iterations`` limits the matrix-vector products of a Poisson CG.  A cluster prepared with the default
+    1600 takes the classical CG bound of its grid where that is larger
+    (:func:`parsec_python.Hartree.poisson.grid_hartree_settings`, ``PARSEC_HARTREE_CG_LIMIT``); another value is
+    kept.
     """
 
     multipole_order: int = 9
@@ -1025,6 +1030,11 @@ class EigensolverSettings:
     :mod:`parsec_python.Input.first_solve_default`): a first solve of the
     accelerated driver that the pseudo-atomic start of ``PARSEC_ATOMIC_START``
     fills runs CHEBFF from it in place of CHEBDAV.
+    ``automatic_filter_degree`` (``Chebyshev_Degree: auto``, the value of an input without the label since
+    7 December 2026; ``PARSEC_FILTER_DEGREE_AUTO=off`` keeps the fixed degree): every later-SCF filter takes the degree that reaches the target damping of
+    the unwanted spectrum for its own interval and the occupied level of the step before
+    (:func:`parsec_python.Eigensolvers.filter_plan.automatic_filter_degree`), and ``filter_degree`` is only the
+    degree of a pass where that rule does not apply.
     """
 
     method: EigensolverName = "chebff"
@@ -1051,6 +1061,7 @@ class EigensolverSettings:
     lanczos_bound_steps: int = 10
     filter_restart: tuple[int, int, int] | None = None
     atomic_first_solve: bool = False
+    automatic_filter_degree: bool = False
 
     def __repr__(self) -> str:
         # Hidden at their defaults: the text of these settings is hashed by
@@ -1070,6 +1081,7 @@ class EigensolverSettings:
             "lanczos_bound_steps": self.lanczos_bound_steps == 10,
             "filter_restart": self.filter_restart is None,
             "atomic_first_solve": not self.atomic_first_solve,
+            "automatic_filter_degree": not self.automatic_filter_degree,
         }
         shown = [
             f"{item.name}={getattr(self, item.name)!r}"
@@ -1223,6 +1235,12 @@ class EigensolverSettings:
             raise ValueError("filter_degree_delta must be nonnegative and smaller than filter_degree")
         if self.random_seed < 0:
             raise ValueError("random_seed must be nonnegative")
+        object.__setattr__(self, "automatic_filter_degree", bool(self.automatic_filter_degree))
+        if self.automatic_filter_degree and not self.filters_later_iterations:
+            raise ValueError(
+                "the automatic Chebyshev degree belongs to the later-SCF subspace filter; "
+                "an eigensolver without Chebyshev filtering has none"
+            )
 
 
 # PARSEC's Mixing_Method values (const.f90: ANDERSON, BROYDEN, MSECANT1-3).

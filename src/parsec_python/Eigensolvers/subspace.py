@@ -62,9 +62,18 @@ class SubspaceSettings:
     taken over: on Si5H12 (20 states, degree 15) a later SUBSPACE call of 1.5 costs 330 Hamiltonian products
     against 313 with the split degrees, 5 % more, and saves no SCF iterations.
 
-    ``occupied_level`` (Ry) is the highest occupied level of the SCF step before, which the loops set only under
+    ``occupied_level`` (Ry) is the highest occupied level of the SCF step before, which the loops set under
     ``PARSEC_FILTER_DEGREE_PLAN=rate`` (:mod:`.filter_plan`: the degree of a column from the rate of its Ritz
-    value); ``None`` keeps PARSEC's split.
+    value) and for the automatic degree; ``None`` keeps PARSEC's split.
+
+    ``automatic_degree`` (``Chebyshev_Degree: auto``) lets the pass take the degree that reaches the target damping
+    of the unwanted spectrum (:func:`.filter_plan.automatic_filter_degree`) in place of
+    ``polynomial_degree``; ``frontier_level`` is the highest occupied level of the step before for that rule (a
+    field of its own, so that the automatic degree and the per-column plan of ``occupied_level`` stay independent:
+    the plan is opt-in and must not follow from the degree);  ``occupied_movement`` is how far the frontier moved
+    between the last two steps (the rule waits while that is larger than the gap it would measure); ``degree_reduction`` is what the loop
+    has lowered its degree by near convergence and ``degree_minimum`` the degree it does not go below, both of which
+    then act on the automatic degree (:func:`subspace_filter_degree`).
     """
 
     polynomial_degree: int = 15
@@ -79,6 +88,11 @@ class SubspaceSettings:
     bounds: str = "parsec"
     bound_steps: int | None = None
     occupied_level: float | None = None
+    frontier_level: float | None = None
+    occupied_movement: float | None = None
+    automatic_degree: bool = False
+    degree_reduction: int = 0
+    degree_minimum: int = 10
 
     def __post_init__(self) -> None:
         if self.lower_bound_rule not in ("monotone", "smart", "adaptive"):
@@ -97,6 +111,10 @@ class SubspaceSettings:
             raise ValueError("lanczos_steps must be positive")
         if self.block_size < 1:
             raise ValueError("block_size must be positive")
+        if self.degree_reduction < 0:
+            raise ValueError("degree_reduction cannot be negative")
+        if self.degree_minimum < 1:
+            raise ValueError("degree_minimum must be positive")
 
 
 @dataclass(frozen=True)
@@ -353,6 +371,62 @@ def _adapt_polynomial_degree(
     return requested_degree
 
 
+def subspace_filter_degree(
+    settings: SubspaceSettings,
+    requested_degree: int,
+    lower_bound: float,
+    upper_bound: float,
+    *,
+    first_pass: bool = False,
+) -> int:
+    """The polynomial degree of one later-SCF filter: ``requested_degree``, or the automatic degree of the pass
+    (``Chebyshev_Degree: auto``, :func:`~parsec_python.Eigensolvers.filter_plan.automatic_filter_degree`), after
+    PARSEC's spectral-width floor (:func:`_adapt_polynomial_degree`).
+
+    The one rule of every SUBSPACE implementation (the reference filter and the device filters of one GPU, of a
+    distributed basis, of the k-point pools and of the complex spinor solver), so that the routes agree.
+    ``settings.automatic_degree`` is set by the SCF loops only where the input asks for the automatic degree;
+    ``settings.degree_reduction`` is what the loop has lowered its degree by near convergence (PARSEC's rule, which
+    acts on the automatic degree as it acts on a written one) and ``settings.degree_minimum`` the degree the loop
+    does not go below.  Where the rule does not apply (no occupied level of a step before, none below the unwanted
+    interval, a frontier that still moves by more than the gap it would measure, or ``first_pass``: the first later
+    pass of a loop, whose lower bound is the largest Ritz value of the first solve and not yet a bound of a
+    converged subspace) the pass keeps ``requested_degree``.
+    """
+
+    from .filter_plan import automatic_filter_degree, damping_rate, degree_estimate, record_automatic_degree
+
+    degree = int(requested_degree)
+    automatic = None
+    level = getattr(settings, "frontier_level", None)
+    rate = None if level is None else damping_rate(lower_bound, upper_bound, level)
+    if getattr(settings, "automatic_degree", False) and not first_pass:
+        automatic = automatic_filter_degree(
+            lower_bound, upper_bound, level, movement=getattr(settings, "occupied_movement", None)
+        )
+        if automatic is not None:
+            minimum = int(getattr(settings, "degree_minimum", 10))
+            degree = max(minimum, automatic - int(getattr(settings, "degree_reduction", 0)))
+    used = _adapt_polynomial_degree(degree, lower_bound, upper_bound)
+    record_automatic_degree(
+        dict(
+            degree=used,
+            requested=int(requested_degree),
+            automatic=automatic,
+            rate=round(rate, 8) if rate is not None else None,
+            estimate=None if automatic is None or rate is None else degree_estimate(rate),
+            lower=round(float(lower_bound), 6),
+            upper=round(float(upper_bound), 6),
+            occupied=None if level is None else round(float(level), 6),
+            reduction=int(getattr(settings, "degree_reduction", 0)),
+            floor=last_spectral_width_floor(),
+            first=int(bool(first_pass)),
+            moved=getattr(settings, "occupied_movement", None),
+        )
+    )
+    return used
+
+
 def run_subspace_filter(
     operator: Any,
     state: SubspaceState,
@@ -406,10 +480,12 @@ def run_subspace_filter(
         lower_bound, upper_bound = parsec15_lower_bound(
             state, settings.lower_bound_rule, bound
         )
-    degree = _adapt_polynomial_degree(
+    degree = subspace_filter_degree(
+        settings,
         settings.polynomial_degree,
         lower_bound,
         upper_bound,
+        first_pass=state.first_filter,
     )
     # PARSEC rounds the degree split to complete memory blocks.  The first
     # ceil(number_of_full_blocks/2) blocks get p-delta; all other complete

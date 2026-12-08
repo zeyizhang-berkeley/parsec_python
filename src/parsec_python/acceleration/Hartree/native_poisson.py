@@ -52,6 +52,10 @@ class NativePoissonResult:
     initial_residual_norm: float
     tolerance: float
     breakdown: bool
+    #: the solve stalled above its tolerance and ended with its best iterate at the accuracy of float64
+    #: (``PARSEC_HARTREE_CG_FLOOR``, the rule of ``Hartree/poisson._conjugate_gradient``); ``False`` for every
+    #: solve that reached its tolerance and for the backends that do not apply the floor
+    floor_accepted: bool = False
 
     def as_hartree_result(
         self,
@@ -228,6 +232,7 @@ class NativePoissonSolver:
             initial_residual_norm=float(payload["initial_residual_norm"]),
             tolerance=float(payload["tolerance"]),
             breakdown=bool(payload["breakdown"]),
+            floor_accepted=bool(payload.get("floor_accepted", False)),
         )
         self._previous_previous_rhs = self._previous_rhs
         self._previous_rhs = rhs.copy()

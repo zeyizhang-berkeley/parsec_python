@@ -169,11 +169,26 @@ class CellSwitchTests(unittest.TestCase):
             self.assertEqual(driver._weighted_cell_hybrid_refusal(self._problem(periodicity=2)), reason)
             oblique = [[10.0, 0.0, 0.0], [5.0, 8.66, 0.0], [0.0, 0.0, 10.0]]
             self.assertEqual(driver._weighted_cell_hybrid_refusal(self._problem(lattice=oblique)), reason)
-            # several MPI ranks keep the abelian group whatever the cell
-            self.assertEqual(
-                driver._weighted_hybrid_refusal(self._problem(), SimpleNamespace(exchange=False)),
-                "a hybrid functional on several MPI ranks",
-            )
+            # A cell keeps the abelian group on several MPI ranks whatever the cell and whatever
+            # PARSEC_ORBITAL_GROUP_HYBRID_MPI says: its service gathers the sectors alone (SCF/hybrid_mpi.py,
+            # PARSEC_MPI_EXCHANGE_POOL), which the coset images of weighted sectors do not enter.  Since 2026-12-07
+            # the reason names the switch where that switch is what refuses it (a cluster), not the cell.
+            for setting in ("auto", "off"):
+                with patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_HYBRID_MPI": setting}):
+                    self.assertIn(
+                        "on several MPI ranks",
+                        driver._weighted_hybrid_refusal(self._problem(), SimpleNamespace(exchange=False)),
+                    )
+            with patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_HYBRID_MPI": "auto"}):
+                self.assertEqual(
+                    driver._weighted_hybrid_refusal(self._problem(), SimpleNamespace(exchange=False)),
+                    "a hybrid functional of a periodic cell on several MPI ranks",
+                )
+            with patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_HYBRID_MPI": "off"}):
+                self.assertEqual(
+                    driver._weighted_hybrid_refusal(self._problem(), SimpleNamespace(exchange=False)),
+                    "a hybrid functional on several MPI ranks (PARSEC_ORBITAL_GROUP_HYBRID_MPI=off)",
+                )
         with patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_HYBRID_CELL": "off"}):
             self.assertEqual(
                 driver._weighted_hybrid_refusal(self._problem(), None), "a hybrid functional of a periodic cell"

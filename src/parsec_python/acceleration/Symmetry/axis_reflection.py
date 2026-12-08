@@ -207,12 +207,49 @@ _MATCHING_TREE_CAPACITY = 8
 # 0.055 / 0.27 / 0.68 / 1.21 s; 4,096 was slower at 10^3, 32,768 and above at 16^3.
 _QUERY_WORKERS = -1
 _PARALLEL_QUERY_POINTS = 1 << 14
+#: The switch of the worker count of those queries (:func:`symmetry_query_workers`).
+_QUERY_WORKERS_SWITCH = "PARSEC_SYMMETRY_QUERY_WORKERS"
+
+
+def _allowed_cpus() -> int:
+    """The logical CPUs this process may run on (its affinity mask, else every CPU of the machine)."""
+
+    try:
+        return max(len(os.sched_getaffinity(0)), 1)
+    except (AttributeError, OSError):
+        return max(os.cpu_count() or 1, 1)
+
+
+def symmetry_query_workers() -> int:
+    """``PARSEC_SYMMETRY_QUERY_WORKERS``: the ``workers`` of the large k-d tree queries of a detection.
+
+    ``auto`` (the default since 2026-12-07) is the number of logical CPUs this process may run on, its affinity
+    mask: scipy's ``workers=-1`` is ``os.cpu_count()``, every CPU of the *machine*, which on a node of four MPI
+    ranks of 32 logical CPUs each starts 128 threads per query on 32 CPUs -- eight times the cores, and one
+    ``threading.Thread`` per worker per query (a preparation of diamond 22^3 at Gamma started 27,058 of them, about
+    2.4 s of thread creation alone, and the detection took 20.4 s on its thread against 13 s of samples).  ``all``
+    keeps ``-1``, as before; a positive integer names the count.  The answers do not depend on it
+    (:func:`_query_workers`).
+    """
+
+    raw = os.environ.get(_QUERY_WORKERS_SWITCH, "auto").strip().lower() or "auto"
+    if raw in {"all", "-1"}:
+        return -1
+    if raw == "auto":
+        return _allowed_cpus()
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{_QUERY_WORKERS_SWITCH} must be auto, all or a positive integer, not {raw!r}") from None
+    if value < 1:
+        raise ValueError(f"{_QUERY_WORKERS_SWITCH} must be auto, all or a positive integer, not {raw!r}")
+    return value
 
 
 def _query_workers(points: int) -> int:
     """The ``workers`` of a k-d tree query of ``points`` points (see ``_PARALLEL_QUERY_POINTS``)."""
 
-    return _QUERY_WORKERS if int(points) >= _PARALLEL_QUERY_POINTS else 1
+    return symmetry_query_workers() if int(points) >= _PARALLEL_QUERY_POINTS else 1
 
 
 def _matching_tree(candidates: np.ndarray, period: np.ndarray | None):
@@ -1396,6 +1433,72 @@ def orbital_group_max_cost() -> float:
     return value
 
 
+_ORBITAL_GROUP_UNIT_GATE_SWITCH = "PARSEC_ORBITAL_GROUP_UNIT_GATE"
+ORBITAL_GROUP_UNIT_GATE_DEFAULT = "auto"
+ORBITAL_GROUP_UNIT_GATE_VALUES = ("auto", "units", "fields", "off")
+#: The grid points times states **per device that solves them** from which the units of a refused plan are taken
+#: (``driver._orbital_irreps_rescue``; below it such a plan is taken for its full group alone).  Measured on A100,
+#: four ranks of one GPU, first runs, the SCF seconds of the route of before against the units: a hexagonal cell of
+#: 144 atoms at 3.12e7 entries per GPU 2.677 -> 3.031 s (13 % slower) and its vacancy 0.183 -> 0.213 s per step,
+#: a D3d cluster of 164 atoms at 3.58e7 0.957 -> 0.918 s (neutral), one of 270 atoms at 8.55e7 1.763 -> 1.100 s
+#: (1.6 times), the NV centre of 511 atoms at 2.28e8 15.29 -> 7.01 s (2.2 times).  Below about 3e7 entries per GPU
+#: the filter is launch- and latency-bound, so the 2.25 times fewer rows times states buy nothing while the two
+#: extra units cost their fixed work; ``2^25`` lies between the two bracketing points.
+ORBITAL_GROUP_UNIT_FLOOR_ENTRIES = 1 << 25
+def orbital_group_unit_gate_setting() -> str:
+    """``PARSEC_ORBITAL_GROUP_UNIT_GATE``: what a group whose plan of one-dimensional sectors gains nothing does.
+
+    A group with an axis of order three or more has representations of dimension two: no subgroup that holds the
+    axis has a plan of real one-dimensional sectors (:func:`.orbital_groups.orbital_group_plan`), and the best plan
+    of C3v is its mirror alone, which costs what the abelian sectors cost.  :func:`orbital_group_max_cost` then
+    refuses the plan and the orbitals keep the abelian group, although the plan's **units** of the irreducible
+    representations of ``G`` (:func:`.orbital_groups.irrep_units`, ``PARSEC_ORBITAL_IRREPS``) solve 2.25 times fewer
+    rows times states than those sectors (C3v: 0.2222 against 0.5 of the full grid, with A1 and A2 on the orbits of
+    C3v itself and one unit of weight two for the E levels; D3d, D3h and C6v 0.1111 against 0.25; D6h 0.0556 against
+    0.125).
+
+    * ``auto`` (the default): the plan is taken where its units pass the threshold of
+      :func:`orbital_group_max_cost` against the abelian route of the same group
+      (``units <= max_cost x`` :func:`_abelian_route_cost`), with those units; where they do not, or where the caller does not
+      allow them (``irreps_rescue`` of :func:`detect_point_group_reduction`: the units need a CHEBFF or CHEBDAV first
+      solve, and the inputs of ``PARSEC_ORBITAL_IRREPS=off`` keep the route of before), the plan is taken without
+      them where it costs exactly what that abelian route costs - where it gains nothing, which is what an axis of
+      order three or more does - for its full group alone: the density, potentials and forces are then averaged over
+      every operation of ``G`` and the partners of a degenerate level come out degenerate to the digit instead of to
+      the eigensolver's tolerance.  A plan that gains less than the threshold asks but more than nothing (D4h, D2d,
+      C4v and D4 at three quarters of the abelian work) stays with :func:`orbital_group_max_cost`, so that a run
+      that lowers that switch to 0.5 keeps the abelian group there as before.
+      A plan that **passes** the threshold keeps its own sectors, and its units stay with the measured rule of
+      ``PARSEC_ORBITAL_IRREPS``.  Under ``auto`` the comparison of the two frames of an oblique cell also prefers
+      the frame whose full group is larger where both would solve the same rows times states
+      (:func:`detect_point_group_reduction`; a tie kept the signed permutations of the grid axes before, which for a
+      hexagonal grid hold eight of its 24 operations and no threefold axis): the same sectors at the same cost, with
+      the fields and forces of the larger group.
+    * ``units``: the units alone (a plan whose units gain nothing keeps the abelian group, as before).
+    * ``fields``: the full group for the fields alone, with the sectors of before.
+    * ``off``: the route of before 2026-12-07, bit for bit.
+
+    The comparison of a refused plan is with the largest group of commuting involutions **within the full group**
+    (the translations of a cell among them, :func:`_abelian_route_cost`): the route such a cell takes when the plan
+    is refused (:func:`periodic_abelian_reduction`), so that a cell cannot lose its abelian sectors with their
+    translations to a plan that saves less.
+    """
+
+    value = os.environ.get(_ORBITAL_GROUP_UNIT_GATE_SWITCH, ORBITAL_GROUP_UNIT_GATE_DEFAULT).strip().lower()
+    value = value or ORBITAL_GROUP_UNIT_GATE_DEFAULT
+    if value not in ORBITAL_GROUP_UNIT_GATE_VALUES:
+        raise ValueError(
+            f"{_ORBITAL_GROUP_UNIT_GATE_SWITCH} must be {', '.join(ORBITAL_GROUP_UNIT_GATE_VALUES)}, not {value!r}"
+        )
+    return value
+
+
+def orbital_group_unit_gate_mode() -> str:
+    """``PARSEC_ORBITAL_GROUP_UNIT_GATE`` as one of ``auto``, ``units``, ``fields`` or ``off``."""
+
+    return orbital_group_unit_gate_setting()
+
+
 def periodic_symmetry_setting() -> str:
     """``PARSEC_PERIODIC_SYMMETRY``: ``auto`` (the default) or ``off``.
 
@@ -1486,6 +1589,11 @@ class PointGroupReduction(SignedPermutationReduction):
     # ``coset_rows[c, w]``: the grid row of ``c r_w`` (``coset_images[c, w]`` its orbit), kept where units of
     # ``PARSEC_ORBITAL_IRREPS`` have projectors (their tables, traces and partner rows read it); ``None`` otherwise.
     coset_rows: np.ndarray = field(default=None, compare=False, repr=False)
+    # Why the plan was taken (:func:`_unit_gate_plan`): ``cost`` (its rows times states pass
+    # ``PARSEC_ORBITAL_GROUP_MAX_COST``, the route of before), ``units`` (a group with an axis of order three or
+    # more, whose units pass that threshold where its sectors do not) or ``fields`` (such a group whose units are
+    # not taken: the sectors of the abelian route with the full group for the fields, forces and degeneracies).
+    plan_admission: str = "cost"
 
     def operation_translation(self, index: int) -> np.ndarray | None:
         """The translation of ``operations[index]`` (grid steps), ``None`` without translations."""
@@ -3069,6 +3177,7 @@ def detect_point_group_reduction(
     lattice_tolerance: float = 1.0e-10,
     sector_cost: float = 0.0,
     irreps: str | None = None,
+    irreps_rescue: str | None = None,
     supercell: bool = False,
     supercell_cost: float = 0.0,
 ) -> AxisReflectionReduction:
@@ -3096,6 +3205,13 @@ def detect_point_group_reduction(
     ``irreps``: the units of ``PARSEC_ORBITAL_IRREPS`` resolved for the calculation (:func:`resolved_orbital_irreps`;
     the driver passes it); ``None`` reads the switch, whose ``auto`` is then ``off`` (no layout known).
 
+    ``irreps_rescue`` (``once``, ``split`` or ``None``; the driver's ``_orbital_irreps_rescue``): the units a plan
+    that fails the threshold may be taken with (``PARSEC_ORBITAL_GROUP_UNIT_GATE``,
+    :func:`orbital_group_unit_gate_setting`: the groups with an axis of order three or more, whose plan of
+    one-dimensional sectors gains nothing but whose units do).  ``None`` where the calculation does not take the
+    units (no CHEBFF or CHEBDAV first solve, ``PARSEC_ORBITAL_IRREPS=off``, a hybrid, a meta-GGA, LDA+U or
+    ``occup.in``): such a plan is then taken for its full group alone, or not at all.
+
     ``supercell`` (the driver's :func:`.supercell_group.supercell_group_wanted`): a bulk cell with pure translations of
     order four besides the half-cell ones (a 2 x 2 x 2 cell of diamond, rock salt or an fcc metal) takes them and the
     operations they close into its full group where its plan solves less (:mod:`.supercell_group`,
@@ -3104,7 +3220,7 @@ def detect_point_group_reduction(
     """
 
     keywords = dict(atom_tolerance=atom_tolerance, lattice_tolerance=lattice_tolerance, sector_cost=sector_cost,
-                    irreps=resolved_orbital_irreps(irreps), supercell=bool(supercell),
+                    irreps=resolved_orbital_irreps(irreps), irreps_rescue=irreps_rescue, supercell=bool(supercell),
                     supercell_cost=float(supercell_cost))
     if not _general_frame_operations(grid):
         return _detect_point_group_reduction(grid, atoms, abelian, **keywords)[0]
@@ -3117,6 +3233,18 @@ def detect_point_group_reduction(
     if baseline_cost is None:
         order = float(abelian.group_order)
         baseline_cost = 1.0 / order + max(float(sector_cost), 0.0) * order
+    # Where both frames would solve the same rows times states, the one whose full group is larger is taken
+    # (PARSEC_ORBITAL_GROUP_UNIT_GATE other than ``off``): the same sectors at the same cost, with the density, the
+    # potentials and the forces averaged over every operation of that group.  A hexagonal grid keeps eight of its 24
+    # operations as signed permutations of its axes and none of its threefold axes, and its plan of one-dimensional
+    # sectors costs the same in both frames, so a tie kept the smaller group before 2026-12-07.
+    if (
+        abs(extended_cost - baseline_cost) <= 1.0e-12
+        and orbital_group_unit_gate_mode() != "off"
+        and int(getattr(extended, "full_operations", np.zeros((0, 3, 3))).shape[0])
+        > int(getattr(baseline, "full_operations", np.zeros((0, 3, 3))).shape[0])
+    ):
+        return extended
     return extended if extended_cost < baseline_cost - 1.0e-12 else baseline
 
 
@@ -3134,6 +3262,81 @@ def holds_general_operations(reduction) -> bool:
     return not bool(np.all(signed))
 
 
+def _abelian_route_cost(table, plan, abelian_order: int) -> float:
+    """The rows times states of the route a group whose plan is refused takes: ``1/|A|`` for the largest group of
+    commuting involutions ``A`` among the operations of ``table`` (:func:`periodic_abelian_reduction` takes it for a
+    cell, with the translations), against the abelian candidate of the plan and the group about the origin."""
+
+    from ..SCF.kpoint_sectors import largest_commuting_involutions
+
+    best = min(float(plan.abelian_cost), 1.0 / max(int(abelian_order), 1))
+    try:
+        elements, _ = largest_commuting_involutions(np.asarray(table), range(table.shape[0]))
+    except (ValueError, RuntimeError):
+        return best
+    return min(best, 1.0 / max(len(elements), 1))
+
+
+def _unit_gate_plan(table, plan, irreps_rescue: str | None, order: int, abelian_order: int):
+    """``(plan, admission)`` for a plan that failed :func:`orbital_group_max_cost`, or ``(plan, None)``.
+
+    ``PARSEC_ORBITAL_GROUP_UNIT_GATE`` (:func:`orbital_group_unit_gate_setting`):
+
+    * ``units`` (also under ``auto``): the plan with the units of the irreducible representations of ``G``
+      (:func:`.orbital_groups.irrep_units` in the mode ``irreps_rescue``, on the rows of
+      :func:`orbital_irrep_rows_setting`), where their rows times states
+      (:func:`.orbital_groups.irrep_unit_costs`) are at most ``orbital_group_max_cost()`` of the abelian route of
+      the same group (:func:`_abelian_route_cost`: the largest group of commuting involutions among the operations,
+      the translations of a cell included, which is the route a refused cell takes);
+      ``admission`` is then ``units``.
+    * ``fields`` (also under ``auto``, where the units are not allowed or do not pass): the plan as it is, where its
+      own rows times states **equal** that abelian route (it gains nothing: an axis of order three or more) and the
+      full group is larger than ``abelian_order`` (the density, potentials and forces are then averaged over all of
+      ``G`` and the partners of a degenerate level come out degenerate to the digit); ``admission`` is ``fields``.
+      A plan that gains but less than the threshold asks (D4h, D2d, C4v, D4) is left to
+      :func:`orbital_group_max_cost` alone, so that lowering that switch still keeps the abelian group there.
+    * neither: ``(plan, None)``, the abelian group of before.
+
+    The units are pure group theory on ``table`` (microseconds for the orders of a point group), so this costs
+    nothing where it refuses.
+    """
+
+    from dataclasses import replace
+
+    from .orbital_groups import irrep_unit_costs, irrep_units
+
+    gate = orbital_group_unit_gate_mode()
+    if gate == "off":
+        return plan, None
+    abelian_cost = _abelian_route_cost(table, plan, abelian_order)
+    budget = orbital_group_max_cost() * abelian_cost
+    if gate in ("auto", "units") and irreps_rescue is not None:
+        units = plan.units
+        if units is None:
+            try:
+                units = irrep_units(table, plan, irreps_rescue)
+            except (RuntimeError, ValueError):
+                units = None
+        if units is not None:
+            with_units = replace(plan, units=units)
+            cost = irrep_unit_costs(with_units, partner_rows=orbital_irrep_rows_setting() == "partner")[0]
+            if cost <= budget + 1.0e-12:
+                return with_units, "units"
+    if (
+        gate in ("auto", "fields")
+        and abs(plan.cost - abelian_cost) <= 1.0e-12
+        and order > int(abelian_order)
+    ):
+        # The sectors of the abelian route at its own cost, with the full group for the fields, forces and
+        # degeneracies.  The plan must gain **nothing** (its rows times states are those of the abelian route), which
+        # is what an axis of order three or more does: C3v 0.5 against 0.5, D3d and C6v 0.25, D6h 0.125, C3 1.0.  A
+        # plan that does gain, but less than the threshold asks (D4h, D2d, C4v and D4 at three quarters of the
+        # abelian work), is the business of ``PARSEC_ORBITAL_GROUP_MAX_COST`` alone: a run that lowers that switch to
+        # 0.5 asks for the abelian group there and must get it (``test_geigen_parity``: H2 with D4h on its grid).
+        return replace(plan, units=None), "fields"
+    return plan, None
+
+
 def _detect_point_group_reduction(
     grid: RealSpaceGrid,
     atoms: Sequence[Atom],
@@ -3143,12 +3346,14 @@ def _detect_point_group_reduction(
     lattice_tolerance: float = 1.0e-10,
     sector_cost: float = 0.0,
     irreps: str = "off",
+    irreps_rescue: str | None = None,
     supercell: bool = False,
     supercell_cost: float = 0.0,
 ) -> tuple[AxisReflectionReduction, float | None]:
     """:func:`detect_point_group_reduction` on ``grid`` as it is, with the cost of the sectors taken (the rows times
     states of the chosen plan plus ``sector_cost`` per solved sector; ``None`` where ``abelian`` is returned);
-    ``irreps`` the resolved units of ``PARSEC_ORBITAL_IRREPS``; ``supercell``: see :func:`detect_point_group_reduction`."""
+    ``irreps`` the resolved units of ``PARSEC_ORBITAL_IRREPS``, ``irreps_rescue`` the units a plan that fails the
+    threshold may be taken with; ``supercell``: see :func:`detect_point_group_reduction`."""
 
     if orbital_group_policy() == "abelian" or not atoms:
         return abelian, None
@@ -3235,8 +3440,14 @@ def _detect_point_group_reduction(
     # (PARSEC_SECTOR_OVERHEAD, sector_cost > 0) the comparison is that of before, with the plan of the least rows x
     # states (least_cost), so that the cell keeps the route of before (weighted sectors of G, or the abelian group) and
     # its full group G: the fixed cost chooses which subgroup's sectors solve it.
+    admission = "cost"
     if not plan.least_cost <= orbital_group_max_cost() / abelian.group_order + 1.0e-12:
-        return abelian, None
+        # A group with an axis of order three or more: no plan of one-dimensional sectors gains anything (its
+        # two-dimensional representations lie in no such sector of a subgroup that holds the axis), but the units of
+        # its irreducible representations do (PARSEC_ORBITAL_GROUP_UNIT_GATE, orbital_group_unit_gate_setting).
+        plan, admission = _unit_gate_plan(group_table, plan, irreps_rescue, len(candidates), abelian.group_order)
+        if admission is None:
+            return abelian, None
     subgroup = [candidates[index] for index in plan.subgroup]
     # The smallest image of every row under H, map by map: the maps are not kept together (32 maps of the 46.7 M
     # points of a 20^3 diamond cell are 12 GB); _orbit_labels of that one array is _orbit_labels of all the maps.
@@ -3363,8 +3574,18 @@ def _detect_point_group_reduction(
         coset_images=np.ascontiguousarray(coset_images),
         coset_operations=np.ascontiguousarray([candidates[index] for index in plan.cosets], dtype=np.int8),
         grid=grid,
+        plan_admission=admission,
     )
-    return point_group, float(plan.cost) + max(sector_cost, 0.0) * len(plan.characters)
+    # The rows times states the route actually solves: those of the units where the sectors are units
+    # (PARSEC_ORBITAL_IRREPS; the plan's own cost is that of its characters, which a unit plan does not solve), so
+    # that the comparison of an oblique cell's two frames reads what each of them would cost
+    # (detect_point_group_reduction).
+    solved = float(plan.cost)
+    if by_units:
+        from .orbital_groups import irrep_unit_costs
+
+        solved = float(irrep_unit_costs(plan, partner_rows=orbital_irrep_rows_setting() == "partner")[0])
+    return point_group, solved + max(sector_cost, 0.0) * len(plan.characters)
 
 
 def periodic_abelian_reduction(
@@ -3623,6 +3844,9 @@ __all__ = [
     "defect_centre_note",
     "detect_point_group_reduction",
     "orbital_group_max_cost",
+    "ORBITAL_GROUP_UNIT_FLOOR_ENTRIES",
+    "orbital_group_unit_gate_mode",
+    "orbital_group_unit_gate_setting",
     "projector_orbit_counts",
     "sector_orbits_exact",
     "sector_orbits_exact_setting",

@@ -134,11 +134,17 @@ class SwitchTests(unittest.TestCase):
             self.assertIsNone(refusal(cell, True, None))
             self.assertIsNotNone(refusal(_problem_namespace(self_consistent_spin_orbit=True), True, None))
             # the hybrid of a cluster in one process takes it (PARSEC_ORBITAL_GROUP_HYBRID=auto), unpolarized and with
-            # spin; under off, on several MPI ranks, in a cell and with the units of PARSEC_ORBITAL_IRREPS it keeps it
+            # spin; under off, in a cell and with the units of PARSEC_ORBITAL_IRREPS it keeps it.  On several MPI
+            # ranks a cluster's takes it under PARSEC_ORBITAL_GROUP_HYBRID_MPI=auto since 2026-12-07 and keeps the
+            # abelian group under off (the tests of that switch are in test_weighted_mpi_route.py)
             hybrid = _problem_namespace(is_hybrid=True)
+            ranks = SimpleNamespace(rank=0, size=4, exchange=True)
             self.assertIsNone(refusal(hybrid, False, None))
             self.assertIsNone(refusal(_problem_namespace(spin_polarized=True, is_hybrid=True), True, None))
-            self.assertIsNotNone(refusal(hybrid, False, SimpleNamespace(rank=0, size=4, exchange=True)))
+            with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_HYBRID_MPI": "off"}):
+                self.assertIsNotNone(refusal(hybrid, False, ranks))
+            with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_HYBRID_MPI": "auto"}):
+                self.assertIsNone(refusal(hybrid, False, ranks))
             hybrid_cell = _problem_namespace(is_hybrid=True)
             hybrid_cell.periodic_cell = object()
             self.assertIsNotNone(refusal(hybrid_cell, False, None))
@@ -155,7 +161,10 @@ class SwitchTests(unittest.TestCase):
                 self.assertIsNone(refusal(hybrid, False, None))
             with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_HYBRID": "off"}):
                 self.assertEqual(refusal(bulk, False, None), "a hybrid functional")
-            self.assertIsNotNone(refusal(bulk, False, SimpleNamespace(rank=0, size=4, exchange=True)))
+            # a cell keeps the abelian group on several ranks whatever PARSEC_ORBITAL_GROUP_HYBRID_MPI says
+            for setting in ("auto", "off"):
+                with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_HYBRID_MPI": setting}):
+                    self.assertIsNotNone(refusal(bulk, False, ranks))
             spin_bulk = _problem_namespace(is_hybrid=True, spin_polarized=True)
             spin_bulk.periodic_cell, spin_bulk.grid = bulk.periodic_cell, bulk.grid
             spin_bulk.has_kpoint_sampling = False

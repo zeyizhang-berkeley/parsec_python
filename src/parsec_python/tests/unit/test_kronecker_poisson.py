@@ -536,6 +536,157 @@ class SolveMemoryTests(unittest.TestCase):
             self.assertLess(peak / (8 * nb * solver.box_size), limit, kernel)
 
 
+class ScratchTests(unittest.TestCase):
+    """Work buffers reused by repeated solves (:class:`SolveScratch`, 2026-12-07).
+
+    The remedy of the exchange's allocation traffic: in a process whose
+    eigensolver switched the CuPy memory pool off for a large problem,
+    one build of the operator of the largest hybrid cluster paid a
+    ``cudaMalloc`` and a synchronizing ``cudaFree`` for every temporary of
+    each of its 53,516 class solves (5,573 s against 654 s with the pool).
+    The scratch must give the same values **bit for bit** on every path of
+    a solve -- the two screenings, the weighted kernels, the full box and
+    the parity classes, scattered densities and a prescaled box -- and it
+    must stop allocating once each role has its buffer.
+    """
+
+    # kernel, omega, weights, screening (the five paths through _solve_held_box)
+    CASES = (
+        ("coulomb", None, None, "split"),
+        ("erfc", 0.11, None, "split"),
+        ("erf", 0.4, None, "split"),
+        ("erfc", 0.2, (0.2, 0.25), "split"),
+        ("erf", 0.3, None, "spectral"),
+    )
+
+    @staticmethod
+    def _grid():
+        return build_cluster_grid(GridSettings(spacing=0.5, radius=4.0, expansion_order=6))
+
+    def test_every_path_keeps_its_bits(self) -> None:
+        from parsec_python.Hartree.kronecker import SolveScratch, solve_block, solve_box
+
+        grid = self._grid()
+        rng = np.random.default_rng(3)
+        densities = rng.standard_normal((grid.size, 4))
+        for kernel, omega, weights, screening in self.CASES:
+            solver = KroneckerPoisson(
+                grid, kernel=kernel, omega=omega, weights=weights, screening=screening,
+                multipole_order=8,
+            )
+            layout = solver.parity_layout
+            components = layout.components(densities)
+            shape = tuple(int(value) for value in solver.parity_plan(0).box_shape)
+            for parity in (None, 0, 5):
+                plan = solver.plan if parity is None else solver.parity_plan(parity)
+                block = densities if parity is None else components[parity]
+                with self.subTest(kernel=kernel, weights=weights, screening=screening, parity=parity):
+                    scratch = SolveScratch(np)
+                    plain = solve_block(plan, block)
+                    reused = solve_block(plan, block, scratch=scratch)
+                    self.assertTrue(np.array_equal(plain, reused), "scattered densities")
+                    self.assertEqual(plain.dtype, reused.dtype)
+                if parity is None or screening == "spectral":
+                    # The box of a prescaled solve is the right-hand side in
+                    # place; only the (unscreened) class solves of the
+                    # exchange take that path.
+                    continue
+                with self.subTest(kernel=kernel, weights=weights, parity=parity, prescaled=True):
+                    nb = int(block.shape[1])
+                    box = np.zeros((nb, int(np.prod(shape))))
+                    box[:, plan.box_index] = (8.0 * np.pi) * block.T
+                    box = box.reshape((nb,) + shape)
+                    plain = solve_box(plan, box.copy(), prescaled=True)
+                    reused = solve_box(plan, box.copy(), prescaled=True, scratch=SolveScratch(np))
+                    self.assertTrue(np.array_equal(plain, reused), "prescaled box")
+
+    def test_the_buffers_are_taken_once_and_bound_the_memory(self) -> None:
+        from parsec_python.Hartree.kronecker import SolveScratch, solve_block
+
+        grid = self._grid()
+        rng = np.random.default_rng(4)
+        for kernel, omega, weights, screening in self.CASES:
+            solver = KroneckerPoisson(
+                grid, kernel=kernel, omega=omega, weights=weights, screening=screening,
+                multipole_order=8,
+            )
+            plan = solver.parity_plan(0)
+            size = int(plan.box_index.size)
+            scratch = SolveScratch(np)
+            densities = rng.standard_normal((size, 6))
+            with self.subTest(kernel=kernel, screening=screening):
+                # The first solve takes a buffer per role of its path and
+                # grows the few whose first request was the smaller one.
+                solve_block(plan, densities, scratch=scratch)
+                solve_block(plan, densities, scratch=scratch)
+                taken = scratch.allocations
+                self.assertGreaterEqual(taken, len(scratch.roles))
+                for _ in range(3):
+                    solve_block(plan, densities, scratch=scratch)
+                # Nothing more is allocated, and a smaller batch takes no
+                # new buffer either (the leading part of each one is used).
+                self.assertEqual(scratch.allocations, taken)
+                solve_block(plan, densities[:, :2], scratch=scratch)
+                self.assertEqual(scratch.allocations, taken)
+                # A larger batch grows the buffers it needs, once.
+                solve_block(plan, rng.standard_normal((size, 9)), scratch=scratch)
+                grown = scratch.allocations
+                self.assertGreater(grown, taken)
+                solve_block(plan, rng.standard_normal((size, 9)), scratch=scratch)
+                self.assertEqual(scratch.allocations, grown)
+                # The box arrays of the path, not one per solve: four for
+                # the Coulomb kernel (the scattered box, the right-hand
+                # side and two transform buffers), five for the two
+                # screenings, beside the arrays on the active points.
+                box_array = 8 * 9 * int(np.prod(plan.box_shape))
+                self.assertLessEqual(scratch.nbytes, 8 * box_array)
+                scratch.release()
+                self.assertEqual(scratch.nbytes, 0)
+                self.assertEqual(scratch.roles, ())
+
+    def test_a_prescaled_class_solve_holds_two_box_buffers(self) -> None:
+        # The path of the exact exchange (the class densities formed on the
+        # octant box, prescaled): the box is the right-hand side, so the
+        # solve reuses two buffers of the box and nothing more of that size
+        # -- which is what the measured peak of a build rests on.
+        from parsec_python.Hartree.kronecker import SolveScratch, solve_box
+
+        solver = KroneckerPoisson(self._grid(), multipole_order=8)
+        plan = solver.parity_plan(0)
+        shape = tuple(int(value) for value in plan.box_shape)
+        nb = 8
+        box = np.random.default_rng(6).standard_normal((nb,) + shape)
+        scratch = SolveScratch(np)
+        for _ in range(3):
+            solve_box(plan, box.copy(), prescaled=True, scratch=scratch)
+        box_array = 8 * nb * int(np.prod(shape))
+        self.assertEqual(
+            tuple(sorted(scratch.roles)),
+            ("face", "moments", "patch", "potentials", "work0", "work1"),
+        )
+        # Two buffers of the size of the box block and nothing larger; the
+        # others live on a face or on the active points of the octant.
+        sizes = scratch.sizes
+        self.assertEqual([size for _role, size in sizes[:2]], [box_array, box_array])
+        self.assertLess(sizes[2][1], box_array)
+
+    def test_a_transform_may_not_write_into_what_it_reads(self) -> None:
+        from parsec_python.Hartree.kronecker import SolveScratch, _separable
+
+        scratch = SolveScratch(np)
+        data = np.random.default_rng(5).standard_normal((2, 3, 3, 3))
+        matrices = tuple(np.eye(3) for _ in range(3))
+        self.assertTrue(
+            np.array_equal(
+                _separable(data, *matrices),
+                _separable(data, *matrices, scratch=scratch, roles=("a", "b", "a")),
+            )
+        )
+        for roles in (("a", "a", "b"), ("a", "b", "b")):
+            with self.assertRaisesRegex(ValueError, "may not write"):
+                _separable(data, *matrices, scratch=scratch, roles=roles)
+
+
 class RefusalTests(unittest.TestCase):
     def test_what_is_refused(self) -> None:
         grid = build_cluster_grid(GridSettings(spacing=0.5, radius=4.0, expansion_order=6))

@@ -23,6 +23,7 @@ from typing import Any
 import numpy as np
 
 from parsec_python.Eigensolvers.atomic_start import (
+    ATOMIC_START_SWITCH,
     OVERLAP_CUTOFF,
     RANDOM_SHARE,
     VANISHING_NORM,
@@ -51,15 +52,181 @@ def _chunk_width(rows: int, columns: int, itemsize: int = 8, budget: int = _CHUN
     return int(max(_MIN_CHUNK, min(_MAX_CHUNK, width, max(int(columns), 1))))
 
 
-def _ritz_chunk_bytes(cp: Any) -> int:
-    """The bytes of the dense chunks of the Ritz step: an eighth of the free device memory (the trial basis is not
-    allocated yet), from 1 to 4 GiB."""
+CHUNK_BYTES_SWITCH = "PARSEC_ATOMIC_START_CHUNK_BYTES"
+#: The bytes left free beside the arrays of the start (the pool's rounding, the small matrices of its Ritz step and
+#: what a stage of the solve holds while the chunks live).
+_BUDGET_MARGIN = 1 << 30
+#: The bytes a start may take whatever the basis it replaces: a peak that rises by less than this is within the
+#: noise of the pool (and of the chunks a release leaves it), and the trial basis of a small solve is smaller than
+#: one chunk of its own Ritz step.
+_BUDGET_FLOOR = 1 << 30
+#: The dense arrays of one chunk of the Ritz step that live at once (the chunk of ``B``, the chunk of ``H B`` and
+#: its C-ordered copy; :func:`_ritz_chunks`).
+_CHUNK_ARRAYS = 3
+
+
+def start_budget(cp: Any, rows: int, columns: int) -> int:
+    """The bytes the pseudo-atomic start may take on this device: no more than the trial basis the first solve is
+    about to allocate there (``rows x columns`` in FP64, which the later SCF holds as well, and never less than
+    :data:`_BUDGET_FLOOR`), and no more than the device has free beside :data:`_BUDGET_MARGIN` (:func:`budget_margin`,
+    which ``PARSEC_ATOMIC_START_BUDGET_MARGIN`` may raise to measure the refusal on a cell that does fit).
+
+    The arrays of the start live before the basis is allocated and are released before the filter allocates, so a
+    start inside this budget cannot raise the peak of the run.  A device that cannot hold the smallest sensible
+    chunk of the Ritz step beside the block of the orbitals keeps the random start, counted and printed
+    (`atomic starts without room on the device`): the 500-atom copper cell of the hard comparison asked for 36 GiB
+    above its own peak before this bound.
+    """
+
+    basis = max(int(rows) * int(columns) * 8, _BUDGET_FLOOR)
+    try:
+        free, _total = cp.cuda.Device().mem_info
+    except Exception:  # noqa: BLE001 - the budget of the basis alone then
+        return basis
+    return int(max(min(basis, int(free) - budget_margin()), 0))
+
+
+#: The bytes the BUILD of a block takes per generated entry, over-estimated on purpose: the keys (8) and the values
+#: (8), the permutation of the sort (8) and the double buffer of the library's radix sort (24, measured as 32 bytes
+#: an entry over the three arrays of ``cupy.argsort`` in the census of the 500-atom copper cell), and the unique keys
+#: and values it writes (16).  A guard that over-estimates costs a run its start; one that under-estimates costs a
+#: large run its SCF, so this is rounded up (48 bytes measured at the peak, 64 counted).
+_BUILD_BYTES_PER_ENTRY = 64
+
+
+def build_workspace_bytes(entries: int) -> int:
+    """The bytes the build of a block of ``entries`` generated entries takes at its peak
+    (:data:`_BUILD_BYTES_PER_ENTRY`): the sort of :func:`_unique_entries`, which sums the repeated entries of a key
+    (images of an atom, partners of a sector row) while the block is formed, and the arrays it sorts."""
+
+    return int(entries) * _BUILD_BYTES_PER_ENTRY
+
+
+def build_budget(cp: Any) -> int:
+    """The bytes the build of a block may take on this device: what it has free beside :func:`budget_margin`.
+
+    The build's workspace is NOT bounded by the trial basis as the arrays the start keeps are
+    (:func:`start_budget`): it lives and dies before the basis is allocated, so it cannot stand beside it, and on a
+    cell whose block is large it is several times the basis share of a rank - bounding it by the basis would refuse
+    the start on exactly the cells that gain most from it (the 500-atom copper cell: six SCF steps and 21.4 %).
+    What it must not do is exceed the device, which is what this bounds: an unbudgeted allocation of twice the
+    block's own size, on the path a default puts every large run on, is a crash and not an accounting matter.  The
+    measured peak it adds to such a run (8.27 GiB of 79.25 on that cell) is the cost of the start today; the
+    workspace in buckets of the key (backlog M22 (e)) removes it and this guard's conservatism with it.
+    """
 
     try:
         free, _total = cp.cuda.Device().mem_info
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001 - nothing to bound it by then
+        return 1 << 62
+    return int(max(int(free) - budget_margin(), 0))
+
+
+def staged_bytes(staged: Any, wanted: int) -> int:
+    """The bytes a start staged on the host puts on the device when its sector asks for it: the row form (8 bytes of
+    value and 4 of index a nonzero, and its row pointers), the coefficients of the ``wanted`` columns and their Ritz
+    values (:meth:`_StagedStart.start`)."""
+
+    nonzeros = int(np.asarray(staged.data).size)
+    pointers = int(np.asarray(staged.indptr).size) * 8
+    coefficients = int(np.asarray(staged.coefficients).shape[0]) * int(wanted) * 8
+    return nonzeros * 12 + pointers + coefficients + int(wanted) * 8
+
+
+def staged_fits(cp: Any, staged: Any, rows: int, columns: int, wanted: int) -> tuple[bool, int, int]:
+    """Whether a staged start fits the budget of the solve that asks for it, with the bytes and the budget.
+
+    The start a sector takes from the gate's staging was weighed when it was FORMED, against the basis of the first
+    solve and a device that was nearly empty.  A growth of that solve takes it again
+    (``allow_atomic_regrow``), by which time the basis is larger and the device fuller, and what the staged start
+    leaves resident - ``nnz x 12`` bytes, 2.7 GiB on a 22^3 diamond cell - lives while the grown basis is
+    allocated.  Before 2026-12-08 nothing weighed that: an :class:`OutOfMemoryError` around the materialisation
+    turned the start's OWN failure into the random start, but a grown basis that failed BECAUSE of those resident
+    arrays failed as an ordinary out-of-memory of the solve, with no refusal and no reason printed - a failure
+    indistinguishable from a genuine capacity limit, on the path that the gate's default makes the usual one.  So
+    the staged start is weighed too, against the basis of its own solve (:func:`start_budget`), and the
+    out-of-memory catch stays underneath as the floor for what the arithmetic misses.
+    """
+
+    budget = start_budget(cp, int(rows), int(columns))
+    need = staged_bytes(staged, int(wanted))
+    return need <= budget, need, budget
+
+
+MARGIN_SWITCH = "PARSEC_ATOMIC_START_BUDGET_MARGIN"
+
+
+def budget_margin() -> int:
+    """The bytes :func:`start_budget` leaves free beside the start: :data:`_BUDGET_MARGIN` (1 GiB), or the number
+    ``PARSEC_ATOMIC_START_BUDGET_MARGIN`` names.
+
+    A diagnostic as much as a knob: a margin larger than the device leaves no budget, so the route takes its random
+    start and prints the reason, which is how the refusal is measured on a cell that does fit.  An unreadable or
+    negative value is an error.
+    """
+
+    import os
+
+    named = os.environ.get(MARGIN_SWITCH, "").strip().lower()
+    if not named or named == "auto":
+        return _BUDGET_MARGIN
+    try:
+        asked = float(named)
+    except ValueError:
+        asked = -1.0
+    if not np.isfinite(asked) or asked < 0.0:
+        raise ValueError(f"{MARGIN_SWITCH} must be auto or a number of bytes that is not negative, not {named!r}")
+    return int(asked)
+
+
+def chunk_budget(cp: Any, budget: int, block_bytes: int, rows: int) -> int | None:
+    """The bytes for one dense chunk of the Ritz step inside ``budget`` beside a block of ``block_bytes``
+    (:data:`_CHUNK_ARRAYS` of them live at once), at most what :func:`_ritz_chunk_bytes` allows; ``None`` where not
+    even :data:`_MIN_CHUNK` columns fit, so that the start is not taken."""
+
+    left = int(budget) - int(block_bytes)
+    smallest = _CHUNK_ARRAYS * int(rows) * _MIN_CHUNK * 8
+    if left < smallest:
+        return None
+    # (_chunk_width counts two arrays of its budget; give it the bytes of two of the three that live)
+    return int(min(_ritz_chunk_bytes(cp), 2 * left // _CHUNK_ARRAYS))
+
+
+def _ritz_chunk_bytes(cp: Any) -> int:
+    """The bytes of one dense chunk of the Ritz step of the start: :data:`_CHUNK_BYTES` (1 GiB) under
+    ``PARSEC_ATOMIC_START_CHUNK_BYTES=auto`` and where the switch is unset, the bytes it names, or - under its
+    ``free`` - an eighth of the free device memory from 1 to 4 GiB, which is what the sector starts of one process
+    used before 2026-12-07.  ``auto`` is the default here as for the other switches of the start, and it is the
+    reproducible one of the two rules: ``free`` reads what the device happens to have free at that moment, so two
+    runs of one cell on one machine need not take the same width.
+
+    Two or three chunks of ``rows x width`` live at once, so they are the largest transient of a start on a big
+    cell: 4 GiB each at the free-memory rule, 1 GiB under the default.  The rule mattered: on the C1 diamond cell
+    of 4,096 atoms the start's transients grew the pool to 26.29 GiB (its own printed line) and the run peaked
+    3.0 GiB above the same cell without a start although every block was given back (the pool's total fell to
+    6.37 GiB before the basis was allocated), so the arena the start leaves behind is what the later stages pay for.
+    An unreadable or non-positive value is an error.
+    """
+
+    import os
+
+    named = os.environ.get(CHUNK_BYTES_SWITCH, "").strip().lower()
+    if not named or named == "auto":
         return _CHUNK_BYTES
-    return int(min(max(free // 8, _CHUNK_BYTES), 4 * _CHUNK_BYTES))
+    if named == "free":
+        try:
+            free, _total = cp.cuda.Device().mem_info
+        except Exception:  # noqa: BLE001
+            return _CHUNK_BYTES
+        return int(min(max(free // 8, _CHUNK_BYTES), 4 * _CHUNK_BYTES))
+    try:
+        asked = float(named)
+    except ValueError:
+        asked = -1.0
+    if not np.isfinite(asked) or asked < 1.0:
+        raise ValueError(
+            f"{CHUNK_BYTES_SWITCH} must be auto, free or a positive number of bytes, not {named!r}")
+    return int(asked)
 
 
 _KERNEL_SOURCE = r"""
@@ -580,8 +747,36 @@ def _rows_to_dense(cp: Any, matrix: DeviceRows, first: int, count: int, order: s
     return out
 
 
-def _transposed_rows(cp: Any, matrix: DeviceRows) -> DeviceRows:
-    """The transpose of a CSR matrix of the device (the stable sort of the library, then the module)."""
+#: The workspace of one pass of the transpose of a block, per nonzero of that pass: its input rows (8 bytes) and
+#: its keys (8), the sort's permutation (8) and the double buffer of the library's radix sort (16), the sorted keys
+#: (8), the gathered values (8) and the scatter's targets (8).
+_TRANSPOSE_BYTES_PER_ENTRY = 64
+#: The bytes one pass of the transpose may take where the device has the room.  A block of more nonzeros is transposed in several passes over its
+#: rows, which is the same code on less data: the sort of ALL the nonzeros at once held 31 GiB beside the 9.3 GiB
+#: block of a 500-atom copper cell and was the peak of that run (the memory census of 2026-12-07 named it), while a
+#: block whose single pass fits this budget takes exactly the path of before.
+_TRANSPOSE_WORKSPACE = 2 << 30
+#: The least a pass may take, where a quarter of the free memory is less than that (about five million entries).
+_TRANSPOSE_FLOOR = 256 << 20
+
+
+def _transpose_workspace(cp: Any) -> int:
+    """The bytes one pass of the transpose may take: :data:`_TRANSPOSE_WORKSPACE`, or a quarter of what the device
+    has free where that is less, and never below :data:`_TRANSPOSE_FLOOR`.
+
+    Ranks may read different numbers here and still agree to the bit: how a block is divided into passes does not
+    enter its transpose (see :func:`_transposed_rows`), unlike the width of the Ritz step's chunks.
+    """
+
+    try:
+        free = int(cp.cuda.Device().mem_info[0])
+    except Exception:  # pragma: no cover - a device that does not say
+        return _TRANSPOSE_WORKSPACE
+    return max(min(_TRANSPOSE_WORKSPACE, free // 4), _TRANSPOSE_FLOOR)
+
+
+def _transposed_rows_at_once(cp: Any, matrix: DeviceRows) -> DeviceRows:
+    """The transpose of a CSR matrix of the device in one pass (the stable sort of the library, then the module)."""
 
     segments, columns = map(int, matrix.shape)
     count = matrix.nnz
@@ -599,6 +794,72 @@ def _transposed_rows(cp: Any, matrix: DeviceRows) -> DeviceRows:
     _launch(cp, "atomic_pointers", _grid(count + 1), (
         sorted_keys, np.int64(count), np.int64(segments), np.int64(columns), pointer, indices,
     ))
+    return DeviceRows(data, indices, pointer, (columns, segments))
+
+
+def _transposed_rows(cp: Any, matrix: DeviceRows, workspace: int | None = None) -> DeviceRows:
+    """The transpose of a CSR matrix of the device, in as many passes over its rows as its workspace allows.
+
+    The key of the sort is ``output row * segments + input row``
+    (``atomic_transpose_keys``), so one pass over all the nonzeros orders them by output row and, inside a row, by
+    input row.  Passing over **ascending ranges of the input's rows** and appending each pass's entries to the rows
+    of the output gives the same order entry for entry - every key is unique, since a CSR holds one value per
+    (row, column) - and therefore the same bytes, the same row pointers and the same sums in whatever reads them.
+    The output's row pointers are counted from the input's column indices without a sort (one ``bincount`` of
+    85 MB for ten million grid rows), and each pass only needs to know where its rows' entries continue, which a
+    running cursor of the same size carries.
+
+    A block whose single pass fits ``workspace`` (:func:`_transpose_workspace` where it is not named) takes
+    :func:`_transposed_rows_at_once`, the path of before, so that small blocks are unchanged by construction.
+    """
+
+    segments, columns = map(int, matrix.shape)
+    count = int(matrix.nnz)
+    per_pass = max(1, int(_transpose_workspace(cp) if workspace is None else workspace) // _TRANSPOSE_BYTES_PER_ENTRY)
+    if count <= per_pass or segments <= 1 or count == 0:
+        return _transposed_rows_at_once(cp, matrix)
+    indptr = cp.asnumpy(matrix.indptr)
+    # the row pointers of the output from the counts of its rows (the input's column indices), without a sort
+    counts = cp.bincount(matrix.indices, minlength=columns)
+    pointer = cp.zeros(columns + 1, dtype=cp.int64)
+    cp.cumsum(counts.astype(cp.int64), out=pointer[1:])
+    del counts
+    cursor = pointer[:-1].copy()
+    data = cp.empty(count, dtype=cp.float64)
+    indices = cp.empty(count, dtype=cp.int32)
+    pass_pointer = cp.empty(columns + 1, dtype=cp.int64)
+    first = 0
+    while first < segments:
+        last = first + 1
+        while last < segments and int(indptr[last + 1] - indptr[first]) <= per_pass:
+            last += 1
+        start, stop = int(indptr[first]), int(indptr[last])
+        held = stop - start
+        if held > 0:
+            # the input row of each of the pass's entries (rows without an entry repeat a bound of indptr, and
+            # the search from the right names the row that holds the entry)
+            held_rows = cp.searchsorted(
+                matrix.indptr[first : last + 1], cp.arange(start, stop, dtype=cp.int64), side="right") - 1 + first
+            keys = matrix.indices[start:stop].astype(cp.int64) * segments + held_rows
+            del held_rows
+            order = cp.argsort(keys)
+            sorted_keys = keys[order]
+            del keys
+            pass_indices = cp.empty(held, dtype=cp.int32)
+            _launch(cp, "atomic_pointers", _grid(held + 1), (
+                sorted_keys, np.int64(held), np.int64(segments), np.int64(columns), pass_pointer, pass_indices,
+            ))
+            where = sorted_keys // segments
+            del sorted_keys
+            target = cursor[where] + (cp.arange(held, dtype=cp.int64) - pass_pointer[where])
+            del where
+            data[target] = matrix.data[start:stop][order]
+            indices[target] = pass_indices
+            del target, order, pass_indices
+            cursor += cp.diff(pass_pointer)
+        first = last
+    del cursor, pass_pointer
+    cp.get_default_memory_pool().free_all_blocks()
     return DeviceRows(data, indices, pointer, (columns, segments))
 
 
@@ -642,11 +903,47 @@ class DeviceAtomicStart:
         by_rows = self.by_rows.get(key)
         if by_rows is None:
             by_rows = self.by_rows[key] = _transposed_rows(cp, transposed)
+            # (``B^T`` is not read again on this device: its bytes - as many as ``B`` itself, 9.3 GiB for a
+            # 500-atom copper cell - go back before the first chunk of columns is formed)
+            if device is not None and self.device_copies and int(device) in self.device_copies:
+                self.device_copies[int(device)] = (None, coefficients)
+            elif self.transposed is transposed:
+                self.transposed = None
+            del transposed
+            cp.get_default_memory_pool().free_all_blocks()
         block = _c_ordered(cp, coefficients[:, int(start) : int(stop)])
         out = csr_times_dense(cp, by_rows, block)
         if self.projection is not None:
             self.projection.apply(out, filtered=False)
         return out
+
+    def prepare_columns(self, device: int | None = None) -> None:
+        """Build the row form of ``B`` on the device of the start (or of its copy) and drop ``B^T`` there, before
+        the trial basis is allocated.
+
+        :meth:`columns` does the same at its first call, but by then the basis is allocated and the two forms of the
+        block - as many bytes each as the block - would live beside it: the peak of a 500-atom copper cell at the
+        production tier rose by 36 GiB that way.  Called by the routes that allocate the basis after the start
+        (:func:`atomic_basis`, the partial starts of ``run_chebff`` and :func:`.distributed_state.run_distributed_chebff`).
+        """
+
+        cp, _ = require_cupy()
+        transposed = self.transposed
+        key = int(cp.cuda.Device().id)
+        if device is not None and self.device_copies and int(device) in self.device_copies:
+            transposed, _coefficients = self.device_copies[int(device)]
+            key = int(device)
+        if transposed is None or (self.by_rows or {}).get(key) is not None:
+            return
+        if self.by_rows is None:
+            self.by_rows = {}
+        self.by_rows[key] = _transposed_rows(cp, transposed)
+        if device is not None and self.device_copies and int(device) in self.device_copies:
+            self.device_copies[int(device)] = (None, self.device_copies[int(device)][1])
+        elif self.transposed is transposed:
+            self.transposed = None
+        del transposed
+        cp.get_default_memory_pool().free_all_blocks()
 
     def release(self) -> None:
         """Drop the device arrays of the start (``B^T``, ``C`` and their copies) and give the device memory they and
@@ -658,6 +955,7 @@ class DeviceAtomicStart:
         cp, _ = require_cupy()
         devices = {int(self.coefficients.device.id)} if self.coefficients is not None else set()
         devices.update(int(device) for device in (self.device_copies or {}))
+        devices.update(int(device) for device in (self.by_rows or {}))
         self.transposed = self.coefficients = None
         self.device_copies = self.by_rows = None
         for device in devices:
@@ -729,6 +1027,11 @@ def atomic_basis(group: Any, layout: Any, rows: int, start: DeviceAtomicStart, s
     layout = _as_layout(layout)
     rows = int(rows)
     if isinstance(group, SectorDeviceGroup):
+        # (the row form of the block first, so that its two forms do not live beside the basis)
+        if start.device_copies:
+            group.map(lambda _index, device: start.prepare_columns(int(device)))
+        else:
+            start.prepare_columns()
         tall, _piece = group._capacities(layout, group.row_edges(rows), sent=())
         blocks = []
         for device, width in zip(group.devices, layout.widths, strict=True):
@@ -751,6 +1054,7 @@ def atomic_basis(group: Any, layout: Any, rows: int, start: DeviceAtomicStart, s
     from .mpi_shared_basis import SharedBasis
 
     with cp.cuda.Device(group.device):
+        start.prepare_columns()
         block = group.allocate_columns(rows, layout)
         for column, offset, count in layout.spans(group.rank):
             start.write_into(block[:, offset : offset + count], column, seed)
@@ -791,16 +1095,36 @@ def _ritz_chunks(
         del applied
 
 
+def _summed(comm: Any, value: int) -> int:
+    """The sum of ``value`` over the ranks of ``comm``, through a one-element buffer: the communicator of a device
+    thread of a nested group (``mpi_nested_basis._DeviceComm``) carries the buffer collectives alone."""
+
+    send = np.array([int(value)], dtype=np.int64)
+    received = np.empty(1, dtype=np.int64)
+    comm.Allreduce(send, received)
+    return int(received[0])
+
+
 def shared_atomic_start(group: Any, operator: Any, wanted: int) -> DeviceAtomicStart | None:
     """The atomic start of a basis that the MPI ranks of ``group`` share, one device each
-    (:class:`.mpi_shared_basis.MPIShardGroup`).
+    (:class:`.mpi_shared_basis.MPIShardGroup`, and the virtual ranks of a nested group, one device thread of every
+    rank: :meth:`.mpi_nested_basis.NestedShardGroup.atomic_trial_basis`).
 
     Every rank builds the block of the sector (each needs all of ``B`` for the columns it holds) and forms its share
     of the chunks of the lower triangles of ``S`` and ``B^T H B`` with its replica of the operator; a sum over the
     ranks gives every rank both, the owner solves the small problem and sends ``C`` and the Ritz values to the
     others, so that every rank takes the same window and cycles.  The ranks take the start only where every one of
-    them could form its part (else every rank draws its random columns, as before).  Returns the start, or ``None``
-    on every rank.
+    them could form its part (else every rank draws its random columns, as before).  Where the functions of the
+    structure give fewer pairs than the basis asks for but at least
+    :func:`~parsec_python.Eigensolvers.atomic_start.partial_columns` of them, the start is ``partial``: its columns
+    lead the random columns of the basis, as on one device.  A sector of a point group whose gate decided for it
+    (``PARSEC_ATOMIC_START_MPI_SECTORS``, :func:`gate_sector_starts` over the ranks) takes the Ritz pairs that the
+    gate staged, as a sector on one device does, instead of forming a step of its own; a sector the gate refused
+    keeps the random start.  Under ``auto`` the floor of
+    ``PARSEC_ATOMIC_START_MIN_SIZE`` decides (the same rows and columns on every rank, hence one decision); the
+    open-shell guard does not, because ``auto`` gives a source only to the one sector of the identity of a
+    structure without a point group, which keeps no symmetry that a random start would break
+    (:func:`attach_atomic_start`, :func:`_sector_open_shell_guarded`).  Returns the start, or ``None`` on every rank.
     """
 
     if not atomic_start_requested() or getattr(operator, "atomic_start_blocked", False):
@@ -810,36 +1134,121 @@ def shared_atomic_start(group: Any, operator: Any, wanted: int) -> DeviceAtomicS
     rank, size, owner = int(group.rank), int(group.size), int(group.owner)
     started = time.perf_counter()
     rows = int(operator.shape[0])
+    source = getattr(operator, "atomic_start", None)
+    guarded = isinstance(source, _SectorBlocks) and atomic_start_setting() == "auto"
+    regrow = bool(getattr(operator, "atomic_start_regrow", False))
+    if isinstance(source, _SectorBlocks):
+        # A sector of a point group whose gate decided for it (its levels checked with those of the other sectors,
+        # over the ranks: PARSEC_ATOMIC_START_MPI_SECTORS): its staged Ritz pairs, as on one device.  The ranks of
+        # this sector built the same block and staged the same pairs, so they take the same start.
+        found, staged = source.regrown() if regrow else source.gated()
+        if found:
+            start = None
+            # Weighed before it is materialised, and weighed COLLECTIVELY: the ranks of one sector read their own
+            # devices, so one of them refusing has to make all of them refuse or the basis would be part atomic.
+            fits, need, budget = (
+                staged_fits(cp, staged, rows, -(-int(wanted) // size), int(wanted))
+                if staged is not None else (True, 0, 0)
+            )
+            if staged is not None and fits:
+                # (the two figures the weighing compared, so that a measurement shows them and not only its
+                # verdict: a diagnostic, hence behind the switch, as the build's figures are)
+                memory_note(cp, "staged", rank, staged_bytes=need, basis_budget_bytes=budget, columns=int(wanted))
+            if _summed(comm, 0 if fits else 1) != 0:
+                text = (f"not taken: the staged start of this solve needs {need / float(1 << 30):.2f} GiB and the "
+                        f"basis leaves {budget / float(1 << 30):.2f} GiB (weighed, not an out-of-memory)"
+                        if not fits else "not taken: a rank had no room for the staged start of this solve")
+                _no_room(operator)
+                if forced():
+                    raise RuntimeError(f"{ATOMIC_START_SWITCH}=on and {text[len('not taken: '):]}")
+                start_note(rank, text)
+                return _recorded(operator, None, 0.0)
+            try:
+                start = None if staged is None else staged.start(cp, int(wanted))
+                if start is None and staged is not None and not regrow and 0 < int(staged.count) < int(wanted):
+                    start = staged.start(cp, int(staged.count))
+                    if start is not None:
+                        start.partial = True
+            except cp.cuda.memory.OutOfMemoryError:
+                start = None
+                _no_room(operator)
+                cp.get_default_memory_pool().free_all_blocks()
+                # (the floor under the weighing above: what its arithmetic missed)
+                start_note(rank, "not taken: out of memory while the staged start was formed, although it was "
+                                 "weighed and fitted")
+            if staged is not None and (start is None or start.partial):
+                _note_usable(source, staged.count)
+            return _recorded(operator, start, 0.0 if staged is None or regrow else staged.build_seconds)
+        if guarded and not _single_identity_sector(source.decomposition):
+            # (a sector of a point group that the gate did not decide: the random start, as before)
+            return None
+    if guarded and not _large_enough(rows, int(wanted)):
+        return None
+    from parsec_python.Eigensolvers.atomic_start import partial_columns
+
+    least = partial_columns(int(wanted))
     transposed = None
     try:
-        source = getattr(operator, "atomic_start", None)
-        block = None if source is None else source(int(wanted))
-        if block is not None and int(block.shape[1]) >= int(wanted) and int(block.shape[0]) == rows:
+        # (a sector's source takes the fewest columns worth building; another callable gives what it has, and a
+        # block of fewer columns than the basis leads its random columns all the same)
+        block = None if source is None else (
+            source(int(wanted), least=least) if isinstance(source, _SectorBlocks) else source(int(wanted)))
+        if block is not None and int(block.shape[1]) >= least and int(block.shape[0]) == rows:
             transposed = _unit_rows_transposed(cp, block, rows, int(block.shape[1]))
         del block
     except cp.cuda.memory.OutOfMemoryError:
         transposed = None
+        _no_room(operator)
         cp.get_default_memory_pool().free_all_blocks()
     count = -1 if transposed is None else int(transposed.shape[0])
     # (every rank built the same block: the ranks agree on its columns, or start at random)
     counts = comm.bcast(count if rank == owner else None, root=owner)
-    if int(comm.allreduce(0 if count == counts and count >= int(wanted) else 1)) != 0:
+    if _summed(comm, 0 if count == counts and count >= least else 1) != 0:
+        # (a structure whose tables hold too few functions for this basis: said in the report, not passed over)
+        _too_few(operator, source, least)
+        start_note(rank, f"not taken: the functions of the structure fill {max(count, 0)} of the {int(wanted)} "
+                         f"columns of this basis, fewer than the {least} that lead its random columns"
+                   if count < least else "not taken: another rank could not form its part")
         _recorded(operator, None, time.perf_counter() - started)
         return None
+    held = min(count, int(wanted))
     build_seconds = time.perf_counter() - started
     ritz_started = time.perf_counter()
     failed = 0
     overlap = projected = None
+    # The start may take no more than the trial basis this rank is about to allocate (start_budget), so that it
+    # cannot raise the peak of the run; the chunks are shared out by their width, so every rank must take the same
+    # one: the owner's, from its budget.  A rank whose own budget does not hold it refuses, and every rank starts
+    # at random.
+    budget = start_budget(cp, rows, -(-int(wanted) // size))
+    block_bytes = int(transposed.nnz) * 12 + int(count) * count * 16
+    chunk = chunk_budget(cp, budget, block_bytes, rows)
+    step = comm.bcast(_chunk_width(rows, count, budget=chunk) if rank == owner and chunk is not None else None,
+                      root=owner)
+    if chunk is None:
+        failed = 1
+        _no_room(operator)
+    elif step is None:
+        # (the owner's own budget held no chunk: it counted that, and every rank starts at random)
+        failed = 1
     try:
-        step = _chunk_width(rows, count, budget=_ritz_chunk_bytes(cp))
-        overlap = cp.zeros((count, count), dtype=cp.float64, order="F")
-        projected = cp.zeros((count, count), dtype=cp.float64, order="F")
-        _ritz_chunks(cp, transposed, operator, list(range(0, count, step))[rank::size], step, overlap, projected)
+        if not failed:
+            overlap = cp.zeros((count, count), dtype=cp.float64, order="F")
+            projected = cp.zeros((count, count), dtype=cp.float64, order="F")
+            _ritz_chunks(cp, transposed, operator, list(range(0, count, step))[rank::size], step, overlap, projected)
     except cp.cuda.memory.OutOfMemoryError:
         failed = 1
         overlap = projected = None
+        _no_room(operator)
         cp.get_default_memory_pool().free_all_blocks()
-    if int(comm.allreduce(failed)) != 0:
+    if _summed(comm, failed) != 0:
+        text = ("not taken: no room on the device for its Ritz step beside the trial basis"
+                if failed else "not taken: a rank had no room for its Ritz step")
+        if forced():
+            raise RuntimeError(
+                f"{ATOMIC_START_SWITCH}=on and {text[len('not taken: '):]}; PARSEC_ATOMIC_START=auto takes the "
+                f"random start instead where it does not fit")
+        start_note(rank, text)
         _recorded(operator, None, time.perf_counter() - started)
         return None
     host_overlap = np.ascontiguousarray(cp.asnumpy(overlap))
@@ -850,27 +1259,64 @@ def shared_atomic_start(group: Any, operator: Any, wanted: int) -> DeviceAtomicS
     comm.Allreduce(host_overlap, total_overlap)
     comm.Allreduce(host_projected, total_projected)
     del host_overlap, host_projected
-    solved = None
+    values = None
     if rank == owner:
-        start = _solve_ritz(
-            cp, transposed, cp.asarray(np.asfortranarray(total_overlap)),
-            cp.asarray(np.asfortranarray(total_projected)), int(wanted),
-        )
-        if start is not None and start.count >= int(wanted):
-            solved = (start.values, cp.asnumpy(start.coefficients))
+        # Only the owner solves the small problem, and every other rank waits in the broadcast below: a failure
+        # here must become a value of `None` - which every rank then reads as "no Ritz pairs" and answers with its
+        # random columns - and never an exception, which would leave the others waiting until the run is killed.
+        try:
+            start = _solve_ritz(
+                cp, transposed, cp.asarray(np.asfortranarray(total_overlap)),
+                cp.asarray(np.asfortranarray(total_projected)), held,
+            )
+            if start is not None and start.count >= min(held, least):
+                values = (np.asarray(start.values, dtype=np.float64), cp.asnumpy(start.coefficients))
+            del start
+        except Exception as error:  # noqa: BLE001 - the ranks of this basis are waiting on the broadcast
+            if forced():
+                raise
+            start_note(rank, f"not taken: the Ritz solve of this basis failed on its owner "
+                             f"({type(error).__name__}: {error})")
+            values = None
+            cp.get_default_memory_pool().free_all_blocks()
     del total_overlap, total_projected
-    solved = comm.bcast(solved, root=owner)
-    if solved is None:
+    # (the Ritz values and C to every rank: the values as an object, the coefficients through their own buffer,
+    # which a count x wanted matrix of a large sector fills with more than a hundred megabytes)
+    shape = comm.bcast(None if values is None else (values[0].size, *values[1].shape), root=owner)
+    if shape is None:
+        start_note(rank, "not taken: the span of the functions held no Ritz pairs for this basis")
         _recorded(operator, None, build_seconds)
         return None
-    values, coefficients = solved
+    ritz_values = comm.bcast(None if values is None else values[0], root=owner)
+    coefficients = np.empty(shape[1:], dtype=np.float64, order="C") if values is None else (
+        np.ascontiguousarray(values[1]))
+    del values
+    comm.Bcast(coefficients, root=owner)
     start = DeviceAtomicStart(
-        values=np.asarray(values, dtype=np.float64),
+        values=np.asarray(ritz_values, dtype=np.float64),
         transposed=transposed,
-        coefficients=cp.asarray(coefficients),
+        coefficients=cp.asarray(np.asfortranarray(coefficients)),
         count=int(coefficients.shape[1]),
         seconds=time.perf_counter() - ritz_started,
         projection=getattr(operator, "irrep_projection", None),
+        partial=int(coefficients.shape[1]) < int(wanted),
+    )
+    del coefficients
+    if start.partial:
+        _note_usable(source, start.count)
+    start_note(rank, f"taken, {int(start.count)} atomic columns of {int(wanted)}"
+               + (f" ({int(wanted) - int(start.count)} random)" if start.partial else ""))
+    memory_note(
+        cp, "formed", rank,
+        block_bytes=int(transposed.nnz) * 12, chunk_columns=int(step), chunks=_CHUNK_ARRAYS,
+        chunk_bytes=_CHUNK_ARRAYS * rows * int(step) * 8,
+        # (the ORDER of the small problem, so that no reader has to divide bytes to recover it, and the bytes
+        # labelled with how many matrices they are: the overlap and the projected matrix, 2 n^2 x 8.  A line that
+        # says "matrix bytes" where another print of the start means ONE matrix of n^2 x 8 is how two correct
+        # readings of two correct lines disagreed on a cell's order, 2026-12-08.)
+        functions=count, overlap_and_projected_bytes=2 * count * count * 8,
+        budget_bytes=budget, basis_columns=-(-int(wanted) // size), basis_rows=rows,
+        atomic_columns=int(start.count), wanted=int(wanted),
     )
     cp.get_default_memory_pool().free_all_blocks()
     return _recorded(operator, start, build_seconds)
@@ -984,12 +1430,16 @@ def _unit_rows_transposed(cp: Any, block: Any, rows: int, count: int):
     )
 
 
-def device_atomic_start(operator: Any, block: Any, wanted: int) -> DeviceAtomicStart | None:
+def device_atomic_start(operator: Any, block: Any, wanted: int,
+                        budget_columns: int | None = None) -> DeviceAtomicStart | None:
     """The Ritz pairs of :class:`DeviceAtomicStart` for ``operator`` (on the current device) and a block of orbitals.
 
     ``block`` is the host block (SciPy) or a :class:`TransposedBlock` (:class:`DeviceOrbitalBuilder`).  ``None``
     where it is empty or does not match the rows of the operator.  The columns are scaled to unit norm first (the
     overlap then has a unit diagonal).  The start holds at most ``wanted`` columns, fewer where the span has fewer.
+    ``budget_columns``: the columns of the trial basis this start is for, against which its memory is measured
+    (:func:`start_budget`); ``wanted`` by default, and the count of the first solve where the caller asks for every
+    Ritz pair of the functions (:func:`gate_sector_starts`).
     """
 
     cp, _ = require_cupy()
@@ -1004,11 +1454,17 @@ def device_atomic_start(operator: Any, block: Any, wanted: int) -> DeviceAtomicS
     if transposed is None:
         return None
     count = int(transposed.shape[0])
+    # the start takes no more than the trial basis of this solve (start_budget), so that it cannot raise the peak
+    chunk = chunk_budget(cp, start_budget(cp, rows, wanted if budget_columns is None else budget_columns),
+                         int(transposed.nnz) * 12 + count * count * 16, rows)
+    if chunk is None:
+        _no_room(operator)
+        return None
     # (a sparse product B^T B takes a library workspace of many times the block: dense chunks instead; only the
     # lower triangle of the two symmetric matrices is formed)
     overlap = cp.zeros((count, count), dtype=cp.float64, order="F")
     projected = cp.zeros((count, count), dtype=cp.float64, order="F")
-    step = _chunk_width(rows, count, budget=_ritz_chunk_bytes(cp))
+    step = _chunk_width(rows, count, budget=chunk)
     _ritz_chunks(cp, transposed, operator, range(0, count, step), step, overlap, projected)
     start = _solve_ritz(cp, transposed, overlap, projected, wanted)
     if start is not None:
@@ -1039,6 +1495,7 @@ def group_atomic_start(group: Any, operator: Any, wanted: int) -> DeviceAtomicSt
     try:
         block = source(int(wanted))
         if block is None or int(block.shape[1]) < int(wanted) or int(block.shape[0]) != rows:
+            _too_few(operator, source, int(wanted))
             return _recorded(operator, None, time.perf_counter() - started)
         transposed = _unit_rows_transposed(cp, block, rows, int(block.shape[1]))
         del block
@@ -1048,6 +1505,7 @@ def group_atomic_start(group: Any, operator: Any, wanted: int) -> DeviceAtomicSt
         ritz_started = time.perf_counter()
         start = _group_ritz(cp, group, operator, transposed, int(wanted))
     except cp.cuda.memory.OutOfMemoryError:
+        _no_room(operator)
         for device in group.devices:
             with cp.cuda.Device(device):
                 cp.get_default_memory_pool().free_all_blocks()
@@ -1079,7 +1537,12 @@ def _group_ritz(cp: Any, group: Any, operator: Any, transposed: DeviceRows, want
             group._operator(device).effective_potential.set(potential)
             cp.cuda.get_current_stream().synchronize()
     with cp.cuda.Device(owner):
-        step = _chunk_width(rows, count, budget=_ritz_chunk_bytes(cp))
+        chunk = chunk_budget(cp, start_budget(cp, rows, -(-int(wanted) // max(len(group.devices), 1))),
+                             int(transposed.nnz) * 12 + count * count * 16, rows)
+        if chunk is None:
+            _no_room(operator)
+            return None
+        step = _chunk_width(rows, count, budget=chunk)
     starts = list(range(0, count, step))
     parts: dict = {}
     # (the replicas of the other devices carry no projector of a unit: every device projects with the owner's,
@@ -1146,7 +1609,35 @@ def _solve_ritz(cp: Any, transposed: Any, overlap: Any, projected: Any, wanted: 
     count = int(overlap.shape[0])
     _launch(cp, "atomic_symmetrize", _grid(count * count), (overlap, np.int64(count), np.int32(0)))
     _launch(cp, "atomic_symmetrize", _grid(count * count), (projected, np.int64(count), np.int32(0)))
-    values, vectors = cp.linalg.eigh(overlap)
+    # the problem the library is about to be given (a figure, so behind the diagnostic switch): the refusal below
+    # names it too, because a solver that will not take a problem says nothing about its size by itself
+    # The ORDER, the bytes of the ONE matrix of that order, and the LAYOUT: `xsyevd_bufferSize` takes `n` and
+    # `lda`, and a bad leading dimension - classically a non-contiguous view, a slice or a transpose handed to the
+    # routine - gives CUSOLVER_STATUS_INVALID_VALUE at exactly that call whatever the order.  So the layout is
+    # printed beside the size, because the two causes are indistinguishable from the status alone.
+    memory_note(cp, "ritz solve", None, functions=count, one_matrix_bytes=count * count * 8,
+                dtype=str(overlap.dtype), shape=tuple(int(size) for size in overlap.shape),
+                strides=tuple(int(step) for step in overlap.strides),
+                c_contiguous=bool(overlap.flags.c_contiguous), f_contiguous=bool(overlap.flags.f_contiguous),
+                owns_its_memory=bool(overlap.flags.owndata))
+    try:
+        values, vectors = cp.linalg.eigh(overlap)
+    except Exception as error:  # noqa: BLE001 - any refusal of the library is a refusal of the start
+        # A solver that will not take the problem is the memory terms' situation with another cause, and it is
+        # handled the same way: the start is not taken, the reason is printed, and the first solve starts from
+        # random vectors.  It must NOT raise: on a basis the MPI ranks share only the owner solves this problem,
+        # and a raise there leaves the others waiting in the broadcast below it until their item is killed
+        # (measured: the C1 record cell, 2026-12-08, cuSOLVER's xsyevd_bufferSize refusing with INVALID_VALUE at
+        # the buffer-size query, one rank raising and the run hanging to its cap).
+        del overlap
+        text = (f"not taken: the library refused the Ritz solve of a {count} x {count} overlap "
+                f"({count * count * 8 / float(1 << 30):.2f} GiB, {type(error).__name__}: {error}); this structure's "
+                f"functions are above what that solve takes - the run goes on from random first vectors and is "
+                f"correct, only without the SCF steps the start would have saved")
+        if forced():
+            raise RuntimeError(f"{ATOMIC_START_SWITCH}=on and {text[len('not taken: '):]}") from error
+        start_note(None, text)
+        return None
     del overlap
     host = cp.asnumpy(values)
     del values
@@ -1183,6 +1674,112 @@ def _solve_ritz(cp: Any, transposed: Any, overlap: Any, projected: Any, wanted: 
     return DeviceAtomicStart(
         values=host_values, transposed=transposed, coefficients=coefficients, count=held, seconds=0.0
     )
+
+
+def _too_few(operator: Any, source: Any, least: int) -> None:
+    """Count a first solve whose structure holds fewer pseudo-atomic functions than ``least`` of its basis, so that
+    the random start is printed with a reason: a species whose table has no pseudo-atomic wavefunctions at all (a
+    UPF file without ``PP_CHI``; the reader leaves its channels zero) gives none."""
+
+    bound = getattr(source, "column_bound", None) if source is not None else None
+    if bound is None and isinstance(source, _SectorBlocks):
+        bound = source.source.column_bound
+    if bound is None:
+        return
+    try:
+        held = int(bound())
+    except Exception:  # noqa: BLE001 - a source of a test without the count
+        return
+    if held >= int(least):
+        return
+    stats = getattr(operator, "timing_stats", None)
+    if stats is not None and hasattr(stats, "atomic_start_too_few"):
+        stats.atomic_start_too_few += 1
+
+
+def forced() -> bool:
+    """Whether ``PARSEC_ATOMIC_START=on`` forces the start: a refusal whose reason is the DEVICE's memory (no room
+    for the Ritz step beside the basis, no room for the build of the block) then stops the run instead of taking the
+    random start, so that two runs of one input on machines of different load cannot quietly converge to different
+    answers in different numbers of steps (0.81 meV per atom and 19 against 13 steps on the 500-atom copper cell).
+
+    Refusals that the STRUCTURE or the pseudopotential decide - fewer functions than the basis asks for, no Ritz
+    pairs in the span, a file without wavefunctions, a partly filled group of degenerate levels - keep their printed
+    fallback under ``on`` as under ``auto``: they are the same on every machine, so they are reproducible already.
+    """
+
+    return atomic_start_setting() == "on"
+
+
+def start_note(rank: int | None, text: str) -> None:
+    """One short line per rank saying what the pseudo-atomic start DID: taken with how many columns, or not taken
+    and why.
+
+    It is printed by default, as the other decisions of a run are (the mixing class of a cell, the refusals of this
+    module).  The figures of the start's memory are an instrument, not a decision, and print only under the
+    diagnostic switches (:func:`memory_note`).
+    """
+
+    print(f" NOTE pseudo-atomic start{'' if rank is None else f' rank {int(rank)}'}: {text}", flush=True)
+
+
+def _memory_note_requested() -> bool:
+    """Whether the figures of the start's memory are printed: a diagnostic, under ``PARSEC_MEMORY_CENSUS`` (which
+    the memory measurements of the start set) or ``PARSEC_ATOMIC_START_GATE_NOTE``."""
+
+    import os
+
+    if os.environ.get("PARSEC_MEMORY_CENSUS", "").strip():
+        return True
+    return os.environ.get(GATE_NOTE_SWITCH, "").strip() not in ("", "0", "off", "false", "no")
+
+
+def memory_note(cp: Any, label: str, rank: int | None = None, **numbers) -> None:
+    """One line about the memory of the pseudo-atomic start, from every rank that forms one: what it holds, the
+    budget it was given and what the pool and the device report at that moment.
+
+    An instrument: it prints only under ``PARSEC_MEMORY_CENSUS`` or ``PARSEC_ATOMIC_START_GATE_NOTE``
+    (:func:`_memory_note_requested`), so that the timing logs and the example outputs of a default run carry the
+    short decision line of :func:`start_note` alone.  With a switch set it is what names a start that raises the
+    peak of a run in the first minute instead of in the peak of its record (the 500-atom copper cell of the hard
+    comparison held 17.6 GiB a rank more than its random start on sixteen GPUs, which no printed line said).
+    ``numbers``: bytes, counts and seconds to name, in order.
+    """
+
+    if not _memory_note_requested():
+        return
+    pool = cp.get_default_memory_pool()
+    try:
+        free, total = cp.cuda.Device().mem_info
+    except Exception:  # noqa: BLE001
+        free = total = 0
+    gib = 1 << 30
+    items = " ".join(
+        f"{name.replace('_', ' ')} {value / gib:.2f} GiB" if name.endswith("bytes") else f"{name.replace('_', ' ')} {value}"
+        for name, value in numbers.items()
+    )
+    print(f" NOTE pseudo-atomic start{'' if rank is None else f' rank {int(rank)}'}: {label}: {items}; "
+          f"pool used {pool.used_bytes() / gib:.2f} of {pool.total_bytes() / gib:.2f} GiB, "
+          f"device free {free / gib:.2f} of {total / gib:.2f} GiB", flush=True)
+
+
+def occupied_pairs_of(operator: Any) -> float | None:
+    """The electron pairs of the run that the source of ``operator`` carries (``AtomicStart.occupied_pairs``), or
+    ``None``: what :func:`~parsec_python.Eigensolvers.atomic_start.partial_window` tests a partial start against."""
+
+    source = getattr(operator, "atomic_start", None)
+    origin = getattr(source, "source", None)
+    pairs = getattr(origin, "occupied_pairs", None)
+    return None if pairs is None else float(pairs)
+
+
+def _no_room(operator: Any) -> None:
+    """Count a first solve whose start the device had no room for beside its basis (the random start instead;
+    printed with the GPU timings, so that the start of a large cell is not dropped without a word)."""
+
+    stats = getattr(operator, "timing_stats", None)
+    if stats is not None and hasattr(stats, "atomic_start_no_room"):
+        stats.atomic_start_no_room += 1
 
 
 def _recorded(operator: Any, start: DeviceAtomicStart | None, build_seconds: float) -> DeviceAtomicStart | None:
@@ -1402,6 +1999,23 @@ class DeviceOrbitalBuilder:
             entries += int(counts.sum()) * (2 * launch["l"] + 1)
         if entries == 0:
             return None
+        # the one allocation of the start that no budget could weigh before this point: the entry count is known
+        # only after the counting pass above, and the sort of those entries is several times the block itself
+        needed = build_workspace_bytes(entries)
+        room = build_budget(cp)
+        if needed > room:
+            text = (f"not taken: building the block of {entries} entries would take "
+                    f"{needed / float(1 << 30):.2f} GiB of workspace, and the device has "
+                    f"{room / float(1 << 30):.2f} GiB free beside the margin")
+            if forced():
+                raise RuntimeError(
+                    f"{ATOMIC_START_SWITCH}=on and {text[len('not taken: '):]}; "
+                    f"PARSEC_ATOMIC_START=auto takes the random start instead where it does not fit")
+            start_note(None, text)
+            return None
+        # (the two figures of a build that DOES fit: an instrument, so behind the diagnostic switch - it is what
+        # says whether the conservative count of 64 bytes an entry leaves the start of a large cell alone)
+        memory_note(cp, "build", None, entries=entries, workspace_bytes=needed, build_budget_bytes=room)
         keys = cp.empty(entries, dtype=cp.int64)
         values = cp.empty(entries, dtype=cp.float64)
         for number, launch in enumerate(plan):
@@ -1441,23 +2055,26 @@ def _unit_coordinates(decomposition: Any, representation: int | None):
     return decomposition, index
 
 
-def _block_source(source: Any, decomposition: Any, representation: int | None, wanted: int = 0):
+def _block_source(source: Any, decomposition: Any, representation: int | None, wanted: int = 0, least: int | None = None):
     """The block of a first solve: on the device where :class:`DeviceOrbitalBuilder` takes the grid, else the host
     block of ``source``.  ``None`` without building anything where the functions of the atoms it takes (one per orbit)
-    are fewer than ``wanted``: they cannot fill the basis of a sector."""
+    are fewer than ``least`` (``wanted`` by default): they cannot fill the basis of a sector.  ``least`` below
+    ``wanted`` asks for a block that fills part of it (the leading columns of a basis whose others are random,
+    :func:`shared_atomic_start`)."""
 
+    least = int(wanted if least is None else least)
     if decomposition is not None:
         coordinates = _unit_coordinates(decomposition, representation)
         if coordinates is None:
             return None
         decomposition, representation = coordinates
-    if source.column_bound() < int(wanted):
+    if source.column_bound() < least:
         return None
     if decomposition is not None:
         # the functions of a sector go about as its share of the grid: a sector that would get clearly fewer than it
         # asks for is not built
         share = float(decomposition.sector_size(int(representation))) / max(float(decomposition.full_size), 1.0)
-        if source.function_count() * share < _EXPECTED_SHARE * int(wanted):
+        if source.function_count() * share < _EXPECTED_SHARE * least:
             return None
     builder = getattr(source, "device_builder", None)
     if builder is None:
@@ -1488,11 +2105,12 @@ class _SectorBlocks:
     def _key(self):
         return (id(self.decomposition), self.representation)
 
-    def __call__(self, wanted: int):
+    def __call__(self, wanted: int, least: int | None = None):
+        least = int(wanted if least is None else least)
         known = self._known().get(self._key())
-        if known is not None and known[1] < int(wanted):
+        if known is not None and known[1] < least:
             return None
-        block = _block_source(self.source, self.decomposition, self.representation, wanted)
+        block = _block_source(self.source, self.decomposition, self.representation, wanted, least=least)
         if block is not None:
             self.note(int(block.shape[1]))
         return block
@@ -1569,6 +2187,35 @@ def _refused(source: Any, reason: str, *records: Any) -> None:
     for stats in records:
         if stats is not None and hasattr(stats, "atomic_start_seconds"):
             stats._atomic_start_refusal = reason
+
+
+def _single_identity_sector(decomposition: Any) -> bool:
+    """Whether ``decomposition`` is one sector of the identity over the whole grid: a structure without a point
+    group, whose one sector holds every level of the run."""
+
+    if decomposition is None:
+        return False
+    try:
+        return (int(decomposition.representation_count) == 1
+                and int(decomposition.sector_size(0)) == int(decomposition.full_size))
+    except (AttributeError, TypeError, ValueError):  # a decomposition that does not say
+        return False
+
+
+def _sector_open_shell_guarded(decomposition: Any) -> bool:
+    """Whether the open-shell guard of ``auto`` applies to the sectors of ``decomposition``.
+
+    The guard keeps the random start where a group of degenerate levels holds the Fermi level, because a start that
+    keeps the symmetry of the structure reaches the symmetric state of an open shell (Fe2 15.6 mRy, ferromagnetic Mn2
+    38 mRy above the state of the random start) which random vectors leave.  One sector of the identity over the whole
+    grid - a structure without a point group - keeps no symmetry that random vectors would break, and its degenerate
+    groups are the levels of a metal at the electronic temperature of the run (a 256-atom copper cell at 1,000 K
+    holds hundreds of levels within the 25 mRy of the tolerance), so the guard does not apply there; the measurements
+    of the displaced cells show the same converged energy from both starts.  Every other decomposition, and the full
+    grid of a solver without sectors (which may hold a symmetric structure), keeps the guard.
+    """
+
+    return not _single_identity_sector(decomposition)
 
 
 def _open_shell_reason(values, weights, origin: Any) -> str | None:
@@ -1648,12 +2295,35 @@ def operator_atomic_start(operator: Any, wanted: int) -> DeviceAtomicStart | Non
         # reaches the floor, and the other sectors' starts are formed by then)
         if not _large_enough(int(operator.shape[0]), int(wanted)):
             return None
-        if source.decomposition is not None and not regrow:
+        if (
+            source.decomposition is not None
+            and not regrow
+            and not _single_identity_sector(source.decomposition)
+        ):
             # a sector whose levels the gate did not check with the others (a first solve that the gate does not
-            # precede: the CHEBFF fallback of a CHEBDAV first solve): the random start
+            # precede: the CHEBFF fallback of a CHEBDAV first solve): the random start.  One sector of the identity
+            # over the whole grid has nothing to be checked with - it holds every level of the run, and its
+            # structure keeps no symmetry for the open-shell guard - so it takes its start ungated, which is what a
+            # run of the MPI runner does (the gate runs in one process only, symmetry.py)
             return None
     if found:
         # the sectors' starts formed together and the levels of all of them checked (gate_sector_starts)
+        # Weighed against the basis of THIS solve before it is materialised (a growth asks for it again on a fuller
+        # device, and what it leaves resident lives while the grown basis is allocated): :func:`staged_fits`.
+        fits, need, budget = (
+            staged_fits(cp, staged, int(operator.shape[0]), int(wanted), int(wanted))
+            if staged is not None else (True, 0, 0)
+        )
+        if staged is not None and fits:
+            memory_note(cp, "staged", None, staged_bytes=need, basis_budget_bytes=budget, columns=int(wanted))
+        if not fits:
+            text = (f"not taken: the staged start of this solve needs {need / float(1 << 30):.2f} GiB and the basis "
+                    f"leaves {budget / float(1 << 30):.2f} GiB (weighed, not an out-of-memory)")
+            _no_room(operator)
+            if forced():
+                raise RuntimeError(f"{ATOMIC_START_SWITCH}=on and {text[len('not taken: '):]}")
+            start_note(None, text)
+            return _recorded(operator, None, 0.0)
         try:
             start = None if staged is None else staged.start(cp, int(wanted))
             if start is None and staged is not None and not regrow and 0 < int(staged.count) < int(wanted):
@@ -1664,7 +2334,11 @@ def operator_atomic_start(operator: Any, wanted: int) -> DeviceAtomicStart | Non
                     start.partial = True
         except cp.cuda.memory.OutOfMemoryError:
             start = None
+            _no_room(operator)
             cp.get_default_memory_pool().free_all_blocks()
+            # (the floor under the weighing above: what its arithmetic missed)
+            start_note(None, "not taken: out of memory while the staged start was formed, although it was weighed "
+                             "and fitted")
         if staged is not None and (start is None or start.partial):
             _note_usable(source, staged.count)
         # (the orbitals of a growth's start were built and counted for its first solve)
@@ -1672,14 +2346,20 @@ def operator_atomic_start(operator: Any, wanted: int) -> DeviceAtomicStart | Non
     try:
         block = source(int(wanted))
         cp.cuda.get_current_stream().synchronize()
+        if block is None or int(block.shape[1]) < int(wanted):
+            _too_few(operator, source, int(wanted))
         if block is not None and int(block.shape[1]) >= int(wanted):
             start = device_atomic_start(operator, block, wanted)
             if start is not None and start.count < int(wanted):
                 _note_usable(source, start.count)
                 start = None
     except cp.cuda.memory.OutOfMemoryError:
-        # no room for the block beside the trial basis: the random start, as before
+        # no room for the block beside the trial basis: the random start, as before (and a stop under ``on``,
+        # whose point is that the device must not decide the answer: :func:`forced`)
+        if forced():
+            raise
         block = start = None
+        _no_room(operator)
         cp.get_default_memory_pool().free_all_blocks()
     if start is not None and guarded and source.decomposition is None:
         reason = _open_shell_reason(start.values, None, source.source)
@@ -1694,7 +2374,68 @@ def operator_atomic_start(operator: Any, wanted: int) -> DeviceAtomicStart | Non
     return _recorded(operator, start, build_seconds)
 
 
-def gate_sector_starts(solver: Any, counts) -> None:
+MPI_SECTORS_SWITCH = "PARSEC_ATOMIC_START_MPI_SECTORS"
+MPI_SECTORS_DEFAULT = "auto"
+#: A diagnostic (``PARSEC_ATOMIC_START_GATE_NOTE=1``): every rank prints one line with the sectors it owns, the
+#: levels of the run the gate read and the decision it reached, so that a measurement can show that the ranks
+#: decided alike.  It changes no number.
+GATE_NOTE_SWITCH = "PARSEC_ATOMIC_START_GATE_NOTE"
+
+
+def mpi_sector_gate() -> bool:
+    """``PARSEC_ATOMIC_START_MPI_SECTORS``: whether the sectors of a point group take the pseudo-atomic start under
+    ``auto`` in the MPI runner, their levels checked together over the ranks (:func:`gate_sector_starts` with a
+    communicator).
+
+    ``auto`` (the default since 2026-12-08, by measurement): the gate of one process, over the ranks - every rank
+    posts the levels of the sectors it owns in one allgather, the open shell of the whole run is judged on the
+    gathered levels as in one process, and a sector whose levels the gate could not read keeps the random start.
+    Measured on the three largest systems of the benchmarks, each an off / gate / off2 triple on the same nodes with the
+    two off rows agreeing to 0.45-0.8 s: the T_d nanodiamond k17 (18,525 atoms) 11 -> 10 steps and 167.99 -> 150.77 s
+    (-10.2 %) with the peak 62 MiB LOWER, k18 (21,951 atoms) -7.6 % with the peak 136 MiB lower, and the diamond
+    22^3 cell at Gamma (85,184 atoms) -7.7 % with the peak 2.683 GiB HIGHER (the start's row form must live while
+    the basis of a sector is filled from it; backlog M22 (f)).  Energies 4.4e-9, 3.7e-9 and 2.0e-10 Ry per atom
+    apart, five orders inside chemical accuracy.  A cell whose device cannot afford the start keeps the random one
+    and says so (:func:`start_budget`, :func:`build_budget`), so the capacity of a run is unchanged by this default.
+    ``off``: the random start of those sectors, bit for bit as before.  An unknown value is an error.
+    """
+
+    import os
+
+    value = os.environ.get(MPI_SECTORS_SWITCH, MPI_SECTORS_DEFAULT).strip().lower() or MPI_SECTORS_DEFAULT
+    if value not in ("off", "auto"):
+        raise ValueError(f"{MPI_SECTORS_SWITCH} must be off or auto, not {value!r}")
+    return value == "auto"
+
+
+def _gathered_levels(comm: Any, held: dict, unknown: list, ready: bool) -> tuple[dict, list, bool]:
+    """The levels of the started sectors and the unit indices whose levels are not known, of every rank of ``comm``,
+    and whether every rank could take part.
+
+    Every rank sends ``{representation: Ritz values}`` of its own sectors, its own unknown units and whether it was
+    in a position to form them (``ready``: it owns sectors whose source knows the electron pairs of the run); the
+    union is the same on every rank, and so is the decision that follows from it.  Ranks that share a sector send
+    the same values for it (they built the same block), so the union holds one entry per sector.  **Every** rank
+    posts this one collective, including a rank that owns no sector, so that none of them waits for another.
+    """
+
+    parts = comm.allgather((held, list(unknown), bool(ready)))
+    levels: dict = {}
+    missing: list = []
+    agreed = False
+    for part_levels, part_unknown, part_ready in parts:
+        for index, values in part_levels.items():
+            levels.setdefault(int(index), np.asarray(values, dtype=np.float64))
+        missing.extend(int(index) for index in part_unknown)
+        # (a rank that owns sectors and could form their starts: the gate decides where at least one did and none
+        # of those that own sectors could not)
+        agreed = agreed or part_ready
+        if part_levels and not part_ready:
+            agreed = False
+    return levels, sorted(set(missing)), agreed
+
+
+def gate_sector_starts(solver: Any, counts, comm: Any = None) -> None:
     """Form the atomic starts of all the sectors of a first symmetry solve before any of them runs (``auto``).
 
     Every sector of ``solver`` (:class:`.symmetry.CuPySymmetrySCFEigensolver` on one process) takes the Ritz pairs of
@@ -1710,6 +2451,37 @@ def gate_sector_starts(solver: Any, counts) -> None:
     a growth of its first solve (:meth:`_SectorBlocks.regrown`) until the first later pass.  Once per solver, before
     a CHEBFF first solve only
     (``symmetry.py``; :func:`operator_atomic_start` refuses a sector the gate did not decide under ``auto``).
+
+    ``comm``: the communicator over which the sectors of the run are divided (the MPI runner,
+    ``PARSEC_ATOMIC_START_MPI_SECTORS=auto``).  Every rank forms the starts of the sectors it owns and the levels of
+    all the sectors travel once (:func:`_gathered_levels`, one ``allgather`` of a few kilobytes per sector), so that
+    the decision is the rule above on the levels of the whole run and the same on every rank.  The memory of the
+    step is bounded as it is for one sector (:func:`start_budget`, against the basis of that sector's first solve).
+
+    What the gate covers, and what it refuses (the same in one process and over the ranks):
+
+    * **Weighted sectors** of a subgroup (``T_d`` solved in ``D2d``, a sector of weight 2 or 3): every level counts
+      with the weight of its sector in the open-shell test (``solver._sector_weight_array``), as the occupations of
+      the run do.
+    * **Units of irreducible representations** (``PARSEC_ORBITAL_IRREPS``): a unit solved on the rows of its sector
+      takes that sector's block in the range of its projector, a unit solved on partner rows the one sector of its
+      larger subgroup (:func:`_unit_coordinates`).  A unit for which neither gives coordinates leaves the Fermi
+      level of the start unplaceable, and then **every** sector of the run keeps the random start with a printed
+      reason - never a start on a part of the levels.
+    * **Spin-polarized runs** never reach the gate under ``auto``: the source of a prepared system is ``None`` for
+      them (:func:`atomic_start_source`, measured: the spin loops took more steps and the open shells reached the
+      symmetric state), so their sectors keep the random start whatever this switch says.
+    * **A sector several ranks share**: each of them forms the same block and the same Ritz step on its own device,
+      so each stages the same pairs; the chunk width of that step follows from the free memory of its device
+      (:func:`start_budget`), so two ranks whose devices report different free memory can form it in a different
+      number of chunks and their coefficients can differ in the last bits.  Each column of the trial basis is
+      written by the rank that owns it, so no column is mixed, and the decision does not depend on it (the gathered
+      levels keep one contributor per sector, in rank order); the span, the SCF path and the converged state are
+      unaffected.
+    * **Fixed occupations** (``occup.in``, ``Fix_Number_Eigenvalues``): the test fills the lowest levels with
+      ``electrons / 2`` pairs, which is the rule of one process as well - a file that occupies other levels is
+      therefore tested as if it filled the lowest ones.  The counts of ``Fix_Number_Eigenvalues`` are frozen after
+      the first solve, which the gate precedes.
     """
 
     if getattr(solver, "_atomic_start_gated", False):
@@ -1718,19 +2490,23 @@ def gate_sector_starts(solver: Any, counts) -> None:
     if not atomic_start_requested() or atomic_start_setting() != "auto":
         return
     operators = list(getattr(solver, "_operators", ()) or ())
-    sources = [getattr(operator, "atomic_start", None) for operator in operators]
-    if not operators or not all(isinstance(item, _SectorBlocks) for item in sources):
+    sources = [None if operator is None else getattr(operator, "atomic_start", None) for operator in operators]
+    # the sectors this process solves (an MPI rank owns a part of them; the others' operators are None)
+    owned = [index for index, source in enumerate(sources) if isinstance(source, _SectorBlocks)]
+    if not operators or (comm is None and len(owned) != len(operators)):
         return
-    origin = sources[0].source
-    if getattr(origin, "occupied_pairs", None) is None:
-        return
+    origin = sources[owned[0]].source if owned else None
     decomposition = solver.decomposition
     counts = [int(count) for count in counts]
-    if len(counts) != len(operators):
-        return
     # (the rows a unit solves: its partner rows, the rows of its sector for the others)
     rows_of = getattr(decomposition, "solved_size", None) or decomposition.sector_size
-    if not any(_large_enough(rows_of(index), counts[index]) for index in range(len(operators))):
+    # Whether this rank is in a position to form the starts of its sectors.  A rank of the runner that owns no
+    # sector, or whose source does not know the electron pairs of the run, forms nothing - and still posts the one
+    # collective below, so that the other ranks do not wait for it.
+    ready = bool(owned) and getattr(origin, "occupied_pairs", None) is not None and len(counts) == len(operators)
+    if ready and not any(_large_enough(rows_of(index), counts[index]) for index in range(len(operators))):
+        ready = False
+    if not ready and comm is None:
         return
     cp, _ = require_cupy()
     devices = list(getattr(solver, "_sector_device_ids", None) or [int(cp.cuda.Device().id)] * len(operators))
@@ -1759,7 +2535,8 @@ def gate_sector_starts(solver: Any, counts) -> None:
                     build = time.perf_counter() - started
                     start = None
                     if block is not None:
-                        start = device_atomic_start(operator, block, int(block.shape[1]))
+                        start = device_atomic_start(operator, block, int(block.shape[1]),
+                                                    budget_columns=counts[index])
                     del block
                     if start is not None:
                         # (the Ritz pairs of all the functions: what a growth of the first solve can fill)
@@ -1768,15 +2545,18 @@ def gate_sector_starts(solver: Any, counts) -> None:
                     del start
                 except cp.cuda.memory.OutOfMemoryError:
                     staged = None
+                    _no_room(operator)
                     unknown.append(index)
                 cp.get_default_memory_pool().free_all_blocks()
         found[index] = staged
 
     by_device: dict = {}
-    for index in range(len(operators)):
+    for index in (owned if ready else ()):
         by_device.setdefault(int(devices[index]), []).append(index)
-    if len(by_device) == 1:
-        for index in range(len(operators)):
+    if not by_device:
+        pass
+    elif len(by_device) == 1:
+        for index in owned:
             form(index)
     else:
         from concurrent.futures import ThreadPoolExecutor
@@ -1785,31 +2565,60 @@ def gate_sector_starts(solver: Any, counts) -> None:
             list(pool.map(lambda indices: [form(index) for index in indices], by_device.values()))
     weights = getattr(solver, "_sector_weight_array", None)
     weights = np.ones(len(operators)) if weights is None else np.asarray(weights, dtype=np.float64)
-    held = [index for index in range(len(operators)) if found[index] is not None]
+    held = [index for index in owned if found.get(index) is not None]
+    # the levels of every sector of the RUN: this process's, and over the ranks where they divide the sectors
+    levels = {index: found[index].values for index in held}
+    if comm is not None:
+        levels, unknown, agreed = _gathered_levels(comm, levels, unknown, ready)
+        if not agreed:
+            # (no rank could form a start, or one that owns sectors could not: every sector keeps the random start,
+            # as before - nothing is staged, so every first solve draws its random vectors)
+            return
     reason = None
     if unknown:
         reason = (f"the levels of unit {min(unknown) + 1} are not known, so that the Fermi level of the start cannot "
                   "be placed")
-    elif held:
+    elif levels and _sector_open_shell_guarded(decomposition):
+        order = sorted(levels)
         reason = _open_shell_reason(
-            np.concatenate([found[index].values for index in held]),
-            np.concatenate([np.full(found[index].values.size, weights[index]) for index in held]),
+            np.concatenate([levels[index] for index in order]),
+            np.concatenate([np.full(levels[index].size, weights[index]) for index in order]),
             origin,
         )
-    stats = getattr(operators[0], "timing_stats", None)
+    # (a rank that owns no sector has no record of its own and nothing to stage: it followed the decision above)
+    if not owned:
+        return
+    stats = getattr(operators[owned[0]], "timing_stats", None)
     if reason is not None:
         # (the record of the run beside that of the first sector: the sums of the sectors carry no text)
-        _refused(sources[0], reason, stats, getattr(solver, "timing_stats", None))
+        _refused(sources[owned[0]], reason, stats, getattr(solver, "timing_stats", None))
         if stats is not None and hasattr(stats, "atomic_start_host_seconds"):
             stats.atomic_start_host_seconds += sum(found[index].build_seconds + found[index].seconds for index in held)
+    import os
+
+    if os.environ.get(GATE_NOTE_SWITCH, "").strip() not in ("", "0", "off", "false", "no"):
+        # (a diagnostic: what this rank owns, what the gate read of the whole run and what it decided)
+        columns = {index: int(found[index].count) for index in held}
+        if reason is not None:
+            decision = f"refused ({reason})"
+        elif not held:
+            # (the gate's rule refuses nothing when there is nothing to judge: say so, instead of "start taken"
+            # beside "levels of 0 sectors" and an empty column map - the lines printed above this one, at each
+            # sector's own formation, carry the reason)
+            decision = "no start formed on this rank: every sector of it was refused at its formation (see above)"
+        else:
+            decision = "start taken"
+        print(f"NOTE pseudo-atomic gate rank {0 if comm is None else int(comm.rank)}: sectors {sorted(owned)}, "
+              f"levels of {len(levels)} sectors of the run, {decision}, columns {columns}", flush=True)
     gate = {}
-    for index, source in enumerate(sources):
+    for index in owned:
+        source = sources[index]
         # (a sector below the floor takes its start too: the starts of all the sectors are formed by now, and a run
         # that mixed random sectors with started ones grew its random ones again later, Au20 shifted off its centre)
         staged = None if reason is not None else found[index]
         # (the decomposition is held with the start, so that its id is not taken by another one meanwhile)
         gate[source._key()] = (source.decomposition, staged)
-    for holder in {id(source.source): source.source for source in sources}.values():
+    for holder in {id(sources[index].source): sources[index].source for index in owned}.values():
         with holder._lock:
             holder.__dict__["gated_starts"] = gate
 
@@ -1914,9 +2723,15 @@ def attach_atomic_start(
     """Give the eigensolver operators of an accelerated system the source of their pseudo-atomic start.
 
     The sector operators of a symmetry eigensolver take the block of their sector, the operator of the full grid
-    the block of the full grid.  Returns the operators that got one (none where the switch is off, and none under
-    ``auto`` in the MPI runner, ``mpi_context``: its ranks solve their sectors apart, so that the levels of all the
-    sectors are not checked together for an open shell, :func:`gate_sector_starts`).
+    the block of the full grid.  Returns the operators that got one (none where the switch is off).
+
+    In the MPI runner (``mpi_context``) under ``auto`` a run of ONE sector of the identity over the whole grid takes
+    one - a structure without a point group, whose ranks share that sector (:func:`shared_atomic_start`): all its
+    levels are the levels of that one sector, so its start is decided as the start of a full grid on one device is.
+    The sectors of a point group take one there only under ``PARSEC_ATOMIC_START_MPI_SECTORS=auto``
+    (:func:`mpi_sector_gate`), whose gate checks the levels of all the sectors over the ranks; with its ``off``
+    (the default) those runs keep the random start of before, bit for bit.  ``on`` attaches in either case, as
+    before.
     """
 
     if mpi_context is not None and atomic_start_setting() == "auto":
@@ -1928,7 +2743,10 @@ def attach_atomic_start(
         from .group_start import device_group_start_setting
 
         device_group_start_setting()
-        return 0
+        if not _single_identity_sector(decomposition) and not mpi_sector_gate():
+            # (a run with sectors keeps the random start of auto in the runner unless
+            # PARSEC_ATOMIC_START_MPI_SECTORS=auto lets their levels be checked together over the ranks)
+            return 0
     symmetry = getattr(implementation, "symmetry_eigensolver", None)
     reduction = None if decomposition is None else getattr(decomposition, "reduction", None)
     source = atomic_start_source(reference, reduction if symmetry is not None else None)
@@ -1938,6 +2756,9 @@ def attach_atomic_start(
     # CHEBFF from it in its place (CuPyEigvalSolver.solve)
     atomic_chebff = bool(
         getattr(getattr(getattr(reference, "input", None), "eigensolver", None), "atomic_first_solve", False)
+        # (an input of the MPI runner that names no Eigensolver keeps its CHEBDAV first solve, as before: that
+        # default was measured for one process, PARSEC_DEFAULT_FIRST_SOLVE)
+        and mpi_context is None
     )
     attached = 0
     if symmetry is not None:
@@ -1969,6 +2790,10 @@ __all__ = [
     "attach_atomic_start",
     "device_atomic_start",
     "gate_sector_starts",
+    "mpi_sector_gate",
+    "memory_note",
+    "occupied_pairs_of",
     "operator_atomic_start",
     "shared_atomic_start",
+    "start_note",
 ]

@@ -87,6 +87,13 @@ class BackendStatistics:
     # ... and the growths of such a first solve that started from random vectors all the same
     atomic_start_growth_random: int = 0
     atomic_start_partial: int = 0
+    # ... and the columns the starts filled, and those that stayed random vectors beside a partial start
+    atomic_start_columns: int = 0
+    atomic_start_random_columns: int = 0
+    # ... and the starts the device had no room for beside the basis of their first solve, and the first solves
+    # whose structure holds too few pseudo-atomic functions for their basis
+    atomic_start_no_room: int = 0
+    atomic_start_too_few: int = 0
     # the CHEBDAV first solves probed for members of degenerate levels and the levels they added
     chebdav_completion_probes: int = 0
     chebdav_completion_levels: int = 0
@@ -148,6 +155,10 @@ class BackendStatistics:
             atomic_start_fallbacks=int(self.atomic_start_fallbacks),
             atomic_start_growth_random=int(self.atomic_start_growth_random),
             atomic_start_partial=int(self.atomic_start_partial),
+            atomic_start_columns=int(self.atomic_start_columns),
+            atomic_start_random_columns=int(self.atomic_start_random_columns),
+            atomic_start_no_room=int(self.atomic_start_no_room),
+            atomic_start_too_few=int(self.atomic_start_too_few),
             chebdav_completion_probes=int(self.chebdav_completion_probes),
             chebdav_completion_levels=int(self.chebdav_completion_levels),
             chebdav_completion_injections=int(self.chebdav_completion_injections),

@@ -1251,11 +1251,28 @@ class MPISectorContext:
         elif command == 'configure_memory':
             solver._configure_large_problem_allocator(payload)
         elif command == 'sector_margin':
-            # The share of the margin of the first counts that the devices of this rank hold.
-            return float(solver._margin_fraction_local(*payload))
+            # The share of the margin of the first counts that the devices of this rank hold.  The rank keeps it
+            # for the sectors it solves: the root fills _margin_cut from the fractions it gathers, and a worker
+            # needs to know that its counts were cut, because that decides whether the room of one growth is
+            # worth taking in its allocations (symmetry._remember_margin_fraction).
+            fraction = float(solver._margin_fraction_local(*payload))
+            # With the subspace buffer of the run, which is the third element of the payload: a worker has no
+            # other source for it (the sector solves are handed settings whose buffer is zero).
+            solver._remember_margin_fraction(fraction, payload[2] if len(payload) > 2 else None)
+            return fraction
         elif command == 'potential':
             from ..SCF.symmetry_fields import SymmetryScalarField
             solver._update_local_potential(SymmetryScalarField(solver.decomposition.reduction, payload))
+        elif command == 'atomic_gate':
+            # PARSEC_ATOMIC_START_MPI_SECTORS: every rank forms the pseudo-atomic starts of the sectors it owns and
+            # the levels of all the sectors travel once on this communicator
+            # (Eigensolvers/atomic_start.gate_sector_starts).  The root dispatches it as a command so that every
+            # rank reaches that collective: posted inside the root's own solve it would hang, because the workers
+            # wait for a command in worker_loop (measured: a nanodiamond of five units and a diamond cell of 64
+            # sectors never left their first solve).
+            from ..Eigensolvers.atomic_start import gate_sector_starts
+
+            gate_sector_starts(solver, list(payload['counts']), comm=self.comm)
         elif command == 'solve':
             requested = tuple(index for index in payload['representations'] if index in self.device_groups)
             latest = solver._mpi_latest_results
@@ -1283,15 +1300,27 @@ class MPISectorContext:
                 if sector in self.device_groups:
                     solver._solvers[sector].truncate_state(count)
                 solver._sector_counts[sector] = count
+        elif command == 'release_orbitals':
+            # The orbitals a density command kept for a second one (a class check of the bulk-metal rule) that did
+            # not come: released here, as a plain density command does at its end.
+            solver._mpi_latest_results.clear()
         elif command == 'density':
             # Keep the pre-trim result snapshots through density construction:
             # the selected columns can exceed the NEXT iteration's active set.
-            representations, columns, occupations, volume = payload
+            representations, columns, occupations, volume = payload[:4]
+            # A fifth element asks to keep the orbitals of the solve for a second density of this iteration (the
+            # LDOS of a class check of the bulk-metal mixer, Mixer/metal_class.py).
+            keep = bool(payload[4]) if len(payload) > 4 else False
             results = [solver._mpi_latest_results.get(index, SimpleNamespace(vectors=None))
                        for index in range(self.representation_count)]
             # A sector of a group that this rank holds whole is added by the group's first rank alone.
             skipped = self.whole_basis_sectors(lambda sector: results[sector].vectors)
             owned = np.isin(representations, [sector for sector in self.owned_sectors if sector not in skipped])
+            mine = {int(sector) for sector in representations[owned]}
+            if mine and all(results[sector].vectors is None for sector in mine):
+                # A second density of an iteration whose first was not announced (keep): the orbitals of the
+                # solve are gone, and a density built from none would be silently wrong.
+                raise MPISCFError('the orbitals of the solve were released before this density command')
             orbitals = solver._pack_selected_wedge_vectors(results, representations[owned], columns[owned])
             # The pool release after the density (PARSEC_CUPY_DENSITY_RELEASE) runs on the device threads
             # beside the collective calls of this command, which touch no device, and is waited for
@@ -1302,7 +1331,8 @@ class MPISectorContext:
             from ..SCF.symmetry_fields import SymmetryScalarField
             values = (local_density.values if isinstance(local_density, SymmetryScalarField)
                       else solver.decomposition.invariant_wedge_values(local_density))
-            solver._mpi_latest_results.clear()
+            if not keep:
+                solver._mpi_latest_results.clear()
             return values
         elif command == 'new_scf_loop':
             # The SCF loop of the next structure continues from the saved subspaces.
@@ -1335,11 +1365,19 @@ class MPISectorContext:
 
 class MPISymmetryDensityBuilder:
     """Root SCF density hook; reduce physical wedge densities, not orbitals."""
-    # Its density command releases the results of the solve: one density per solve (the LDOS preconditioner of the
-    # mixing, which needs a second one, is refused with it, Mixer/preconditioner.py).
+    # Its density command releases the results of the solve: one density per solve, so a preconditioner that needs
+    # a second density of every iteration (Mixing_Preconditioner: ldos) is refused with it
+    # (Mixer/preconditioner.py).  The class rule of a bulk metal (Mixer/metal_class.py) needs one at its checks
+    # alone: the loop announces such an iteration (hold_orbitals_for_ldos), and then the ranks keep the orbitals of
+    # the solve through the density and release them after the second one, or at release_held_orbitals.
     builds_once_per_solve = True
+    holds_orbitals_for_ldos = True
     def __init__(self, local_builder, context, solver):
         self.local_builder, self.context, self.solver = local_builder, context, solver
+        #: set by the SCF loop for an iteration whose mixer may ask for a second density (one iteration only)
+        self.keep_orbitals = False
+        #: the ranks hold the orbitals of the last solve past their density
+        self.held = False
 
     def __call__(self, wavefunctions, occupations, volume_element):
         from ..Eigensolvers.symmetry import CuPySymmetryOrbitals
@@ -1348,14 +1386,28 @@ class MPISymmetryDensityBuilder:
         weights = np.asarray(occupations, dtype=np.float64)
         if weights.shape != wavefunctions.representations.shape:
             raise ValueError('occupation count differs from the global selected states')
+        # The first density of an announced iteration keeps the orbitals for the second (the LDOS of a class
+        # check); the second releases them, as every density outside such an iteration does.
+        keep = bool(self.keep_orbitals) and not self.held
         payload = (wavefunctions.representations, wavefunctions.representation_columns,
-                   weights, float(volume_element))
+                   weights, float(volume_element), keep)
         # The orbitals of a spin channel are that channel's on every rank, whichever channel the
         # root's solver serves now.
         values = self.context.execute(self.solver, 'density', payload, density_builder=self.local_builder,
                                       channel=getattr(wavefunctions, 'spin_channel', None))
+        self.held = keep
         reducer = getattr(self.local_builder, 'reducer', None)
         return reducer.field(values) if reducer is not None else values[self.solver.decomposition.reduction.full_to_wedge]
+
+    def release_held_orbitals(self) -> None:
+        """Release the orbitals the ranks kept for a second density that did not come (the loop calls it after the
+        mixer had its chance); nothing where none are held."""
+
+        self.keep_orbitals = False
+        if not self.held:
+            return
+        self.held = False
+        self.context.execute(self.solver, 'release_orbitals', None, density_builder=self.local_builder)
 
 
 __all__ = ['MPISCFError', 'MPISectorContext', 'MPISymmetryDensityBuilder', 'force_signature_mismatches',

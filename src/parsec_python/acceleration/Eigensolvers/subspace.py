@@ -10,7 +10,12 @@ import numpy as np
 
 from parsec_python.Eigensolvers.filter_plan import later_filter_blocks
 from parsec_python.Eigensolvers.spectral_bounds import bound_request
-from parsec_python.Eigensolvers.subspace import SubspaceSettings, _adapt_polynomial_degree, subspace_filter_bounds
+from parsec_python.Eigensolvers.subspace import (
+    SubspaceSettings,
+    _adapt_polynomial_degree,
+    subspace_filter_bounds,
+    subspace_filter_degree,
+)
 
 from ..backends.cupy import device_stage
 from .chebyshev import FilterBlock, subspace_filter, subspace_filter_blocks
@@ -123,16 +128,25 @@ def filter_degree(
     lower_bound: float,
     upper_bound: float,
 ) -> int:
-    """Polynomial degree of this pass, including PARSEC's spectral-width floor."""
+    """Polynomial degree of this pass: the automatic degree where the input asks for it
+    (``Chebyshev_Degree: auto``) and PARSEC's spectral-width floor, through the one rule of every route
+    (:func:`parsec_python.Eigensolvers.subspace.subspace_filter_degree`).
+
+    ``PARSEC_CUPY_FILTER_DEGREE_CAP`` (experimental) caps the degree of the passes after the fifth, the automatic
+    one as well as a written one: a cap that the rule could step over would not be a cap."""
 
     requested_degree=settings.polynomial_degree
     experimental_cap=int(os.environ.get("PARSEC_CUPY_FILTER_DEGREE_CAP", "0"))
+    capped = False
     if experimental_cap:
         if experimental_cap<=settings.degree_delta:
             raise ValueError("experimental filter cap must exceed degree_delta")
         if state.filters_completed>=5:
             requested_degree=min(requested_degree,experimental_cap)
-    return adapt_polynomial_degree(requested_degree, lower_bound, upper_bound)
+            capped = True
+    degree = subspace_filter_degree(settings, requested_degree, lower_bound, upper_bound,
+                                    first_pass=state.first_filter)
+    return min(degree, experimental_cap) if capped else degree
 
 
 def run_subspace_filter(

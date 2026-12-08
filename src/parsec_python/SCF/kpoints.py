@@ -634,7 +634,11 @@ def run_scf_kpoints(
                 n_kpoints,
                 number_of_states,
                 lambda degree, tolerance=None: _eigval_settings(
-                    system, degree, tolerance, occupied_level=degree_schedule.occupied_level
+                    system,
+                    degree,
+                    tolerance,
+                    occupied_level=degree_schedule.occupied_level,
+                    occupied_movement=degree_schedule.occupied_movement,
                 ),
                 make_hamiltonian,
                 accumulate,
@@ -689,7 +693,12 @@ def run_scf_kpoints(
         for iteration in range(1, settings.max_iterations + 1 + int(level_tolerance is not None)):
             if iteration > settings.max_iterations and not refining:
                 break
-            eigval_settings = _eigval_settings(system, filter_degree, occupied_level=degree_schedule.occupied_level)
+            eigval_settings = _eigval_settings(
+                system,
+                filter_degree,
+                occupied_level=degree_schedule.occupied_level,
+                occupied_movement=degree_schedule.occupied_movement,
+            )
 
             solve_potentials = {"V": input_potential}
             if meta is not None and meta.kinetic_potential(0) is not None:
@@ -1479,7 +1488,11 @@ def _spin_kpoint_loop(
             2 * n_kpoints,
             number_of_states,
             lambda degree, tolerance=None: _eigval_settings(
-                system, degree, tolerance, occupied_level=degree_schedule.occupied_level
+                system,
+                degree,
+                tolerance,
+                occupied_level=degree_schedule.occupied_level,
+                occupied_movement=degree_schedule.occupied_movement,
             ),
             make_hamiltonian,
             accumulate,
@@ -1621,7 +1634,12 @@ def _spin_kpoint_loop(
         for iteration in range(1, settings.max_iterations + 1 + int(level_tolerance is not None)):
             if iteration > settings.max_iterations and not refining:
                 break
-            eigval_settings = _eigval_settings(system, filter_degree, occupied_level=degree_schedule.occupied_level)
+            eigval_settings = _eigval_settings(
+                system,
+                filter_degree,
+                occupied_level=degree_schedule.occupied_level,
+                occupied_movement=degree_schedule.occupied_movement,
+            )
 
             solve_potentials = {"up": input_potential_up, "down": input_potential_down}
             if meta is not None and meta.kinetic_potential(0) is not None:

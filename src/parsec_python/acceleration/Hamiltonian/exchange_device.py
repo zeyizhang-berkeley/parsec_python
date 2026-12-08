@@ -269,7 +269,9 @@ class OrbitalSector:
         temporary's block returns to that stream's pool arena when it is
         dropped, so the gather stream waits for an event recorded after the
         copy on the current stream: no later gather can reuse the block while
-        the copy still reads it.
+        the copy still reads it.  A copy out of another device is waited for
+        before the call returns, because only this call knows that the read is
+        outstanding while the device that owns the source may release it.
         """
 
         selected = self.local[np.asarray(positions, dtype=np.int64)]
@@ -302,6 +304,12 @@ class OrbitalSector:
             # While ``view`` is alive: whatever the gather stream runs next
             # (and reuses the block of ``view`` for) comes after the copy.
             gather.wait_event(cp.cuda.get_current_stream().record())
+        # The copy reads memory of another device, and this call is the context that issued it: nothing else
+        # knows that the read is outstanding.  The source's owner may release its block at any later moment
+        # from its own thread, and a ``cudaFree`` waits for the work of the device it is called on, not for a
+        # copy that another device's stream is running on that memory -- so the read must be finished before
+        # this call returns.  It costs no overlap: the caller's next operation on this stream reads ``copy``.
+        cp.cuda.get_current_stream().synchronize()
         return copy
 
     @staticmethod
@@ -423,7 +431,8 @@ class ChannelOrbitals:
     the occupied states of the sectors of the images form, an :class:`OrbitalSector` with an :class:`ImageExpansion`
     each, its columns those of the sector) and the ``weighting`` that made them; ``occupations`` are the occupations
     of the SCF loop, times the weights.  ``None``, empty and ``None`` for the sectors of an abelian group and the full
-    grid, whose arrays are read as before.
+    grid, whose arrays are read as before.  ``image_sources[k]`` is the index in ``sectors`` of the sector whose
+    columns image ``k`` reads (:meth:`source_positions`, :meth:`refresh_images`).
     """
 
     sectors: tuple[OrbitalSector, ...]
@@ -435,6 +444,7 @@ class ChannelOrbitals:
     pair_shares: np.ndarray | None = None
     images: tuple = ()
     weighting: Any = None
+    image_sources: tuple[int, ...] = ()
 
     @property
     def state_count(self) -> int:
@@ -468,6 +478,38 @@ class ChannelOrbitals:
         """The sectors and then the images (the indices of :meth:`source`)."""
 
         return tuple(self.sectors) + tuple(self.images)
+
+    def source_positions(self) -> tuple[int, ...]:
+        """For every index of :meth:`source`, the index in ``sectors`` whose columns it reads.
+
+        A sector reads its own; an image reads those of its sector (it shares their ``vectors``).  What is indexed
+        by a sector -- the owner of a sector on an MPI rank, the arrival of its replica -- is reached through this
+        map for the image blocks of a plan, whose indices lie past the sectors.
+        """
+
+        count = len(self.sectors)
+        if not self.images:
+            return tuple(range(count))
+        if len(self.image_sources) != len(self.images):
+            raise ValueError("every coset image of a weighted channel must name the sector it reads")
+        return tuple(range(count)) + tuple(int(index) for index in self.image_sources)
+
+    def refresh_images(self, sector: int | None = None) -> None:
+        """Point the coset images at the columns their sector holds now (nothing without images).
+
+        An MPI rank replaces the ``vectors`` and ``local`` of another rank's sector with the replica a build
+        broadcasts (``SCF/hybrid_mpi.py``); the images of that sector read the same arrays, so they are pointed at
+        them again here, before a tile reads them.  ``sector``: only the images of that sector index.
+        """
+
+        if not self.images:
+            return
+        for position, source in zip(range(len(self.images)), self.source_positions()[len(self.sectors):]):
+            if sector is not None and int(source) != int(sector):
+                continue
+            image, holder = self.images[position], self.sectors[int(source)]
+            image.vectors = holder.vectors
+            image.local = holder.local
 
 
 class WeightedExchange:
@@ -511,7 +553,11 @@ class WeightedExchange:
         return made
 
     def channel(self, sectors, occupations, spin_weight: float, full_size: int, volume_element: float) -> ChannelOrbitals:
-        """The weighted :class:`ChannelOrbitals` of ``sectors`` (every state in one of them) and ``occupations``."""
+        """The weighted :class:`ChannelOrbitals` of ``sectors`` (every state in one of them) and ``occupations``.
+
+        A sector whose ``vectors`` are ``None`` is one an MPI rank does not own (``SCF/hybrid_mpi.py``): its images
+        are made all the same and read the replica its rank receives (:meth:`ChannelOrbitals.refresh_images`).
+        """
 
         occupations = np.asarray(occupations, dtype=np.float64)
         counts = np.zeros(occupations.size, dtype=np.float64)
@@ -526,8 +572,9 @@ class WeightedExchange:
             raise ValueError("every state of a weighted channel must belong to one of its sectors")
         partner = occupations / counts
         images = []
+        sources = []
         threshold = exchange_occupation_threshold()
-        for sector in sectors:
+        for position, sector in enumerate(sectors):
             if not self.stands_for_images(sector.representation):
                 continue
             if not np.any(partner[sector.states] > threshold):
@@ -543,6 +590,7 @@ class WeightedExchange:
                         expansion=self.image_expansion(sector.representation, sector.expansion, coset),
                     )
                 )
+                sources.append(int(position))
         return ChannelOrbitals(
             tuple(sectors),
             occupations,
@@ -553,6 +601,7 @@ class WeightedExchange:
             pair_shares=shares,
             images=tuple(images),
             weighting=self,
+            image_sources=tuple(sources),
         )
 
 
@@ -774,10 +823,13 @@ class DevicePairSolvers:
         background: bool = False,
         parity: bool = False,
     ) -> None:
-        # Both switches of the parity path are read here, so that a wrong
-        # value is refused when the solver is made, not at a later build.
+        # The switches of the parity path and of the scratch are read here, so
+        # that a wrong value is refused when the solver is made, not at a
+        # later build.
         self.parity = bool(parity) and exchange_parity_setting() != "off"
         exchange_parity_box_setting()
+        self.reuse_work = exchange_scratch_setting()
+        self._scratch: dict[int, object] = {}
         # Builds by path since the last take_paths (record_path).
         self._paths: Counter = Counter()
         self.batch_size = max(1, int(batch_size))
@@ -890,6 +942,11 @@ class DevicePairSolvers:
             )
             if int(paths.get("full", 0)) > 0:
                 text += ", the others on the full grid"
+        text += (
+            "; the work arrays of the pair solves taken once per build and reused"
+            if self.reuse_work
+            else "; the work arrays taken per pair solve (PARSEC_CUPY_EXCHANGE_SCRATCH=0)"
+        )
         return text
 
     def record_path(self, path: str) -> None:
@@ -946,18 +1003,58 @@ class DevicePairSolvers:
                 self._streams[key] = stream
         return stream
 
+    def scratch(self, device: int):
+        """The work buffers of the pair solves of ``device`` for this build, or ``None``.
+
+        One :class:`~parsec_python.Hartree.kronecker.SolveScratch` per
+        device, made at the first solve of a build and dropped at its end
+        (:meth:`release_blocks`), so that the solves of a build allocate
+        their work arrays once instead of once per solve.  ``None`` where
+        ``PARSEC_CUPY_EXCHANGE_SCRATCH=0`` asks for the array per solve.
+        """
+
+        if not self.reuse_work:
+            return None
+        from parsec_python.Hartree.kronecker import SolveScratch
+
+        from ..backends.cupy import require_cupy
+
+        key = int(device)
+        with self._lock:
+            found = self._scratch.get(key)
+            if found is None:
+                cp, _ = require_cupy()
+                found = SolveScratch(cp)
+                self._scratch[key] = found
+        return found
+
+    def scratch_bytes(self) -> int:
+        """Bytes held by the work buffers of the current build, over every device."""
+
+        with self._lock:
+            scratches = list(self._scratch.values())
+        return int(sum(int(scratch.nbytes) for scratch in scratches))
+
     def release_blocks(self) -> None:
-        """Return the pool blocks the exchange streams freed, for the eigensolvers."""
+        """Return the work buffers and the pool blocks the exchange streams freed, for the eigensolvers."""
 
         from ..backends.cupy import require_cupy
 
         cp, _ = require_cupy()
         with self._lock:
             streams = list(self._streams.items())
+            scratches, self._scratch = self._scratch, {}
         for (device, _purpose), stream in streams:
             with cp.cuda.Device(device):
                 stream.synchronize()
                 cp.get_default_memory_pool().free_all_blocks(stream=stream)
+        # The work buffers go back only once the solves that read them are
+        # done (the streams above), and the blocks of every arena of their
+        # device with them.
+        for device, scratch in scratches.items():
+            with cp.cuda.Device(device):
+                scratch.release()
+                cp.get_default_memory_pool().free_all_blocks()
 
     def plan_bytes(self) -> int:
         return int(sum(host.plan.nbytes() for host in self.hosts))
@@ -989,33 +1086,50 @@ class DevicePairSolvers:
                 return None
         return first
 
-    def solve_parity_box(self, cp, device: int, parity: int, box):
+    def solve_parity_box(self, cp, device: int, parity: int, box, scratch=None, out_role: str = "potentials"):
         """Potentials ``(nb, R)`` (Ry) of class densities times ``8 pi`` on the octant box ``(nb, hx, hy, hz)``.
 
         One part only (the box is the right-hand side of its solve, in place):
         :func:`parsec_python.Hartree.kronecker.solve_box` with ``prescaled``.
+        With a ``scratch`` the work arrays and the potentials come from its
+        buffers; a caller that holds the potentials of two classes at once
+        gives them different ``out_role``.
         """
 
         from parsec_python.Hartree.kronecker import solve_box
 
         ((weight, _host),) = self.parts
         (solver,) = self.solvers(device)
-        values = solve_box(solver.parity_plan(parity), box, cp, prescaled=True)
+        values = solve_box(
+            solver.parity_plan(parity), box, cp, prescaled=True, scratch=scratch, out_role=out_role
+        )
         if weight != 1.0:
             values *= weight
         return values
 
-    def solve_parity(self, cp, device: int, parity: int, densities):
-        """Potentials ``(nb, R)`` (Ry, C order) of class densities ``(R, nb)`` on ``device``."""
+    def solve_parity(self, cp, device: int, parity: int, densities, scratch=None, out_role: str = "potentials"):
+        """Potentials ``(nb, R)`` (Ry, C order) of class densities ``(R, nb)`` on ``device``.
+
+        ``scratch`` and ``out_role``: :meth:`solve_parity_box` (the parts of
+        a weighted kernel are summed into the buffer of the first).
+        """
 
         from parsec_python.Hartree.kronecker import solve_block
 
         total = None
-        for (weight, _host), solver in zip(self.parts, self.solvers(device)):
-            values = solve_block(solver.parity_plan(parity), densities, cp)
+        for index, ((weight, _host), solver) in enumerate(zip(self.parts, self.solvers(device))):
+            values = solve_block(
+                solver.parity_plan(parity), densities, cp, scratch=scratch,
+                out_role=out_role if index == 0 else f"{out_role}.part",
+            )
             if weight != 1.0:
                 values *= weight
-            total = values if total is None else total + values
+            if total is None:
+                total = values
+            elif scratch is None:
+                total = total + values
+            else:
+                total += values
         return total
 
 
@@ -1123,6 +1237,7 @@ def planned_exchange_bytes(
     batch_size: int,
     parity: dict | None = None,
     pair_tiles: bool = True,
+    sector_weights: dict | None = None,
 ) -> dict[int, int]:
     """Device bytes the exchange of a hybrid keeps or takes beside the orbitals, by device.
 
@@ -1154,9 +1269,22 @@ def planned_exchange_bytes(
     otherwise, whose ``W_G`` and tile work are planned here.  Planned, it
     would send sector states to the host to make room for a block the tiles
     do without.
+
+    ``sector_weights`` (the weights of weighted sectors, :class:`WeightedExchange`; ``None`` for the sectors of an
+    abelian group and the full grid, whose arithmetic is that of before, bit for bit) counts the share of
+    ``states``, which are states of the SCF loop counted with their weights: a solved state of a sector of weight
+    ``w`` stands for ``w`` of them, so the columns of a sector are ``states rows_s / sum_t rows_t w_t`` and not
+    ``states rows_s / sum_t rows_t``.  Without them the weighted sectors of ``T_d`` over a subgroup of 8 (weights 1,
+    1, 3, 3) are planned with about twice the columns they hold, and the memory rules would spill sector states the
+    devices can hold.
     """
 
-    total_rows = max(1, sum(int(rows) for rows in sector_rows.values()))
+    if sector_weights is None:
+        total_rows = max(1, sum(int(rows) for rows in sector_rows.values()))
+    else:
+        total_rows = max(
+            1, sum(int(rows) * float(sector_weights.get(key, 1.0)) for key, rows in sector_rows.items())
+        )
     counts = {int(device): 0 for device in devices}
     for key, rows in sector_rows.items():
         device = int(sector_devices[key])
@@ -1354,6 +1482,25 @@ def exchange_parity_box_setting() -> bool:
     raw = os.environ.get("PARSEC_CUPY_EXCHANGE_PARITY_BOX", "1").strip() or "1"
     if raw not in ("0", "1"):
         raise ValueError("PARSEC_CUPY_EXCHANGE_PARITY_BOX must be 0 or 1")
+    return raw == "1"
+
+
+def exchange_scratch_setting() -> bool:
+    """``PARSEC_CUPY_EXCHANGE_SCRATCH``: ``1`` (default) reuses the work arrays of the pair solves of a build, ``0`` takes them per solve.
+
+    The work arrays of one class solve
+    (:class:`~parsec_python.Hartree.kronecker.SolveScratch`) are held per
+    device for the build and reused, so that a build allocates them once
+    instead of once per solve.  The values are bit-identical either way;
+    ``0`` is the path of the versions before 2026-12 and is there to
+    measure the difference (with the CuPy memory pool switched off by the
+    eigensolver's large-problem rule it is a factor of 8.5 on the build of
+    the largest hybrid cluster).
+    """
+
+    raw = os.environ.get("PARSEC_CUPY_EXCHANGE_SCRATCH", "1").strip() or "1"
+    if raw not in ("0", "1"):
+        raise ValueError("PARSEC_CUPY_EXCHANGE_SCRATCH must be 0 or 1")
     return raw == "1"
 
 
@@ -1597,22 +1744,51 @@ def parity_context(orbitals: ChannelOrbitals, solvers) -> ParityContext | None:
     return ParityContext(layout, group, tuple(sectors), step)
 
 
-def parity_columns(cp, context: ParityContext, orbitals: ChannelOrbitals, block) -> Any:
-    """The coset form of a block's columns on the current device (``m * size`` x columns, F order)."""
+def _fortran_buffer(cp, scratch, role: str, shape):
+    """An F-contiguous array of ``shape`` from the scratch buffer of ``role`` (its transpose, C-contiguous)."""
+
+    rows, columns = int(shape[0]), int(shape[1])
+    return scratch.take(role, (columns, rows)).T
+
+
+def parity_columns(cp, context: ParityContext, orbitals: ChannelOrbitals, block, scratch=None,
+                   role: str = "columns") -> Any:
+    """The coset form of a block's columns on the current device (``m * size`` x columns, F order).
+
+    With a ``scratch`` the gather writes the coset form into its buffer
+    ``role`` (the blocks of the tiles of a build have the same shape), in
+    place of a C-ordered temporary and a copy of it.
+    """
 
     sector = orbitals.source(block.sector)
     columns = sector.columns(cp, block.positions)
     rows, weights, _, _ = context.sectors[block.sector].arrays(cp)
-    values = cp.asfortranarray(columns[rows, :])
+    if scratch is None:
+        values = cp.asfortranarray(columns[rows, :])
+    else:
+        # The columns are F-ordered, so their transpose is C-contiguous and
+        # the gather along its rows fills the buffer in one kernel; the
+        # buffer's transpose is the F-ordered coset block.
+        buffer = scratch.take(role, (int(columns.shape[1]), int(rows.size)))
+        values = cp.take(columns.T, rows, axis=1, out=buffer).T
     values *= weights[:, None]
     return values
 
 
-def parity_fold(cp, context: ParityContext, block, values) -> Any:
-    """``U_G^T W`` of the coset form of a sector block's ``W`` (sector rows x columns, F order)."""
+def parity_fold(cp, context: ParityContext, block, values, scratch=None, role: str = "folded") -> Any:
+    """``U_G^T W`` of the coset form of a sector block's ``W`` (sector rows x columns, F order).
+
+    ``scratch``: :func:`parity_columns`.  The caller gives the folded part
+    to a delivery that waits for it, so one buffer serves every fold of a
+    build.
+    """
 
     _, _, entries, weights = context.sectors[block.sector].arrays(cp)
-    folded = cp.asfortranarray(values[entries, :])
+    if scratch is None:
+        folded = cp.asfortranarray(values[entries, :])
+    else:
+        buffer = scratch.take(role, (int(values.shape[1]), int(entries.size)))
+        folded = cp.take(values.T, entries, axis=1, out=buffer).T
     folded *= weights[:, None]
     return folded
 
@@ -1732,11 +1908,12 @@ def _parity_kernels(cp):
     return found
 
 
-def parity_densities(cp, context: ParityContext, first, second, left, right, table):
+def parity_densities(cp, context: ParityContext, first, second, left, right, table, scratch=None):
     """Class densities ``(classes, count, size)`` of the pairs ``(left[k], right[k])`` of two coset blocks.
 
     ``rho_t(r) = (1/m) sum_c chi_t(h_c) q_i(h_c r) q_j(h_c r) / h^3``
-    (``table`` holds ``chi_t(h_c) / (m h^3)``).
+    (``table`` holds ``chi_t(h_c) / (m h^3)``).  ``scratch``:
+    :func:`parity_box_densities`.
     """
 
     kernel = _parity_kernels(cp)[0]
@@ -1744,7 +1921,8 @@ def parity_densities(cp, context: ParityContext, first, second, left, right, tab
     cosets = len(context.group.cosets)
     classes = int(table.shape[0])
     count = int(left.size)
-    out = cp.empty((classes, count, size), dtype=cp.float64)
+    shape = (classes, count, size)
+    out = cp.empty(shape, dtype=cp.float64) if scratch is None else scratch.take("densities", shape)
     threads = 256
     per_thread = _PARITY_DENSITIES_PER_THREAD
     grid = ((size + threads - 1) // threads, (count + per_thread - 1) // per_thread)
@@ -1757,13 +1935,16 @@ def parity_densities(cp, context: ParityContext, first, second, left, right, tab
     return out
 
 
-def parity_box_densities(cp, context: ParityContext, first, second, left, right, table):
+def parity_box_densities(cp, context: ParityContext, first, second, left, right, table, scratch=None):
     """``8 pi`` times the class densities of :func:`parity_densities`, on the octant box.
 
     Shape ``(classes, count, hx, hy, hz)``, zero outside ``R`` (``table``
     holds ``8 pi chi_t(h_c) / (m h^3)``): each class block is the
     right-hand side of :meth:`DevicePairSolvers.solve_parity_box`, without a
-    scatter.
+    scatter.  With a ``scratch``
+    (:class:`~parsec_python.Hartree.kronecker.SolveScratch`) the block comes
+    from its buffer ``densities`` instead of a new array -- the largest of
+    the arrays a class solve takes and gives back.
     """
 
     kernel = _parity_kernels(cp)[2]
@@ -1773,7 +1954,8 @@ def parity_box_densities(cp, context: ParityContext, first, second, left, right,
     cosets = len(context.group.cosets)
     classes = int(table.shape[0])
     count = int(left.size)
-    out = cp.empty((classes, count) + tuple(layout.half_shape), dtype=cp.float64)
+    shape = (classes, count) + tuple(int(value) for value in layout.half_shape)
+    out = cp.empty(shape, dtype=cp.float64) if scratch is None else scratch.take("densities", shape)
     threads = 256
     per_thread = _PARITY_DENSITIES_PER_THREAD
     grid = ((boxed + threads - 1) // threads, (count + per_thread - 1) // per_thread)
@@ -1848,6 +2030,19 @@ def _run_parity_tiles(cp, context: ParityContext, orbitals: ChannelOrbitals, sol
     # One solver part (every hybrid but the two-solve variant): the class
     # densities are formed on the octant box itself (no scatter, no copy).
     boxed = len(solvers.parts) == 1 and exchange_parity_box_setting()
+    # The work arrays of the class solves and of the tiles of this build,
+    # taken once for this device (PARSEC_CUPY_EXCHANGE_SCRATCH; None where it
+    # is switched off).
+    scratch = solvers.scratch(device)
+
+    def zeroed(role: str, shape):
+        """An F-ordered zero block of ``shape`` (the accumulated ``W`` of a tile's block)."""
+
+        if scratch is None:
+            return cp.zeros(shape, dtype=cp.float64, order="F")
+        values = _fortran_buffer(cp, scratch, role, shape)
+        values.fill(0.0)
+        return values
 
     def settle() -> None:
         for begin, finish in pending:
@@ -1875,19 +2070,19 @@ def _run_parity_tiles(cp, context: ParityContext, orbitals: ChannelOrbitals, sol
                 ready(tile)
             if tile.first != first_index:
                 if first_acc is not None:
-                    deliver(blocks[first_index], parity_fold(cp, context, blocks[first_index], first_acc))
+                    deliver(blocks[first_index],
+                            parity_fold(cp, context, blocks[first_index], first_acc, scratch=scratch))
                 first_index = tile.first
-                first = parity_columns(cp, context, orbitals, blocks[first_index])
-                first_acc = cp.zeros(first.shape, dtype=cp.float64, order="F")
+                first = parity_columns(cp, context, orbitals, blocks[first_index], scratch=scratch,
+                                       role="first")
+                first_acc = zeroed("first_acc", first.shape)
                 first_weights = weights_of(blocks[first_index])
             second_block = blocks[tile.second]
             if tile.kind == "diagonal":
                 second, second_acc, second_weights = first, first_acc, first_weights
             else:
-                second = parity_columns(cp, context, orbitals, second_block)
-                second_acc = (
-                    cp.zeros(second.shape, dtype=cp.float64, order="F") if tile.kind == "pair" else None
-                )
+                second = parity_columns(cp, context, orbitals, second_block, scratch=scratch, role="second")
+                second_acc = zeroed("second_acc", second.shape) if tile.kind == "pair" else None
                 second_weights = weights_of(second_block)
             classes = context.target_classes(blocks[first_index].sector, second_block.sector)
             density_table, table, box_table = context.tables(cp, classes, inverse_volume)
@@ -1897,15 +2092,27 @@ def _run_parity_tiles(cp, context: ParityContext, orbitals: ChannelOrbitals, sol
             for begin in range(0, int(left.size), step):
                 i, j, u = left[begin : begin + step], right[begin : begin + step], update[begin : begin + step]
                 if boxed:
-                    densities = parity_box_densities(cp, context, first, second, i, j, box_table)
+                    densities = parity_box_densities(
+                        cp, context, first, second, i, j, box_table, scratch=scratch
+                    )
                 else:
-                    densities = parity_densities(cp, context, first, second, i, j, density_table)
+                    densities = parity_densities(
+                        cp, context, first, second, i, j, density_table, scratch=scratch
+                    )
                 start, finish = cp.cuda.Event(), cp.cuda.Event()
                 start.record()
+                # The potentials of the classes are held together (the update
+                # below takes them all), so each class has a buffer of its own.
                 potentials = [
-                    solvers.solve_parity_box(cp, device, parity, densities[index])
+                    solvers.solve_parity_box(
+                        cp, device, parity, densities[index], scratch=scratch,
+                        out_role=f"potentials.{index}",
+                    )
                     if boxed
-                    else solvers.solve_parity(cp, device, parity, densities[index].T)
+                    else solvers.solve_parity(
+                        cp, device, parity, densities[index].T, scratch=scratch,
+                        out_role=f"potentials.{index}",
+                    )
                     for index, parity in enumerate(classes)
                 ]
                 finish.record()
@@ -1916,10 +2123,12 @@ def _run_parity_tiles(cp, context: ParityContext, orbitals: ChannelOrbitals, sol
                 del potentials
             settle()
             if tile.kind == "pair":
-                deliver(second_block, parity_fold(cp, context, second_block, second_acc))
+                deliver(second_block,
+                        parity_fold(cp, context, second_block, second_acc, scratch=scratch))
             del second, second_acc
         if first_acc is not None:
-            deliver(blocks[first_index], parity_fold(cp, context, blocks[first_index], first_acc))
+            deliver(blocks[first_index],
+                    parity_fold(cp, context, blocks[first_index], first_acc, scratch=scratch))
 
 
 @dataclass

@@ -3,8 +3,11 @@
 # a bulk periodic cell at the Gamma point, on the GPUs of one node or of
 # several nodes.
 #
-# One MPI rank per node drives all GPUs of its node. This is the layout and
-# these are the settings the multi-GPU solver was measured with (1 to 16
+# One MPI rank per node drives all GPUs of its node, or one rank per GPU
+# where the run has fewer symmetry sectors than nodes: on several nodes the
+# script chooses between the two from the input and says which and why, unless
+# --rank-per-gpu, --rank-per-node or PARSEC_LAUNCH_LAYOUT names one. These are
+# the settings the multi-GPU solver was measured with (1 to 16
 # A100 80 GB GPUs, four per node, double precision); see "Several nodes" in
 # src/parsec_python/acceleration/MULTI_GPU.md.
 #
@@ -68,7 +71,7 @@
 #
 # Usage:
 #   scripts/run_multi_gpu_scf.sh [--nodes N] [--gpus-per-node G] [--cpus-per-rank C]
-#                                [--rank-per-gpu] INPUT OUTPUT_DIR [runner options]
+#                                [--rank-per-gpu | --rank-per-node] INPUT OUTPUT_DIR [runner options]
 #
 #   INPUT        parsec.in, with its pseudopotential files beside it
 #   OUTPUT_DIR   a new directory; it receives parsec.out, timing.json and the
@@ -91,6 +94,26 @@
 #                libmpi_gtl_cuda); PARSEC_MPI_SHARED_TRANSPORT=host stages
 #                them through the host instead, several times slower. On one
 #                node the default layout (one rank) is faster.
+#   --rank-per-node   one rank per node over its GPUs, whatever the input says:
+#                the layout of before 2026-12-07 on every node count.
+#
+# The layout on several nodes, where neither flag is given: one rank per node
+# where the commuting operations the atoms keep about the origin are at least
+# the node count (the sectors such a layout can place one per rank: a
+# nanodiamond of the T_d series keeps four, a cubic cell four, MgO eight), and
+# one rank per GPU otherwise, where groups of ranks share the sectors (the
+# weighted ones of a point group too) over every GPU of every node. Molecular
+# dynamics, manual movements, Ignore_Symmetry and movable flags that leave no
+# group have one sector and take one rank per GPU at once; a hybrid functional
+# keeps one rank per node (its exchange runs on every GPU of every rank in
+# either layout). One rank per node is kept where one rank per GPU would hold
+# more host memory per node than three quarters of the node's (the estimate
+# of src/parsec_python/acceleration/benchmarks/launch_layout.py, about 0.24 GiB
+# per million grid points and 0.105 GiB per thousand atoms a rank). The choice
+# is a launch, not a number: both layouts give the same energies up to the
+# order of their MPI sums (diamond 22^3: -971396.4386707102 Ry either way).
+# PARSEC_LAUNCH_LAYOUT=node or gpu names one without a flag; =auto is the
+# default. The script prints the chosen layout and its reason before srun.
 #   runner options are passed on, for example --symmetry-cache DIR or --quiet
 #
 # Examples:
@@ -125,9 +148,11 @@ nodes=
 gpus=4
 cpus=32
 rank_per_gpu=
+layout_given=
 while [[ $# -gt 0 ]]; do
     case $1 in
-        --rank-per-gpu) rank_per_gpu=1; shift;;
+        --rank-per-gpu) rank_per_gpu=1; layout_given='--rank-per-gpu'; shift;;
+        --rank-per-node) rank_per_gpu=; layout_given='--rank-per-node'; shift;;
         --nodes|--gpus-per-node|--cpus-per-rank)
             [[ $# -ge 2 ]] || fail "$1 needs a value"
             case $1 in
@@ -205,15 +230,18 @@ export PARSEC_CUPY_STAGE_TIMING="${PARSEC_CUPY_STAGE_TIMING:-1}"
 # and for a hybrid functional (PARSEC_MPI_EXCHANGE_TRANSPORT=host keeps it off).
 export MPICH_OFI_NIC_POLICY="${MPICH_OFI_NIC_POLICY:-GPU}"
 
-devices=0
-for ((device = 1; device < gpus; device++)); do devices+=,$device; done
-[[ -z $rank_per_gpu ]] || devices=0
-runner=("$python" -m parsec_python.acceleration.benchmarks.mpi_full_scf
-        --input "$input" --output-dir "$output" --devices "$devices" "$@")
+build_runner() {
+    devices=0
+    for ((device = 1; device < gpus; device++)); do devices+=,$device; done
+    [[ -z $rank_per_gpu ]] || devices=0
+    runner=("$python" -m parsec_python.acceleration.benchmarks.mpi_full_scf
+            --input "$input" --output-dir "$output" --devices "$devices" "$@")
+}
 
 if [[ -z ${SLURM_JOB_ID:-} ]]; then
     [[ -z $nodes || $nodes == 1 ]] || fail 'more than one node needs a Slurm allocation'
     [[ -z $rank_per_gpu ]] || fail '--rank-per-gpu needs a Slurm allocation'
+    build_runner "$@"
     exec "${runner[@]}"
 fi
 allocated=${SLURM_JOB_NUM_NODES:-${SLURM_NNODES:-$(squeue -h -j "$SLURM_JOB_ID" -o %D 2>/dev/null | head -n 1 || true)}}
@@ -223,6 +251,32 @@ if [[ -z $nodes ]]; then
 elif [[ $allocated =~ $number ]] && (( nodes > allocated )); then
     fail "$nodes nodes asked for, the allocation has $allocated"
 fi
+# The layout of several nodes where no flag named one: from the input (the header above says the rule). A failure of
+# the chooser leaves the layout of before, one rank per node, with its reason on the line it prints.
+layout=${PARSEC_LAUNCH_LAYOUT:-auto}
+case $layout in
+    auto|node|gpu) ;;
+    *) fail "PARSEC_LAUNCH_LAYOUT must be auto, node or gpu, not $layout";;
+esac
+if [[ -n $layout_given ]]; then
+    printf 'Launch layout: %s (%s)\n' \
+        "$([[ -n $rank_per_gpu ]] && echo 'one rank per GPU' || echo 'one rank per node')" "$layout_given given"
+elif (( nodes > 1 )); then
+    if [[ $layout == auto ]]; then
+        chosen=$("$python" -m parsec_python.acceleration.benchmarks.launch_layout \
+            --input "$input" --nodes "$nodes" --gpus-per-node "$gpus" "$@" 2> /dev/null || true)
+        reason=$(printf '%s\n' "$chosen" | sed -n 2p)
+        chosen=$(printf '%s\n' "$chosen" | sed -n 1p)
+        [[ $chosen == node || $chosen == gpu ]] || { chosen=node; reason='the layout could not be chosen: one rank per node'; }
+    else
+        chosen=$layout
+        reason="PARSEC_LAUNCH_LAYOUT=$layout"
+    fi
+    [[ $chosen == gpu ]] && rank_per_gpu=1 || rank_per_gpu=
+    printf 'Launch layout: %s on %s nodes -- %s\n' \
+        "$([[ $chosen == gpu ]] && echo 'one rank per GPU' || echo 'one rank per node')" "$nodes" "$reason"
+fi
+build_runner "$@"
 if [[ -n $rank_per_gpu ]]; then
     # Every rank sees the GPU of its place on the node; the node-level allocation keeps CUDA IPC between them.
     exec srun -N "$nodes" -n "$((nodes * gpus))" --ntasks-per-node="$gpus" -c "$cpus" --cpu-bind=cores \

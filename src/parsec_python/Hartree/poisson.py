@@ -307,6 +307,85 @@ def cg_stopping_threshold(
     return settings.relative_tolerance * float(initial_norm) + settings.absolute_tolerance
 
 
+#: ``PARSEC_HARTREE_CG_LIMIT``: ``grid`` (the default since 2026-12-07) lets the Poisson CG of a cluster take as many
+#: matrix-vector products as the classical bound of its grid (:func:`cg_iteration_bound`) where that lies above the
+#: default limit of :class:`~parsec_python.models.HartreeSettings` (1600); ``fixed`` keeps 1600 on every grid, the
+#: limit before.  A limit given explicitly (``max_iterations`` other than the default, as the 2400 of PARSEC 1.5 that
+#: ``Hartree_CG_Tolerance`` brings) is kept either way.
+HARTREE_CG_LIMIT_ENV = "PARSEC_HARTREE_CG_LIMIT"
+_HARTREE_CG_LIMIT_VALUES = ("grid", "fixed")
+
+
+def hartree_cg_limit_setting() -> str:
+    """``PARSEC_HARTREE_CG_LIMIT``: ``grid`` (the default) or ``fixed``; another value is refused."""
+
+    import os
+
+    text = os.environ.get(HARTREE_CG_LIMIT_ENV, "grid").strip().lower() or "grid"
+    if text not in _HARTREE_CG_LIMIT_VALUES:
+        raise ValueError(f"{HARTREE_CG_LIMIT_ENV}={text!r}: one of " + ", ".join(_HARTREE_CG_LIMIT_VALUES))
+    return text
+
+
+def stencil_spectral_radius(expansion_order: int) -> float:
+    """The largest eigenvalue, in units of ``1/h^2``, of the centred second difference of ``expansion_order``
+    (:func:`parsec_python.Laplacian.finite_difference.second_derivative_coefficients`): the largest value of its
+    symbol ``-(c_0 + 2 sum_j c_j cos(j theta))`` on ``[0, pi]`` (``pi^2`` in the limit of high order, 7.0729 at
+    order 12)."""
+
+    from ..Laplacian.finite_difference import second_derivative_coefficients
+
+    coefficients = second_derivative_coefficients(int(expansion_order))
+    half = coefficients.size // 2
+    theta = np.linspace(0.0, np.pi, 4097)
+    shells = np.arange(1, half + 1, dtype=np.float64)
+    symbol = -(coefficients[half] + 2.0 * np.cos(np.outer(theta, shells)) @ coefficients[half + 1 :])
+    return float(symbol.max())
+
+
+def cg_iteration_bound(active_points: int, expansion_order: int, relative_tolerance: float) -> int:
+    """Matrix-vector products within which unpreconditioned CG meets ``relative_tolerance`` (of the initial
+    residual) for the negative finite-difference Laplacian of any Dirichlet domain of ``active_points`` points.
+
+    The classical bound (exact arithmetic, any right-hand side and start): with the condition number ``kappa``,
+    ``||e_k||_A <= 2 ((sqrt(kappa) - 1)/(sqrt(kappa) + 1))^k ||e_0||_A <= 2 exp(-2k/sqrt(kappa)) ||e_0||_A`` and
+    ``||r_k|| / ||r_0|| <= sqrt(kappa) ||e_k||_A / ||e_0||_A``, so ``k = sqrt(kappa)/2 ln(2 sqrt(kappa)/rtol)``
+    iterations suffice.  The largest eigenvalue is at most three times :func:`stencil_spectral_radius` over
+    ``h^2`` (a sum over the three axes; a subdomain lies within the spectrum of the whole box), the smallest that
+    of a Dirichlet domain of the same volume no lower than the ball's (Faber-Krahn): ``(2 pi/D)^2/h^2`` with ``D``
+    the diameter of that ball in grid points, here taken two points wider for the layer of boundary values.  One
+    product more is the initial residual.  The products the solves of an SCF take lie well below it (about two per
+    point of the diameter from a zero start at 1e-7); a solve that reaches it does not converge.
+    """
+
+    points = int(active_points)
+    if points < 1:
+        raise ValueError("a CG bound needs at least one active point")
+    tolerance = float(relative_tolerance)
+    if not (np.isfinite(tolerance) and 0.0 < tolerance < 1.0):
+        raise ValueError("the relative tolerance of a CG bound lies between 0 and 1")
+    diameter = (6.0 * points / np.pi) ** (1.0 / 3.0) + 2.0
+    root_kappa = np.sqrt(3.0 * stencil_spectral_radius(expansion_order)) * diameter / (2.0 * np.pi)
+    return int(np.ceil(0.5 * root_kappa * np.log(2.0 * root_kappa / tolerance))) + 1
+
+
+def grid_hartree_settings(settings: HartreeSettings, grid) -> HartreeSettings:
+    """``settings`` of the Poisson CG of the cluster ``grid``: ``max_iterations`` raised to
+    :func:`cg_iteration_bound` where that is larger, the limit is the default one and ``PARSEC_HARTREE_CG_LIMIT`` is
+    ``grid``; else ``settings`` itself (the same object)."""
+
+    if hartree_cg_limit_setting() == "fixed":
+        return settings
+    if int(settings.max_iterations) != HartreeSettings.max_iterations:
+        return settings
+    bound = cg_iteration_bound(grid.size, grid.settings.expansion_order, settings.relative_tolerance)
+    if bound <= int(settings.max_iterations):
+        return settings
+    from dataclasses import replace
+
+    return replace(settings, max_iterations=bound)
+
+
 #: The updated residual below which, as a multiple of the tolerance, the solver keeps its best iterate.
 _BEST_ITERATE_WINDOW = 1.0e3
 #: The multiple of ``eps ||A||_inf ||x||`` within which the true residual of that iterate counts as converged.
@@ -331,8 +410,12 @@ def _conjugate_gradient(
     :func:`cg_stopping_threshold`).  A solve that ends without reaching it (a
     breakdown or the budget) returns its best iterate near the tolerance where
     that is better, and counts as converged where its true residual lies
-    within ``8 eps ||A||_inf ||x||`` (a tolerance below the round-off floor);
-    every solve that reaches the tolerance is unchanged.
+    within ``8 eps ||A||_inf ||x||``, the round-off floor of one matrix-vector
+    product: the iterate near the tolerance where one was kept, and otherwise
+    the last one (a tolerance far below the attainable accuracy never enters
+    the window of the kept iterates, which is the case of a warm start on a
+    very large grid).  Every solve that reaches the tolerance is unchanged,
+    and one whose residual is far from the floor is still not converged.
 
     The return tuple is ``(solution, converged, iterations, matvecs,
     final_residual_norm, initial_residual_norm)``.
@@ -397,6 +480,17 @@ def _conjugate_gradient(
     # which can accumulate floating-point drift in a long CG solve.
     residual_norm = float(np.linalg.norm(rhs - operator @ solution))
     matrix_vector_products += 1
+    operator_norm = None
+    if not converged and best is None:
+        # A solve whose tolerance lies far below the attainable accuracy never enters the window above, so no
+        # best iterate was kept: the last one is then judged against the round-off floor directly, as the device
+        # CG does (acceleration/Hartree/cupy_prepared.py).  Before 2026-12-07 such a solve was reported as not
+        # converged on both, and for a cluster the caller raised; a solve whose residual is far from the floor
+        # still is.
+        operator_norm = float(abs(operator).sum(axis=1).max()) if operator.shape[0] else 0.0
+        floor = _ROUND_OFF_FLOOR_FACTOR * np.finfo(np.float64).eps * operator_norm * float(np.linalg.norm(solution))
+        if residual_norm <= max(tolerance, floor):
+            converged = True
     if not converged and best is not None:
         # A solve that ended without reaching the tolerance (a breakdown, or the budget) where the tolerance lies
         # below the attainable accuracy of floating point: a warm start whose residual is already near it (the
@@ -406,7 +500,8 @@ def _conjugate_gradient(
         # every solve that reached the tolerance is as before.
         best_residual = float(np.linalg.norm(rhs - operator @ best))
         matrix_vector_products += 1
-        operator_norm = float(abs(operator).sum(axis=1).max()) if operator.shape[0] else 0.0
+        if operator_norm is None:
+            operator_norm = float(abs(operator).sum(axis=1).max()) if operator.shape[0] else 0.0
         floor = _ROUND_OFF_FLOOR_FACTOR * np.finfo(np.float64).eps * operator_norm * float(np.linalg.norm(best))
         if best_residual <= max(tolerance, floor):
             solution, residual_norm, converged = best, best_residual, True

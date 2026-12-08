@@ -533,19 +533,124 @@ def _merged_faces(faces) -> tuple[np.ndarray, np.ndarray]:
     return distinct, merged
 
 
-def _separable(data, mx, my, mz):
+class SolveScratch:
+    """Work buffers that repeated solves of one plan reuse instead of allocating.
+
+    One solve of a block of ``nb`` densities (:func:`_solve_held_box`)
+    takes and gives back about ten arrays, two of them as large as the
+    block on the box.  Where a memory pool is in place those allocations
+    cost little; a process whose eigensolver switched the CuPy pool off
+    for a large problem
+    (:func:`~parsec_python.acceleration.Eigensolvers.symmetry.CuPySymmetrySCFEigensolver._configure_large_problem_allocator`)
+    pays a ``cudaMalloc`` and a synchronizing ``cudaFree`` for every one of
+    them -- which the exact exchange of a hybrid does for each of the
+    53,516 class solves of one build of its operator for the largest
+    cluster measured (3,091 atoms, 16 A100): 5,573 s instead of 654 s.
+
+    A scratch keeps one flat buffer per *role* and hands out the leading
+    part of it, grown when a larger shape is asked for.  Every buffer
+    begins at the base pointer of an allocation of its own, so each matrix
+    product is the same (cu)BLAS call on the same shapes with the same
+    alignment as without a scratch and the values are bit-identical
+    (``Hartree/tests/test_kronecker.py``, ``acceleration/tests/test_exchange_device.py``).
+    Which role each array of a solve takes is fixed by
+    :func:`_solve_held_box`, which never writes a product into a buffer it
+    is still reading; a role is allocated when a path first asks for it,
+    so a solve holds buffers for its own path only.
+
+    A scratch belongs to one device and one stream: the exact exchange
+    keeps one per device for a build and drops it afterwards
+    (:meth:`~parsec_python.acceleration.Hamiltonian.exchange_device.DevicePairSolvers.scratch`).
+    """
+
+    def __init__(self, xp, dtype=None) -> None:
+        self.xp = xp
+        self.dtype = xp.float64 if dtype is None else dtype
+        self._buffers: dict = {}
+        #: allocations made since the scratch was built (one per role and one per growth)
+        self.allocations = 0
+
+    def take(self, role: str, shape):
+        """A C-contiguous array of ``shape`` at the start of the buffer of ``role``."""
+
+        size = 1
+        for extent in shape:
+            size *= int(extent)
+        buffer = self._buffers.get(role)
+        if buffer is None or buffer.size < size:
+            # The old buffer is dropped before the larger one is taken, so
+            # that a growth never holds both.
+            buffer = None
+            self._buffers.pop(role, None)
+            buffer = self.xp.empty(size, dtype=self.dtype)
+            self._buffers[role] = buffer
+            self.allocations += 1
+        return buffer[:size].reshape(shape)
+
+    @property
+    def nbytes(self) -> int:
+        """Bytes held by the buffers."""
+
+        return int(sum(int(buffer.nbytes) for buffer in self._buffers.values()))
+
+    @property
+    def sizes(self) -> tuple:
+        """``(role, bytes)`` of every buffer, largest first."""
+
+        return tuple(
+            sorted(
+                ((role, int(buffer.nbytes)) for role, buffer in self._buffers.items()),
+                key=lambda item: -item[1],
+            )
+        )
+
+    @property
+    def roles(self) -> tuple:
+        """The roles that have a buffer, largest first."""
+
+        return tuple(role for role, _bytes in self.sizes)
+
+    def release(self) -> None:
+        """Drop every buffer (its memory goes back where it came from)."""
+
+        self._buffers.clear()
+
+
+def _separable(data, mx, my, mz, scratch=None, roles=None):
     """``(M_x (x) M_y (x) M_z) data`` for ``data`` of shape ``(nb, px, py, pz)``.
 
     ``M_d`` has shape ``(r_d, p_d)``; the result has shape
     ``(nb, r_x, r_y, r_z)``.  Three (batched) matrix products, z first.
     Only ``@`` and ``reshape`` are used, so NumPy and CuPy arrays both work.
+
+    With a ``scratch`` (:class:`SolveScratch`) the three products are
+    written into its buffers ``roles`` (one role per product) instead of
+    new arrays, which is the same call of the same library on the same
+    shapes.  The caller chooses the roles so that no product overwrites
+    what it reads: consecutive roles differ, and ``roles[0]`` is not the
+    role that holds ``data``.
     """
 
     nb, px, py, pz = data.shape
     rz, ry, rx = mz.shape[0], my.shape[0], mx.shape[0]
-    work = data.reshape(nb * px * py, pz) @ mz.T
-    work = my @ work.reshape(nb * px, py, rz)
-    work = mx @ work.reshape(nb, px, ry * rz)
+    if scratch is None:
+        work = data.reshape(nb * px * py, pz) @ mz.T
+        work = my @ work.reshape(nb * px, py, rz)
+        work = mx @ work.reshape(nb, px, ry * rz)
+        return work.reshape(nb, rx, ry, rz)
+    first, second, third = roles
+    if first == second or second == third:
+        raise ValueError("a transform may not write a product into the buffer it reads")
+    xp = scratch.xp
+    work = xp.matmul(
+        data.reshape(nb * px * py, pz), mz.T, out=scratch.take(first, (nb * px * py, rz))
+    )
+    work = xp.matmul(
+        my, work.reshape(nb * px, py, rz), out=scratch.take(second, (nb * px, ry, rz))
+    )
+    work = xp.matmul(
+        mx, work.reshape(nb, px, ry * rz), out=scratch.take(third, (nb, rx, ry * rz))
+    )
     return work.reshape(nb, rx, ry, rz)
 
 
@@ -641,29 +746,36 @@ class SolvePlan:
         return total
 
 
-def solve_block(plan: SolvePlan, densities, xp=np):
+def solve_block(plan: SolvePlan, densities, xp=np, *, scratch=None, out_role: str = "potentials"):
     """Potentials (Ry) of densities ``(n_active, nb)`` as an array ``(nb, n_active)``.
 
     ``xp`` is the array module of the plan (``numpy`` or ``cupy``).  The steps:
     scatter to the box, scaled moments, boundary correction of each face,
     forward transform, spectral factor, inverse transform (Coulomb, erfc)
     and the Gaussian smoothing with the exterior tails (erf, erfc) of the
-    split screening, gather.
+    split screening, gather.  ``scratch`` and ``out_role``:
+    :func:`_solve_held_box`.
     """
 
     nb = int(densities.shape[1])
     nx, ny, nz = plan.box_shape
     box_size = nx * ny * nz
-    box = xp.zeros((nb, box_size), dtype=xp.float64)
+    if scratch is None:
+        box = xp.zeros((nb, box_size), dtype=xp.float64)
+    else:
+        box = scratch.take("box", (nb, box_size))
+        box.fill(0.0)
     box[:, plan.box_index] = densities.T
     # The solve holds the only reference to the scattered box, so that it is
     # freed after the forward transform (the peak of the work arrays).
     holder = [box.reshape(nb, nx, ny, nz)]
     del box
-    return _solve_held_box(plan, holder, xp, prescaled=False)
+    return _solve_held_box(plan, holder, xp, prescaled=False, scratch=scratch, out_role=out_role)
 
 
-def solve_box(plan: SolvePlan, box, xp=np, *, prescaled: bool = False):
+def solve_box(
+    plan: SolvePlan, box, xp=np, *, prescaled: bool = False, scratch=None, out_role: str = "potentials"
+):
     """Potentials (Ry) of box densities ``(nb, nx, ny, nz)`` as ``(nb, n_active)``: :func:`solve_block` after its scatter.
 
     With ``prescaled`` the box holds ``8 pi`` times the densities and becomes
@@ -671,20 +783,68 @@ def solve_box(plan: SolvePlan, box, xp=np, *, prescaled: bool = False):
     that forms its densities on the box itself (the parity classes of
     :mod:`parsec_python.acceleration.Hamiltonian.exchange_device`) saves the
     scatter and a copy so.  The spectral screening takes unscaled densities.
+    ``scratch`` and ``out_role``: :func:`_solve_held_box`.
     """
 
-    return _solve_held_box(plan, [box], xp, prescaled=prescaled)
+    return _solve_held_box(plan, [box], xp, prescaled=prescaled, scratch=scratch, out_role=out_role)
 
 
-def _solve_held_box(plan: SolvePlan, holder: list, xp, *, prescaled: bool):
-    """:func:`solve_box` of the box in ``holder`` (taken out: the solve drops it after the forward transform)."""
+def _solve_held_box(
+    plan: SolvePlan, holder: list, xp, *, prescaled: bool, scratch=None, out_role: str = "potentials"
+):
+    """:func:`solve_box` of the box in ``holder`` (taken out: the solve drops it after the forward transform).
+
+    With a ``scratch`` (:class:`SolveScratch`) every work array of the
+    solve comes from a buffer of that scratch and the potentials from its
+    buffer ``out_role``, so that a sequence of solves of the same plan and
+    the same batch allocates nothing after the first.  The values are
+    those of the plain path, bit for bit.  A caller that holds the
+    potentials of two solves at once (the parity classes of a pair
+    density) gives them different ``out_role``; the returned array belongs
+    to the scratch and lives until that role is taken again.
+    """
 
     box = holder.pop()
     nb = int(box.shape[0])
     nx, ny, nz = plan.box_shape
     box_size = nx * ny * nz
-    cartesian = _separable(box, *plan.monomials_t)
-    moments = cartesian.reshape(nb, -1) @ plan.moment_map
+
+    def transform(data, matrices, roles):
+        """:func:`_separable` into the scratch buffers ``roles`` (into new arrays without a scratch)."""
+
+        return _separable(data, *matrices, scratch=scratch, roles=None if scratch is None else roles)
+
+    def product(left, right, role):
+        """``left @ right`` (two-dimensional) into the scratch buffer of ``role``."""
+
+        if scratch is None:
+            return left @ right
+        return xp.matmul(
+            left, right, out=scratch.take(role, (int(left.shape[0]), int(right.shape[1])))
+        )
+
+    def gather(values, index, role):
+        """``values[:, index]`` into the scratch buffer of ``role``."""
+
+        if scratch is None:
+            return values[:, index]
+        return xp.take(
+            values, index, axis=1,
+            out=scratch.take(role, (int(values.shape[0]), int(index.size))),
+        )
+
+    def corrected(target, rows, matrix):
+        """``target[:, rows] += moments @ matrix`` (through the scratch where there is one)."""
+
+        if scratch is None:
+            target[:, rows] += moments @ matrix
+            return
+        patch = gather(target, rows, "face")
+        patch += product(moments, matrix, "patch")
+        target[:, rows] = patch
+
+    cartesian = transform(box, plan.monomials_t, ("work0", "work1", "work0"))
+    moments = product(cartesian.reshape(nb, -1), plan.moment_map, "moments")
     if prescaled:
         if plan.density_factor is not None:
             raise ValueError("the spectral screening solves unscaled densities")
@@ -692,40 +852,69 @@ def _solve_held_box(plan: SolvePlan, holder: list, xp, *, prescaled: bool):
 
     qx, qy, qz = plan.eigenvectors
     qxt, qyt, qzt = plan.eigenvectors_t
+    # Where the spectral coefficients are read twice (the split screening
+    # solves the Coulomb kernel and the smoothed one from them) they keep a
+    # buffer of their own; otherwise they take the rotation's.
+    split = not (plan.kernel == "coulomb" or plan.screening == "spectral")
+    spectral_role = "spectral" if split else "work0"
     if plan.density_factor is None:
-        right_hand_side = (
-            box.reshape(nb, box_size) if prescaled else (8.0 * math.pi) * box.reshape(nb, box_size)
-        )
+        if prescaled or scratch is None:
+            right_hand_side = (
+                box.reshape(nb, box_size) if prescaled else (8.0 * math.pi) * box.reshape(nb, box_size)
+            )
+        else:
+            right_hand_side = xp.multiply(
+                box.reshape(nb, box_size), 8.0 * math.pi,
+                out=scratch.take("right_hand_side", (nb, box_size)),
+            )
         for rows, matrix in plan.faces:
-            right_hand_side[:, rows] += moments @ matrix
-        spectral = _separable(right_hand_side.reshape(nb, nx, ny, nz), qxt, qyt, qzt)
+            corrected(right_hand_side, rows, matrix)
+        spectral = transform(
+            right_hand_side.reshape(nb, nx, ny, nz), (qxt, qyt, qzt), ("work0", "work1", spectral_role)
+        )
         spectral *= plan.inverse_eigenvalues
     else:
-        correction = xp.zeros((nb, box_size), dtype=xp.float64)
+        if scratch is None:
+            correction = xp.zeros((nb, box_size), dtype=xp.float64)
+        else:
+            correction = scratch.take("correction", (nb, box_size))
+            correction.fill(0.0)
         for rows, matrix in plan.faces:
-            correction[:, rows] += moments @ matrix
-        spectral = _separable(box, qxt, qyt, qzt)
+            corrected(correction, rows, matrix)
+        spectral = transform(box, (qxt, qyt, qzt), ("work0", "work1", spectral_role))
         spectral *= plan.density_factor
-        boundary = _separable(correction.reshape(nb, nx, ny, nz), qxt, qyt, qzt)
+        boundary = transform(
+            correction.reshape(nb, nx, ny, nz), (qxt, qyt, qzt), ("work1", "work2", "work1")
+        )
         boundary *= plan.boundary_factor
         spectral += boundary
         del boundary, correction
     del box
 
-    if plan.kernel == "coulomb" or plan.screening == "spectral":
-        return _separable(spectral, qx, qy, qz).reshape(nb, box_size)[:, plan.box_index]
+    if not split:
+        return gather(
+            transform(spectral, (qx, qy, qz), ("work1", "work0", "work1")).reshape(nb, box_size),
+            plan.box_index,
+            out_role,
+        )
 
     # Split screening: v_erf = G_B v_B + sum_lm q_lm T_lm.
-    reduced = _separable(spectral, *plan.gaussian_contract)
-    smooth = _separable(reduced, *plan.gaussian_expand).reshape(nb, box_size)
-    long_range = smooth[:, plan.box_index]
+    reduced = transform(spectral, plan.gaussian_contract, ("work0", "work1", "work0"))
+    smooth = transform(reduced, plan.gaussian_expand, ("work1", "work0", "work1")).reshape(nb, box_size)
+    long_range = gather(
+        smooth, plan.box_index, out_role if plan.coulomb_weight == 0.0 else "long_range"
+    )
     del smooth
-    long_range += moments @ plan.exterior_tail
+    long_range += product(moments, plan.exterior_tail, "tail")
     if plan.coulomb_weight == 0.0:
         if plan.long_range_weight != 1.0:
             long_range *= plan.long_range_weight
         return long_range
-    coulomb = _separable(spectral, qx, qy, qz).reshape(nb, box_size)[:, plan.box_index]
+    coulomb = gather(
+        transform(spectral, (qx, qy, qz), ("work0", "work1", "work0")).reshape(nb, box_size),
+        plan.box_index,
+        out_role,
+    )
     if plan.coulomb_weight != 1.0:
         coulomb *= plan.coulomb_weight
     if plan.long_range_weight == -1.0:
@@ -1708,6 +1897,7 @@ __all__ = [
     "KroneckerPoisson",
     "ParityLayout",
     "SolvePlan",
+    "SolveScratch",
     "dirichlet_second_derivative_matrix",
     "harmonic_index",
     "parity_character",

@@ -113,6 +113,29 @@ def _make_solver(context):
     return solver, builder
 
 
+class AtomicGateCommandTests(unittest.TestCase):
+    """The gate of the pseudo-atomic starts is a command of the context, so that every rank reaches its one
+    collective: posted inside the root's own solve it hung, because the workers wait for a command."""
+
+    def test_the_command_gates_with_the_context_communicator(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from parsec_python.acceleration.experimental.mpi_scf import MPISectorContext
+
+        calls = []
+
+        def gate(solver, counts, comm=None):
+            calls.append((solver, list(counts), comm))
+
+        comm = object()
+        context = SimpleNamespace(comm=comm, rank=1, root=0, exchange_service=None, hubbard_service=None)
+        solver = object()
+        with patch("parsec_python.acceleration.Eigensolvers.atomic_start.gate_sector_starts", gate):
+            MPISectorContext._apply(context, solver, "atomic_gate", {"counts": [10, 12]}, None)
+        self.assertEqual(calls, [(solver, [10, 12], comm)])
+
+
 class MPISCFTests(unittest.TestCase):
     def run_protocol(self, size, root_action):
         world = _World(size)

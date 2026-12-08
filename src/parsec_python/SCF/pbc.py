@@ -1113,6 +1113,22 @@ def zero_average_local_potential(
     return np.asarray(potential, dtype=np.float64) - average, energy
 
 
+def _geometry_projectors(problem: SinglePointInput, grid, atoms, pseudopotentials) -> tuple:
+    """``(nonlocal_operator, seconds)``: the projectors with their images, the one term of
+    :func:`_geometry_terms` that every MPI rank of a cell builds (the fields are the root's)."""
+
+    stage_start = time.perf_counter()
+    operator = build_nonlocal_projectors(
+        grid,
+        atoms,
+        pseudopotentials,
+        problem.pseudopotentials,
+        problem.periodic_cell.lattice_vectors,
+        periodic_dimensions=problem.periodic_cell.dimensions,
+    )
+    return operator, time.perf_counter() - stage_start
+
+
 def _geometry_terms(
     problem: SinglePointInput,
     grid,
@@ -1121,6 +1137,7 @@ def _geometry_terms(
     electron_count: float,
     *,
     negative_laplacian=None,
+    projectors=None,
 ) -> dict:
     """Everything of a periodic system that depends on the atom positions, for atoms inside the cell.
 
@@ -1129,6 +1146,11 @@ def _geometry_terms(
     (``periodic_cell.dimensions == 2``, Andrew Grieder's slab_boundary) has the Gaussian-compensated local potential
     of :mod:`parsec_python.V_ion.slab` (which needs ``negative_laplacian``), images along its in-plane vectors only and
     the 2-D Ewald energy.
+
+    ``projectors`` is ``(operator, seconds)`` of :func:`_geometry_projectors` where the caller has built them
+    already (``prepare_periodic_single_point`` with ``fields_beside``, which builds them on the calling thread
+    while the fields are built on another): the stage is then not run again and every other term is the value of
+    the same function of the same arguments as without it.
     """
 
     lattice_vectors = problem.periodic_cell.lattice_vectors
@@ -1149,11 +1171,10 @@ def _geometry_terms(
             grid, atoms, pseudopotentials, problem.pseudopotentials, lattice_vectors
         )
     local_ionic_seconds = time.perf_counter() - stage_start
-    stage_start = time.perf_counter()
-    nonlocal_operator = build_nonlocal_projectors(
-        grid, atoms, pseudopotentials, problem.pseudopotentials, lattice_vectors, periodic_dimensions=dimensions
-    )
-    nonlocal_ionic_seconds = time.perf_counter() - stage_start
+    if projectors is None:
+        nonlocal_operator, nonlocal_ionic_seconds = _geometry_projectors(problem, grid, atoms, pseudopotentials)
+    else:
+        nonlocal_operator, nonlocal_ionic_seconds = projectors
 
     # Initial valence density and nonlinear core-correction density.  SAD
     # remains the PARSEC-compatible default. A file/ML provider is not implemented yet
@@ -1290,6 +1311,8 @@ def prepare_periodic_single_point(
     problem: SinglePointInput,
     *,
     negative_laplacian_builder=None,
+    grid_ready: Callable | None = None,
+    fields_beside: Callable | None = None,
 ) -> PeriodicPreparedSinglePointSystem:
     """Build every static periodic component, but do not enter the SCF loop.
 
@@ -1314,7 +1337,17 @@ def prepare_periodic_single_point(
     refused here: these routines build no LDA+U projectors (the parser gives every input with LDA+U the
     Fortran-derived ones).
     ``negative_laplacian_builder(grid)`` replaces :func:`~..Laplacian.build_negative_laplacian` (the accelerated
-    driver's deferred descriptor of the same matrix).
+    driver's deferred descriptor of the same matrix).  ``grid_ready(grid)``, where given, is called with the grid as
+    soon as it is built, before anything else reads it (the accelerated driver starts its symmetry detection there,
+    beside the stages that follow); it must not change the grid.  The Fortran-derived routines do not call it.
+
+    ``fields_beside(build)``, where given, receives a function of no arguments that builds everything but the
+    projectors -- the local ionic potential, the starting and core densities, the Ewald ion-ion energy and the
+    alpha-Z term, which only the SCF loop of this process reads -- and must return an object whose ``result()``
+    gives what it returned; this preparation then builds the kinetic operator and the projectors while that runs
+    and joins it afterwards (the accelerated driver hands it a thread, ``PARSEC_OVERLAP_PERIODIC_FIELDS``).  Every
+    term is the value of the same function of the same arguments either way, and the stage seconds are those of
+    whichever thread measured them.  The Fortran-derived routines, wires and slabs ignore it.
     """
     if problem.periodic_cell is None:
         raise ValueError("prepare_periodic_single_point requires problem.periodic_cell")
@@ -1358,6 +1391,8 @@ def prepare_periodic_single_point(
     stage_start = time.perf_counter()
     grid = build_periodic_grid(problem.periodic_cell, problem.grid)
     grid_seconds = time.perf_counter() - stage_start
+    if grid_ready is not None:
+        grid_ready(grid)
     # PARSEC_LOCAL_FILTER on / all: the local potential tables (and under all the projectors) Fourier-filtered to
     # this grid (Pseudopotential/local_filter.py)
     pseudopotentials = apply_local_filters(pseudopotentials, problem.pseudopotentials, grid)
@@ -1382,6 +1417,17 @@ def prepare_periodic_single_point(
     else:
         builder_atoms = atoms_for_cell_builders(lattice_vectors, atoms)
 
+    # The fields of the SCF loop on another thread, where the caller gave one (``fields_beside``): started before
+    # the kinetic operator and the projectors of this thread and joined after them.  A slab's local potential needs
+    # the kinetic operator, so it keeps the stages in line.
+    beside = None
+    if fields_beside is not None and dimensions != 2:
+        beside = fields_beside(
+            lambda: _geometry_terms(
+                problem, grid, builder_atoms, pseudopotentials, electron_count,
+                negative_laplacian=None, projectors=(None, 0.0),
+            )
+        )
     stage_start = time.perf_counter()
     negative_laplacian = (
         build_negative_laplacian if negative_laplacian_builder is None else negative_laplacian_builder
@@ -1394,9 +1440,16 @@ def prepare_periodic_single_point(
 
     # 3. The terms that depend on the positions: local and Kleinman--Bylander nonlocal ionic terms, the starting and
     # core densities, the ion--ion energy.
-    terms = _geometry_terms(
-        problem, grid, builder_atoms, pseudopotentials, electron_count, negative_laplacian=negative_laplacian
-    )
+    if beside is None:
+        terms = _geometry_terms(
+            problem, grid, builder_atoms, pseudopotentials, electron_count, negative_laplacian=negative_laplacian
+        )
+    else:
+        # the projectors here, the fields on the thread; the terms are those of one call with both
+        projectors = _geometry_projectors(problem, grid, builder_atoms, pseudopotentials)
+        terms = beside.result()
+        terms["fields"]["nonlocal_operator"] = projectors[0]
+        terms["seconds"]["nonlocal_ionic_seconds"] = projectors[1]
     atomic_reference_correction = float(
         sum(
             problem.pseudopotentials[atom.symbol].atomic_energy_correction

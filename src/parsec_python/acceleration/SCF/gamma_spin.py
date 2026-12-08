@@ -74,6 +74,12 @@ Gamma-point loop of the host on the default routines.  The full-SCF runner
 takes the forces and relaxations of spin-polarized runs on several ranks under ``auto`` where they keep their
 sectors (clusters and these cells alike), and refuses the others (molecular dynamics among them), and every one
 under ``off``, as before.  Units Ry, bohr.
+
+A spin-polarized run that the ranks of the full-SCF runner prepare without a point group (``PARSEC_SPIN_IDENTITY_SECTOR``,
+:func:`spin_identity_sector_setting`, since 2026-12-07): its single point under ``--symmetry off`` or
+``PARSEC_PERIODIC_SYMMETRY=off``, and every run whose detection finds no group of more than one operation, take both
+channels as one sector of the identity whose basis the ranks share, the layout its forces and moves without a group
+have taken since 2026-11-21; before, and under ``off``, the runner refused them.
 """
 
 from __future__ import annotations
@@ -81,12 +87,41 @@ from __future__ import annotations
 import os
 
 __all__ = [
+    "SPIN_IDENTITY_SECTOR_ENV",
     "gamma_spin_sector_refusal",
     "gamma_spin_sector_setting",
     "gamma_spin_on_sector_route",
     "mpi_gamma_spin_setting",
+    "spin_identity_sector_setting",
     "spin_sector_forces_setting",
 ]
+
+SPIN_IDENTITY_SECTOR_ENV = "PARSEC_SPIN_IDENTITY_SECTOR"
+
+
+def spin_identity_sector_setting() -> str:
+    """``PARSEC_SPIN_IDENTITY_SECTOR``: ``auto`` (the default since 2026-12-07) or ``off`` (also ``0``, ``false``,
+    ``no``).
+
+    ``auto``: a collinear spin-polarized run (cluster or cell, a native or libxc LDA or GGA) that the ranks of the
+    full-SCF runner prepare without a point group - its single point under ``--symmetry off`` or
+    ``PARSEC_PERIODIC_SYMMETRY=off``, and every run whose detection finds no group of more than one operation, such
+    as a defect cell or a cluster whose atoms were displaced - solves both channels as one sector of the identity
+    whose basis the ranks share (``driver.prepare_single_point`` with ``spin_identity_sector`` or
+    ``spin_identity_without_group``), the layout the forces and moves of such a run have taken since 2026-11-21
+    (``benchmarks/mpi_full_scf._spin_moves_without_group``).  The ranks must share one sector there: one rank, one
+    rank per GPU (``--rank-per-gpu``) or nested sharing, as for an unpolarized run without a group.  A hybrid and a
+    meta-GGA keep one device per basis in that layout and stay refused.  ``off``: those runs are refused on the ranks
+    as before (``driver.spin_cell_group_refusal``); one process (``main.py``, ``--serial-control``) is never
+    concerned.
+    """
+
+    value = os.environ.get(SPIN_IDENTITY_SECTOR_ENV, "auto").strip().lower() or "auto"
+    if value in {"0", "false", "no"}:
+        value = "off"
+    if value not in ("auto", "off"):
+        raise ValueError(f"{SPIN_IDENTITY_SECTOR_ENV} must be auto or off, not {value!r}")
+    return value
 
 
 def spin_sector_forces_setting() -> str:
@@ -337,8 +372,9 @@ def gamma_spin_on_sector_route(
         if getattr(getattr(translation, "routines", None), "fortran", False) or getattr(
             problem.grid, "fortran_routines", False
         ):
-            # The Fortran-derived routines (the default of the forces of a spin-polarized PBE cell, and of every
-            # Cubic_Spline input): their sector forces have not been validated for two spin channels.
+            # The Fortran-derived routines (the default of the forces of every Cubic_Spline input, and of a
+            # spin-polarized PBE cell under PARSEC_SPIN_PBE_CELL_ROUTINES=fortran): their sector forces have not been
+            # validated for two spin channels.
             return False
         from ..cli import periodic_sector_forces_refusal, periodic_sector_forces_setting
 

@@ -484,6 +484,33 @@ def outside_atom_routines_setting() -> str:
     return value
 
 
+#: The forces, relaxation and molecular dynamics of a collinear spin-polarized PBE bulk cell at the Gamma point.
+#: Andrew Grieder's spin loop of a cell evaluated ``pbe_spin`` of his branch, which took no periodic grid (it stopped),
+#: so the merge of his routines (2026-11-04) sent such a run to the Fortran-derived routines by itself, although the
+#: same merge gave this port's ``V_xc.pbe_spin`` the periodic grid (the wrapped derivatives of the cell) on which the
+#: single point of the same input runs on his routines.  Under ``PARSEC_SPIN_PBE_CELL_ROUTINES=neutral`` (the default
+#: since 2026-12-07) the forces choose nothing: the input keeps the routines of its single point (the same grid, local
+#: potential and energy), and its forces are those every other spin cell of these routines has (the local and
+#: core-correction terms of the total density and of the average of the two exchange-correlation potentials, the
+#: nonlocal terms of both channels; ``forcloc.f90``'s ``vxcav``), which the full-SCF runner solves on its ranks.
+#: ``fortran`` restores the former choice (the Fortran-derived routines, which the runner refuses for a spin cell).
+SPIN_PBE_CELL_ROUTINES_ENV = "PARSEC_SPIN_PBE_CELL_ROUTINES"
+
+
+def spin_pbe_cell_routines_setting() -> str:
+    """``PARSEC_SPIN_PBE_CELL_ROUTINES``: ``neutral`` (the default) or ``fortran`` (:data:`SPIN_PBE_CELL_ROUTINES_ENV`).
+
+    The parser reads it for every input, so that a wrong value stops before the SCF.
+    """
+
+    import os
+
+    value = os.environ.get(SPIN_PBE_CELL_ROUTINES_ENV, "neutral").strip().lower() or "neutral"
+    if value not in ("neutral", "fortran"):
+        raise ValueError(f"{SPIN_PBE_CELL_ROUTINES_ENV} must be neutral or fortran, got {value!r}")
+    return value
+
+
 @dataclass(frozen=True)
 class RoutineChoice:
     """The routines of one calculation.

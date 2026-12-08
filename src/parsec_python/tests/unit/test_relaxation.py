@@ -423,6 +423,16 @@ class _Reporter:
     def setup(self, system) -> None:
         """What the driver prints about the prepared system."""
 
+    def start_setup_reports(self) -> None:
+        """The report blocks the set-up stream's cut B builds on a thread beside the preparation
+        (``ParsecTextReporter.start_setup_reports``, PARSEC_OVERLAP_SETUP_REPORTS, since 2026-12-07).
+
+        A no-op here: this double records what the driver asked for, and those blocks are text.  Without it the
+        driver raised ``AttributeError`` before its first SCF step, so every test of this class failed with an
+        exit code of 1 and an empty ``scf_calls`` -- which reads like a broken relaxation and is a double that had
+        not kept up with the reporter it stands in for.
+        """
+
     def iteration(self, iteration) -> None:
         self.iterations.append(iteration)
 

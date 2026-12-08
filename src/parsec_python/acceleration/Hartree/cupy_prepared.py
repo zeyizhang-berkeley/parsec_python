@@ -21,6 +21,24 @@ import scipy.sparse as sp
 from ..backends.cupy_capture import capture_graph, collector_paused
 from ..backends.cupy_stencil_major import StencilMajorHostMetadata
 from .native_poisson import NativePoissonSolver
+from parsec_python.Hartree.poisson import _BEST_ITERATE_WINDOW, _ROUND_OFF_FLOOR_FACTOR
+
+#: ``PARSEC_HARTREE_CG_FLOOR``: ``auto`` (the default since 2026-12-07) lets a device CG that stalled above its
+#: tolerance end with its best iterate where the residual of that iterate lies at the attainable accuracy of
+#: floating point, exactly as the host solver does (``Hartree/poisson._conjugate_gradient``, whose constants this
+#: module shares); ``off`` is the behaviour before, where such a solve is reported as not converged and the caller
+#: raises.  A solve that reaches its tolerance is untouched either way.
+HARTREE_CG_FLOOR_ENV = "PARSEC_HARTREE_CG_FLOOR"
+_FLOOR_VALUES = ("auto", "off")
+
+
+def hartree_cg_floor_setting() -> str:
+    """``PARSEC_HARTREE_CG_FLOOR``: ``auto`` (the default) or ``off``; another value is refused."""
+
+    text = os.environ.get(HARTREE_CG_FLOOR_ENV, "auto").strip().lower() or "auto"
+    if text not in _FLOOR_VALUES:
+        raise ValueError(f"{HARTREE_CG_FLOOR_ENV}={text!r}: one of " + ", ".join(_FLOOR_VALUES))
+    return text
 
 
 def packed_stencil(metadata):
@@ -130,7 +148,8 @@ Not thread-safe: create a distinct instance for concurrent Poisson solves.
                 self.state = cp.zeros(9, cp.float64)
                 module = cp.RawModule(code=source, options=("-std=c++11", "--fmad=false"))
                 self.kernels = {name: module.get_function(name) for name in
-                                ("matvec", "residual", "initialize", "alpha", "update_xr", "beta", "update_p", "finish")}
+                                ("matvec", "residual", "initialize", "alpha", "update_xr", "beta", "update_p",
+                                 "finish", "row_abs_sum_max")}
                 self.stream.synchronize()
                 self.graph = None
                 # All kernels are compiled and all arrays allocated before
@@ -151,6 +170,12 @@ Not thread-safe: create a distinct instance for concurrent Poisson solves.
                             mode=cp.cuda.runtime.streamCaptureModeRelaxed)
         self.device_bytes = sum(v.nbytes for v in (self.neighbors, self.codes, self.palette,
                                 self.x, self.r, self.p, self.ap, self.b, self.partial, self.state))
+        # The best iterate of a solve that stalls, and the largest absolute row sum of the operator: both are
+        # formed only where a solve does not reach its tolerance (hartree_cg_floor_setting), so a converged solve
+        # allocates and computes nothing of them.
+        self.best = None
+        self._infinity_norm = None
+        self.floor_accepted_solves = 0
 
     @property
     def operator(self):
@@ -207,6 +232,13 @@ Not thread-safe: create a distinct instance for concurrent Poisson solves.
             self.last_host_polls += 1
             remaining = int(max_iterations) - 1
             initially_converged = state[4] == 1
+            # The best iterate near the tolerance, kept for a solve that ends without reaching it, as the host
+            # solver keeps it (``Hartree/poisson._conjugate_gradient``).  It is snapshotted at a host poll whose
+            # residual lies inside the window and improves on the snapshot by a factor of two, so a solve that
+            # converges normally copies at most once or twice and one that stalls keeps its best.
+            floor = hartree_cg_floor_setting() != "off"
+            best_norm = np.inf
+            window = _BEST_ITERATE_WINDOW * float(state[3])
             while state[4] == 0 and remaining > 0:
                 count = min(self.graph_iterations, remaining)
                 if self.graph is not None and count == self.graph_iterations:
@@ -216,18 +248,76 @@ Not thread-safe: create a distinct instance for concurrent Poisson solves.
                 remaining -= count
                 state = self.state.get(stream=self.stream)
                 self.last_host_polls += 1
+                if floor and state[4] == 0 and float(state[8]) < min(window, 0.5 * best_norm):
+                    if self.best is None:
+                        self.best = cp.empty(int(self.n), cp.float64)
+                    cp.copyto(self.best, self.x)
+                    best_norm = float(state[8])
             if not initially_converged:
                 self._matvec(self.x, 1)
                 self.kernels["residual"]((self.blocks,), (256,),
                     (self.n, self.b, self.ap, self.r, self.p, self.partial))
                 self.kernels["finish"]((1,), (256,), (self.partial, np.int32(self.blocks), self.state))
                 state = self.state.get(stream=self.stream)
+            # A solve that stalled above its tolerance: the better of the last and the best iterate counts as
+            # converged where its true residual lies within the round-off floor of this operator
+            # (``_ROUND_OFF_FLOOR_FACTOR eps |A|_inf ||x||``), which is the host solver's rule.  Nothing of a
+            # solve that reached its tolerance, broke down, or stayed far above the floor is touched.
+            accepted = False
+            if floor and not initially_converged and state[4] == 0:
+                if best_norm < np.inf:
+                    self._matvec(self.best, 1)
+                    self.kernels["residual"]((self.blocks,), (256,),
+                        (self.n, self.b, self.ap, self.r, self.p, self.partial))
+                    self.kernels["finish"]((1,), (256,), (self.partial, np.int32(self.blocks), self.state))
+                    best_state = self.state.get(stream=self.stream)
+                    if float(best_state[8]) < float(state[8]):
+                        cp.copyto(self.x, self.best)
+                        state = best_state
+                    else:
+                        state[6] = best_state[6]
+                limit = max(float(state[3]), self.round_off_floor(self.x))
+                if float(state[8]) <= limit:
+                    accepted = True
+                    state[4] = 1
+                    self.floor_accepted_solves += 1
+                    if self.floor_accepted_solves == 1:
+                        # Once per solver, so that a run says it happened; the counter carries the rest.
+                        import sys
+
+                        print(
+                            f"NOTE: a Poisson CG of this run stalled at the accuracy of float64 and ended with its"
+                            f" best iterate: residual {float(state[8]):.3e} against a target of"
+                            f" {float(state[3]):.3e} and a round-off floor of {limit:.3e}"
+                            f" ({HARTREE_CG_FLOOR_ENV}=off refuses such a solve instead)",
+                            file=sys.stderr, flush=True,
+                        )
             solution = self.x.copy() if device_result else self.x.get(stream=self.stream)
             if device_result: self.stream.synchronize()
         return {"solution": solution, "converged": bool(state[4] == 1),
                 "iterations": int(state[5]), "matrix_vector_products": int(state[6]),
                 "residual_norm": float(state[8]), "initial_residual_norm": float(state[7]),
-                "tolerance": float(state[3]), "breakdown": bool(state[4] < 0)}
+                "tolerance": float(state[3]), "breakdown": bool(state[4] < 0),
+                "floor_accepted": accepted}
+
+    def infinity_norm(self) -> float:
+        """``|A|_inf``, the largest absolute row sum of the operator (computed once, on its device)."""
+
+        if self._infinity_norm is None:
+            cp = self.cp
+            with cp.cuda.Device(self.device_id), self.stream:
+                self.kernels["row_abs_sum_max"]((self.blocks,), (256,),
+                    (self.n, self.width, self.neighbors, self.codes, self.palette, self.partial))
+                self._infinity_norm = float(self.partial.get(stream=self.stream).max())
+        return self._infinity_norm
+
+    def round_off_floor(self, vector) -> float:
+        """The residual norm below which a solve of this operator has reached the accuracy of float64:
+        ``_ROUND_OFF_FLOOR_FACTOR eps |A|_inf ||x||`` of the host solver."""
+
+        cp = self.cp
+        norm = float(cp.linalg.norm(vector))
+        return _ROUND_OFF_FLOOR_FACTOR * float(np.finfo(np.float64).eps) * self.infinity_norm() * norm
 
 
 
@@ -571,10 +661,13 @@ goes.  Without a CUDA graph: every launch is made by the calling thread.
                 first.stream.synchronize()
             else:
                 first.stream.synchronize()
+        # The round-off floor of a stalled solve is not applied on this route (the operator's rows and the
+        # iterate live on several devices): its payload says so with floor_accepted False, as before.
         return {"solution": solution, "converged": bool(state[4] == 1),
                 "iterations": int(state[5]), "matrix_vector_products": int(state[6]),
                 "residual_norm": float(state[8]), "initial_residual_norm": float(state[7]),
-                "tolerance": float(state[3]), "breakdown": bool(state[4] < 0)}
+                "tolerance": float(state[3]), "breakdown": bool(state[4] < 0),
+                "floor_accepted": False}
 
 
 class CuPyPreparedPoissonSolver(NativePoissonSolver):

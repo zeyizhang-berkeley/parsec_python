@@ -76,7 +76,14 @@ import time
 import numpy as np
 
 from ..Occupations.fermi_dirac import BOLTZMANN_RYDBERG_PER_KELVIN
-from ..Occupations.fermi_level_dos import fermi_level_dos, level_weights, material_dos, material_window
+from ..Occupations.fermi_level_dos import (
+    SMEARING_WIDTHS_KT,
+    fermi_function,
+    fermi_level_dos,
+    level_weights,
+    material_dos,
+    material_window,
+)
 
 #: ``PARSEC_BULK_METAL_PRECONDITIONER``: ``auto`` (the class rule) or ``off``.
 BULK_METAL_PRECONDITIONER_ENV = "PARSEC_BULK_METAL_PRECONDITIONER"
@@ -97,6 +104,79 @@ RECHECK_SPACING = 3
 #: The model of a check holds the wavevectors below this multiple of the Thomas-Fermi wavevector (the filter acts
 #: below it; the LDOS couples them over twice it).
 COARSE_CUTOFF_FACTOR = 3.0
+#: ``PARSEC_BULK_METAL_DIAGNOSTIC``: ``on`` prints what every call of the check sees, ``off`` (the default) nothing.
+BULK_METAL_DIAGNOSTIC_ENV = "PARSEC_BULK_METAL_DIAGNOSTIC"
+#: ``PARSEC_BULK_METAL_FIRST_CHECK``: what the rule does with the levels of the atomic start, which are not
+#: self-consistent (:func:`first_check_setting`).
+BULK_METAL_FIRST_CHECK_ENV = "PARSEC_BULK_METAL_FIRST_CHECK"
+_FIRST_CHECK_VALUES = ("atomic", "confirm", "defer")
+#: The value without the variable.  ``confirm`` was the default for part of 2026-12-08 and was reverted on an
+#: audit of all fifty-eight class decisions of eleven cells: the confirming check **never fired** in any of
+#: them (at the second iteration the verdict and the wavevector are unchanged, so no second model is asked
+#: for), and where the policy does anything it only moves the second decision from iteration 4 to iteration 3
+#: -- which costs one SCF step on the displaced MgO 512 (the earlier reset of the Anderson history) and gains
+#: one on fcc Cu 108.  A default needs a demonstrated gain; a timing shift of a recheck in both directions is
+#: an option, not a default.
+DEFAULT_BULK_METAL_FIRST_CHECK = "atomic"
+
+
+def first_check_setting() -> str:
+    """``PARSEC_BULK_METAL_FIRST_CHECK``: ``atomic``, ``confirm`` or ``defer``.
+
+    The rule reads the density of states at the Fermi level off the levels it is handed, and its first call is handed
+    the levels of the **atomic start**, which are not self-consistent and have no gap yet.  A gapped cell can be read
+    as metallic there: the displaced MgO 512 of the comparison set reads 426.7 states/Ry at its first iteration,
+    takes Kerker's filter at 0.577/bohr, and because the next check is :data:`RECHECK_SPACING` iterations away it
+    keeps that filter for three steps, which costs it 24 SCF steps against 17 without the rule.
+
+    * ``atomic`` (the default): decide on that first spectrum and check again after the spacing.
+    * ``confirm``: decide on it as before -- a metal that needs the filter has it from the first step -- but treat
+      that decision as provisional and let the **next** iteration's spectrum, the first self-consistent one,
+      confirm or drop it, without the spacing.  A confirming reading of the same kind costs nothing (the schedule
+      asks for no second model where the wavevector has not moved by :data:`RECHECK_FACTOR`); a reading that comes
+      out stable drops the filter one step after it was taken instead of three.
+    * ``defer``: make no decision at all before the first real SCF step, so that no cell is ever judged on the
+      atomic start.  A metal then takes its first step with the plain mixer.
+    """
+
+    value = os.environ.get(BULK_METAL_FIRST_CHECK_ENV, DEFAULT_BULK_METAL_FIRST_CHECK).strip().lower()
+    if not value:
+        value = DEFAULT_BULK_METAL_FIRST_CHECK
+    if value not in _FIRST_CHECK_VALUES:
+        raise ValueError(f"{BULK_METAL_FIRST_CHECK_ENV} must be " + ", ".join(_FIRST_CHECK_VALUES))
+    return value
+
+
+def spectrum_gap(eigenvalues, fermi_level: float, thermal: float, count_weights=None) -> tuple:
+    """``(gap, below, above, near, occupation_below, occupation_above)`` of the levels around the Fermi level.
+
+    ``gap`` (Ry) is the distance from the highest level at or below ``fermi_level`` to the lowest level above it --
+    the gap the smearing sees, which for a converged insulator is the band gap and for a metal is the level spacing
+    at the Fermi surface; ``near`` counts the levels within :data:`SMEARING_WIDTHS_KT` ``kT`` of the Fermi level, and
+    the two occupations are the Fermi-Dirac values of the two levels that bracket it.  ``gap`` is ``nan`` where no
+    level lies on one of the two sides.  Read by the diagnostic of the class check
+    (:data:`BULK_METAL_DIAGNOSTIC_ENV`) and by nothing that decides.
+    """
+
+    values = np.asarray(eigenvalues, dtype=np.float64).reshape(-1)
+    if not values.size or not np.isfinite(fermi_level):
+        return (float("nan"), float("nan"), float("nan"), 0, float("nan"), float("nan"))
+    level = float(fermi_level)
+    width = SMEARING_WIDTHS_KT * float(thermal)
+    below = values[values <= level]
+    above = values[values > level]
+    top = float(below.max()) if below.size else float("nan")
+    bottom = float(above.min()) if above.size else float("nan")
+    gap = bottom - top if below.size and above.size else float("nan")
+    near = int(np.count_nonzero(np.abs(values - level) <= width))
+    occupations = fermi_function(np.array([top, bottom], dtype=np.float64), level, float(thermal))
+    return (gap, top, bottom, near, float(occupations[0]), float(occupations[1]))
+
+
+def bulk_metal_diagnostic_requested() -> bool:
+    """Whether :data:`BULK_METAL_DIAGNOSTIC_ENV` asks for the lines of every class check (``off`` by default)."""
+
+    return os.environ.get(BULK_METAL_DIAGNOSTIC_ENV, "off").strip().lower() == "on"
 
 
 def bulk_metal_preconditioner_setting() -> str:
@@ -448,12 +528,17 @@ class BulkMetalClass:
     def _due(self, numbers: ScreeningNumbers) -> bool:
         if self.retired:
             return False
+        policy = first_check_setting()
         if not self.decisions:
-            return True
+            # ``defer``: the levels of the atomic start judge nothing; the first self-consistent spectrum decides.
+            return policy != "defer" or self._calls > 1
         if len(self.decisions) >= MAX_CHECKS or self.changes >= MAX_CHANGES:
             return False
         last = self.decisions[-1]
-        if self._calls - last.iteration < RECHECK_SPACING:
+        # ``confirm``: the decision taken on the atomic start is provisional, so the next spectrum may revise it at
+        # once; every later check keeps the spacing.
+        spacing = 1 if (policy == "confirm" and len(self.decisions) == 1 and last.iteration == 1) else RECHECK_SPACING
+        if self._calls - last.iteration < spacing:
             return False
         if numbers.unstable != last.numbers.unstable:
             return True
@@ -463,6 +548,27 @@ class BulkMetalClass:
         current = numbers.thomas_fermi ** 2
         return current > RECHECK_FACTOR * reference or current < reference / RECHECK_FACTOR
 
+    def wants_ldos(self, eigenvalues, fermi_level: float, count_weights=None) -> bool:
+        """Whether the check of the NEXT call of :meth:`state_weights` with these levels would ask for an LDOS.
+
+        The loop asks before it builds the density, so that a density builder which releases the orbitals of the
+        solve with it (the MPI full-SCF runner) keeps them for the second density of such a check
+        (:func:`parsec_python.Mixer.ldos_preconditioner.hold_orbitals_for_ldos`).  It changes nothing of the
+        check itself: the numbers are those of :func:`screening_numbers` and the schedule is :meth:`_due`, both
+        read here without touching the state of the class.
+        """
+
+        numbers = screening_numbers(eigenvalues, fermi_level, self.thermal, self.electrons, self.lattice,
+                                    count_weights, self.mixing_parameter, self.cell_lattice)
+        if not numbers.unstable:
+            # Such a check decides at once, from the numbers alone.
+            return False
+        self._calls += 1
+        try:
+            return self._due(numbers)
+        finally:
+            self._calls -= 1
+
     def state_weights(self, eigenvalues, fermi_level: float, count_weights=None, *, multiply: bool = False):
         """The weights of the material's LDOS where a check needs one (``None`` otherwise); a check of a cell whose
         plain step is stable decides at once."""
@@ -470,7 +576,10 @@ class BulkMetalClass:
         self._calls += 1
         numbers = screening_numbers(eigenvalues, fermi_level, self.thermal, self.electrons, self.lattice, count_weights,
                                     self.mixing_parameter, self.cell_lattice)
-        if not self._due(numbers):
+        due = self._due(numbers)
+        if bulk_metal_diagnostic_requested():
+            self._report_spectrum(numbers, eigenvalues, fermi_level, count_weights, due)
+        if not due:
             return None
         weights = None
         if numbers.unstable:
@@ -486,6 +595,37 @@ class BulkMetalClass:
         self._pending = numbers
         self._started = time.perf_counter()
         return weights
+
+    def _report_spectrum(self, numbers, eigenvalues, fermi_level: float, count_weights, due: bool) -> None:
+        """``PARSEC_BULK_METAL_DIAGNOSTIC=on``: one line per iteration with what the check reads of this spectrum.
+
+        The rule decides from the density of states at the Fermi level, which the FIRST call reads off the levels of
+        the atomic start -- a spectrum that is not self-consistent and has no gap yet, so a gapped cell can be read
+        as metallic there (the displaced MgO 512 of the comparison set: 426.7 states/Ry at the first iteration,
+        Kerker's filter for three steps, 24 SCF steps instead of 17).  This line prints, for every iteration and not
+        only for the checks, the two densities of states, the Thomas-Fermi wavevector against the cell's smallest,
+        the plain step of the model, and what the spectrum looks like around the Fermi level: the gap that brackets
+        it in units of ``kT``, the occupations of the two levels that bracket it, and how many levels lie inside the
+        smearing.  It decides nothing; it is how the criterion is judged.
+        """
+
+        import sys
+
+        gap, top, bottom, near, occupied, empty = spectrum_gap(
+            eigenvalues, fermi_level, self.thermal, count_weights)
+        kelvin = self.thermal / BOLTZMANN_RYDBERG_PER_KELVIN
+        values = np.asarray(eigenvalues, dtype=np.float64).reshape(-1)
+        print(
+            f" CLASS DIAGNOSTIC iteration {self._calls}: D_T {numbers.thermal_dos:.4g} D_M {numbers.material_dos:.4g}"
+            f" states/Ry, q {numbers.thomas_fermi:.4g}/bohr against G_min {numbers.smallest_wavevector:.4g},"
+            f" plain step {numbers.plain_step:.4g} ({'unstable' if numbers.unstable else 'stable'}),"
+            f" mu {float(fermi_level):.6g} Ry, gap {gap:.4g} Ry = {gap / self.thermal:.3g} kT"
+            f" (kT {self.thermal:.4g} Ry at {kelvin:.0f} K), brackets {top:.6g} / {bottom:.6g} Ry with occupations"
+            f" {occupied:.3g} / {empty:.3g}, {near} levels inside the smearing of {values.size},"
+            f" check {'DUE' if due else 'not due'} ({first_check_setting()}), filter"
+            f" {'none' if self.filter is None else format(self.filter.wavevector, '.4g')}",
+            file=sys.stderr, flush=True,
+        )
 
     def set_fields(self, fields) -> None:
         """The LDOS of each channel (full grid) of a due check: the model decides."""
@@ -533,9 +673,12 @@ class BulkMetalClass:
             if not first:
                 self.changes += 1
                 self.changed = True
+        policy = first_check_setting()
+        named = "" if policy == DEFAULT_BULK_METAL_FIRST_CHECK else (
+            f" ({BULK_METAL_FIRST_CHECK_ENV}={policy})")
         self._notes.append(
-            f" NOTE: mixing of the bulk cell by its class ({BULK_METAL_PRECONDITIONER_ENV}=auto), check at iteration "
-            f"{decision.iteration}: " + decision.text()
+            f" NOTE: mixing of the bulk cell by its class ({BULK_METAL_PRECONDITIONER_ENV}=auto){named}, check at "
+            f"iteration {decision.iteration}: " + decision.text()
         )
 
     def take_note(self) -> tuple[str, ...]:
@@ -594,8 +737,14 @@ def bulk_metal_mixer(mixer, system, *, adapter=None, channels: int = 1):
 
     if not bulk_periodic_grid(system.grid):
         return mixer
-    if getattr(getattr(system, "orbital_density_builder", None), "builds_once_per_solve", False):
-        # the MPI full-SCF route of Gamma-point cells: one density per solve, no LDOS for the check
+    builder = getattr(system, "orbital_density_builder", None)
+    if getattr(builder, "builds_once_per_solve", False) and (
+        not getattr(builder, "holds_orbitals_for_ldos", False) or channels != 1
+    ):
+        # A density builder with one density per solve that cannot keep the orbitals of the solve for the second
+        # one of a check has no LDOS for the check (before 2026-12-07 the MPI full-SCF route of Gamma-point
+        # cells).  With two spin channels it builds one density per channel from that channel's solve, which the
+        # loop announces for neither: such a run keeps the plain mixer, as before.
         return mixer
     scf = system.input.scf
     temperature = float(getattr(scf, "fermi_temperature_kelvin", 0.0))

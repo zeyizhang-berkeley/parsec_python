@@ -702,8 +702,12 @@ spin-polarized bulk cell at the Gamma point in the sectors of its group on the d
 (`PARSEC_SPIN_SECTOR_FORCES=auto`, `acceleration/SCF/gamma_spin.py`), and its molecular dynamics, manual movements and
 relaxations with fixed atoms on the full grid of the accelerated driver (one device, or one sector of the identity
 shared by the GPUs of the process where one would not hold both channels, `PARSEC_SPIN_FALLBACK_SHARED`; the
-readable solver where neither does); the Fortran-derived routines (the default of
-the forces of a spin-polarized PBE cell) keep the readable solver. There the ionic loop of a spin-polarized cell at
+readable solver where neither does); the Fortran-derived routines (the default of the forces of `Cubic_Spline`
+inputs, and of a spin-polarized PBE cell before 2026-12-07 or under `PARSEC_SPIN_PBE_CELL_ROUTINES=fortran`) keep the
+readable solver. Since 2026-12-07 the forces, relaxation and dynamics of a spin-polarized PBE cell keep the routines of
+its single point (`PARSEC_SPIN_PBE_CELL_ROUTINES=neutral`, `Input/routines.py`): on the default routines they take the
+sectors above, on one device or on the ranks of the full-SCF runner (B2 in a 10 bohr cube, core-corrected B: the
+forces of the 1x1x1 k-point driver to 2e-10 Ry/bohr, a central difference of one atom to 3e-6 Ry/bohr). There the ionic loop of a spin-polarized cell at
 the Gamma point is the 1x1x1 k-point run of the device k-point solver on the Fortran-derived routines (since
 2026-11-21, `PARSEC_SPIN_IONIC_KPOINT`: V- in 2^3 diamond with PBE, forces 174.8 -> 12.3 s, a `bfgs` relaxation of
 three moves 469.9 -> 29.3 s, three molecular dynamics steps 526.3 -> 31.6 s on an A100 node, the same results within

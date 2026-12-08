@@ -205,19 +205,36 @@ class GeneralOperationTests(unittest.TestCase):
                 )
 
     def test_a_hexagonal_cell_keeps_the_sectors_of_its_signed_permutations(self) -> None:
-        # D6h solves no fewer rows times states in real one-dimensional sectors than its 8 signed permutations: the
-        # detection with the switch gives the reduction of before
+        """D6h solves no fewer rows times states in real one-dimensional sectors than the 8 signed permutations of
+        the grid axes, so the **sectors** are those of before in either frame.
+
+        Since 2026-12-07 the tie between the two frames goes to the frame whose full group is larger
+        (``PARSEC_ORBITAL_GROUP_UNIT_GATE`` other than ``off``, ``axis_reflection.detect_point_group_reduction``):
+        the subgroup, its sectors, its wedge and its rows are the same arrays as the plain frame's, and what the
+        cell gains is the group its density, potentials and forces are averaged over - 24 operations instead of 8,
+        among them the three- and sixfold axes that no signed permutation of a hexagonal grid holds.  The orbitals
+        of such a cell take no units either (its basis is in the frame of the grid indices, where the units were
+        measured to cost more than they save: ``driver._orbital_irreps_rescue``), so nothing of the solve moves.
+        ``off`` restores the reduction of before, general operations and all.
+        """
+
         hexagonal = _hexagonal()
         middle = (np.array([1 / 3, 2 / 3, 1 / 4]) + np.array([2 / 3, 1 / 3, 3 / 4])) / 2
         atoms = [Atom("Mg", tuple((f - middle) @ hexagonal)) for f in (np.array([1 / 3, 2 / 3, 1 / 4]), np.array([2 / 3, 1 / 3, 3 / 4]))]
         grid = _grid(hexagonal, 0.7)
-        extended = _detect(index_frame(grid, general=True), atoms)
         plain = _detect(index_frame(grid), atoms)
-        self.assertFalse(holds_general_operations(extended))
-        self.assertEqual(type(extended), type(plain))
-        np.testing.assert_array_equal(extended.representative_rows, plain.representative_rows)
-        np.testing.assert_array_equal(extended.full_to_wedge, plain.full_to_wedge)
-        np.testing.assert_array_equal(np.asarray(extended.operations), np.asarray(plain.operations))
+        self.assertFalse(holds_general_operations(plain))
+        for gate, general, full_operations in (("auto", True, 24), ("off", False, 8)):
+            with self.subTest(gate=gate), mock.patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_UNIT_GATE": gate}):
+                extended = _detect(index_frame(grid, general=True), atoms)
+                self.assertEqual(holds_general_operations(extended), general)
+                self.assertEqual(int(np.asarray(extended.full_operations).shape[0]), full_operations)
+                self.assertEqual(type(extended), type(plain))
+                self.assertEqual(extended.group_order, plain.group_order)
+                self.assertEqual(len(extended.sector_weights), len(plain.sector_weights))
+                np.testing.assert_array_equal(extended.representative_rows, plain.representative_rows)
+                np.testing.assert_array_equal(extended.full_to_wedge, plain.full_to_wedge)
+                np.testing.assert_array_equal(np.asarray(extended.operations), np.asarray(plain.operations))
 
     def test_the_force_operations_are_cartesian(self) -> None:
         from parsec_python.acceleration.Forces.sector_symmetry import sector_group_operations

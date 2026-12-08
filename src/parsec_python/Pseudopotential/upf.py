@@ -39,9 +39,13 @@ of ``PP_CHI`` through the origin) onto the logarithmic mesh ``r_k = a (exp(b k) 
 its slope on every route, the densities, the cubic splines of ``Cubic_Spline``) reads them unchanged.  A projector is
 zero beyond its ``cutoff_radius``.  The atomic valence density is the file's (``PP_RHOATOM``; the species reads it as
 ``Read_VCD`` does), the core density of the nonlinear core correction ``PP_NLCC``.  The reduced radial functions of
-the channels (:attr:`~.potre.ParsecPseudopotential.radial_wavefunctions`, for the pseudo-atomic start and the d
-orbitals of LDA+U) are the ``PP_CHI`` of the highest principal quantum number of each ``l`` (of a fully relativistic
-file the ``(2j + 1)``-weighted average of the two ``j``).
+the channels (:attr:`~.potre.ParsecPseudopotential.radial_wavefunctions`, one per ``l`` as every PARSEC format has
+them: the d orbitals of LDA+U, the population analyses and the radial integrals read them) are the ``PP_CHI`` of the
+highest principal quantum number of each ``l`` (of a fully relativistic file the ``(2j + 1)``-weighted average of the
+two ``j``), and :attr:`~.potre.ParsecPseudopotential.atomic_shells` holds **every** ``PP_CHI`` of the file as a shell
+``(l, n)`` with its occupation, ordered by ``(l, n)``: the semicore shells of a large valence set (2s beside 3s of Mg,
+3s beside 4s of Cu), which one function per channel cannot hold and which the pseudo-atomic first subspace needs to
+span the occupied states of such a species (:mod:`parsec_python.Eigensolvers.atomic_start`).
 
 Not read: ultrasoft and PAW files, UPF v1 (the text format before 2010), files with projectors beyond ``l = 2`` (the
 spin-orbit operator of PARSEC holds ``l = 1, 2``, and the local potential takes the channel ``l_max + 1``).
@@ -57,7 +61,7 @@ import xml.etree.ElementTree as ET
 import numpy as np
 from scipy.interpolate import CubicSpline
 
-from .potre import ParsecPseudopotential, SeparableChannel
+from .potre import AtomicShell, ParsecPseudopotential, SeparableChannel
 
 #: Radius (bohr) at which the tables end: beyond it the local potential is ``-2 Z/r`` and the densities are zero, as in
 #: the radial integrals of Quantum ESPRESSO (``rcut = 10`` bohr).  The local potentials of ONCVPSP are ``-2 Z/r`` there
@@ -718,20 +722,34 @@ def read_upf_pseudopotential(path: str | Path, *, spin_orbit: bool = False) -> U
         j = chi_j.get(index)
         weight = 1.0 if j is None else 2.0 * j + 1.0
         chosen.setdefault(angular_momentum, []).append((principal, occupation, weight, reduced))
-    for angular_momentum, items in chosen.items():
-        top = max(item[0] for item in items)
-        selected = [item for item in items if item[0] == top]
-        total = sum(item[2] for item in selected)
-        average = sum(item[2] * item[3] for item in selected) / total
+
+    def averaged(items):
+        """The ``(2j + 1)``-weighted average of the functions of one shell, normalized, and their occupation."""
+
+        weight = sum(item[2] for item in items)
+        average = sum(item[2] * item[3] for item in items) / weight
         norm = np.sqrt(np.trapezoid(average * average, radii))
         if norm > 0.0:
             average = average / norm
+        return average, float(sum(item[1] for item in items))
+
+    for angular_momentum, items in chosen.items():
+        top = max(item[0] for item in items)
+        average, occupation = averaged([item for item in items if item[0] == top])
         wavefunctions[angular_momentum] = average
-        occupations[angular_momentum] = float(sum(item[1] for item in selected))
+        occupations[angular_momentum] = occupation
     # a channel without PP_CHI keeps a function for the start (zero: the start leaves it out)
     for projector in projectors:
         wavefunctions.setdefault(projector.angular_momentum, np.zeros_like(radii))
         occupations.setdefault(projector.angular_momentum, 0.0)
+    # every shell of the file for the pseudo-atomic start (the semicore shells of one l too, which the one function
+    # per channel of radial_wavefunctions cannot hold), ordered by (l, n)
+    shells = []
+    for angular_momentum, items in sorted(chosen.items()):
+        for principal in sorted({item[0] for item in items}):
+            average, occupation = averaged([item for item in items if item[0] == principal])
+            if np.any(average):
+                shells.append(AtomicShell(int(angular_momentum), int(principal), occupation, average))
 
     rho_atom = table("PP_RHOATOM", root.find("PP_RHOATOM"))
     density = rho_atom[positive] / (4.0 * np.pi * upf_radii[positive] ** 2)
@@ -767,6 +785,7 @@ def read_upf_pseudopotential(path: str | Path, *, spin_orbit: bool = False) -> U
         core_density=core_density,
         radial_wavefunctions=wavefunctions,
         channel_occupations=occupations,
+        atomic_shells=tuple(shells),
         channel_cutoffs=_channel_cutoffs(projectors, radii, local_potential, float(header.z_valence), local_l),
         source=source,
         file_format="upf",

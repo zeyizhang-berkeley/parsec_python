@@ -262,6 +262,7 @@ class DeviceExchange:
         grid = reference.grid
         kernels = [kernel for kernel, _fraction, _omega in definition.terms]
         parity = self._planned_parity(grid, kernels)
+        weights = self._planned_sector_weights()
         if self.sectors is not None:
             owned = [
                 representation
@@ -293,10 +294,51 @@ class DeviceExchange:
             batch_size=self.batch_size,
             parity=parity,
             pair_tiles=rank is None,
+            sector_weights=weights,
         )
         if rank is not None:
             counts = self._with_interpolation(counts, reference, parity, states, rank)
         return counts
+
+    def weighting_of(self, reduction):
+        """The :class:`~..Hamiltonian.exchange_device.WeightedExchange` of ``reduction``, made once per run.
+
+        Cached in ``weightings`` by the reduction, as
+        :func:`~..Hamiltonian.exchange_device.channel_orbitals` caches it: the group table and the restriction
+        multiplicities of :func:`..Symmetry.exchange_partners.exchange_partners` are formed once, whether the
+        memory plan asks for the weights first or a channel asks for the images.
+        """
+
+        from ..Hamiltonian.exchange_device import WeightedExchange
+
+        key = id(reduction)
+        found = self.weightings.get(key)
+        if found is None or found.reduction is not reduction:
+            found = WeightedExchange(reduction)
+            self.weightings[key] = found
+        return found
+
+    def _planned_sector_weights(self) -> dict | None:
+        """The weight of every sector where the orbitals are the weighted sectors of a point group, else ``None``.
+
+        ``States_Num`` counts the states of a level with their weights, so the columns a weighted sector holds are
+        fewer than its rows alone suggest (:func:`~..Hamiltonian.exchange_device.planned_exchange_bytes`).  ``None``
+        for the units of ``PARSEC_ORBITAL_IRREPS``, which hold some of the representations of their character only
+        and have no one weight per sector (a hybrid is refused them: :func:`driver._weighted_hybrid_refusal`), as
+        for an abelian group and the full grid.
+        """
+
+        decomposition = getattr(self.sectors, "decomposition", None)
+        reduction = getattr(decomposition, "reduction", None)
+        if reduction is None or not hasattr(reduction, "coset_images"):
+            return None
+        if getattr(reduction, "sector_projected", None) is not None:
+            return None
+        partners = self.weighting_of(reduction).partners
+        return {
+            representation: float(partners.weights[representation])
+            for representation in range(int(partners.sector_count))
+        }
 
     def require_interpolation_memory(self, reference, definition: HybridDefinition, states: int) -> None:
         """``PARSEC_FOCK_ISDF`` on the full grid (no sectors, whose memory rules take :meth:`planned_device_bytes`):

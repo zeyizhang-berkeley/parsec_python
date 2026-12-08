@@ -314,6 +314,63 @@ class NestedGroupTests(unittest.TestCase):
         np.testing.assert_allclose(total, ((expected[:, :17] ** 2) @ weights) * 0.5, rtol=1e-13, atol=1e-15)
         self.assertEqual({result[3] for result in results}, {(rows, 10)})
 
+    def test_the_pseudo_atomic_start_of_a_nested_group_is_that_of_one_device(self):
+        """``PARSEC_ATOMIC_START=on``: the device threads of the ranks form the start on the hub's virtual
+        communicator and the trial basis with it; the first solve gives the Ritz values of one device from the same
+        start, and a start of part of the basis leads its random columns there too."""
+
+        import scipy.sparse as sp
+
+        from parsec_python.Eigensolvers.chebff import ChebFFSettings
+        from parsec_python.acceleration.Eigensolvers.distributed_state import run_distributed_chebff
+        from parsec_python.acceleration.Eigensolvers.mpi_nested_basis import attach_nested_group
+        cp = self.cp
+        settings = ChebFFSettings(polynomial_degree=12, filter_cycles=3)
+        # localized functions on the chain, more than the states for the full start and fewer for the partial one
+        centres = np.arange(10, self.rows, 25)
+        functions = np.exp(-((np.arange(self.rows)[:, None] - centres[None, :]) / 6.0) ** 2)
+        functions[np.abs(functions) < 1e-12] = 0.0
+
+        for columns, partial in ((len(centres), False), (self.states - 8, True)):
+            block = sp.csc_matrix(functions[:, :columns])
+            with self.subTest(columns=columns):
+                values = None
+                if not partial:
+                    # (a start of part of the basis reaches one device only through the gate of a sector, so only
+                    # the full start has a one-device reference here)
+                    with cp.cuda.Device(0), patch.dict(os.environ, {**_COMMON, 'PARSEC_ATOMIC_START': 'on'}):
+                        from parsec_python.acceleration.Eigensolvers.chebff import run_chebff
+
+                        operator = _hamiltonian(self.rows)
+                        operator.atomic_start = lambda wanted, least=None: block
+                        alone = run_chebff(operator, self.states, settings=settings)
+                        values = cp.asnumpy(alone.eigenvalues)
+                        self.assertTrue(alone.atomic_filled)
+
+                def rank_run(rank, comm):
+                    devices = tuple(range(rank * 2, rank * 2 + 2))
+                    with cp.cuda.Device(devices[0]):
+                        operator = _hamiltonian(self.rows)
+                        operator.atomic_start = lambda wanted, least=None: block
+                        group = attach_nested_group(operator, comm, devices, ritz_route='block', transport='host')
+                        first = run_distributed_chebff(operator, self.states, settings=settings, group=group)
+                        record = dict(values=cp.asnumpy(first.eigenvalues), filled=bool(first.atomic_filled),
+                                      partial=int(getattr(operator.timing_stats, 'atomic_start_partial', 0)),
+                                      solves=int(operator.timing_stats.atomic_start_solves))
+                        group.hub.close()
+                        return record
+
+                with patch.dict(os.environ, {**_COMMON, 'PARSEC_ATOMIC_START': 'on'}):
+                    results = _run_ranks(2, rank_run)
+                for record in results:
+                    self.assertTrue(record['filled'])
+                    self.assertEqual(record['partial'], 1 if partial else 0)
+                    self.assertEqual(record['solves'], 1)
+                    # the ranks ran one solve: the same levels on both
+                    np.testing.assert_allclose(record['values'], results[0]['values'], rtol=0, atol=1e-10)
+                    if values is not None:
+                        np.testing.assert_allclose(record['values'], values, rtol=0, atol=1e-8)
+
     def test_a_failing_device_releases_the_others(self):
         from parsec_python.acceleration.Eigensolvers.mpi_nested_basis import _HubFailure, _NodeHub
         world = _World(1)

@@ -27,9 +27,23 @@ import numpy as np
 
 import parsec_python.Eigensolvers.subspace as subspace
 from parsec_python.models import SCFSettings
+from parsec_python.Eigensolvers.filter_plan import (
+    AUTO_DEFAULT,
+    AUTO_MAXIMUM,
+    AUTO_MINIMUM,
+    AUTO_SWITCH,
+    TARGET_DAMPING,
+    automatic_filter_degree,
+    damping_rate,
+    filter_degree_auto_setting,
+    last_automatic_degree,
+    record_automatic_degree,
+)
+from parsec_python.Eigensolvers.subspace import SubspaceSettings, subspace_filter_degree
 from parsec_python.SCF.filter_degree import (
     APPROACH_DEFAULT,
     APPROACH_SWITCH,
+    AUTOMATIC_NOTE_STEP,
     DEFAULT,
     STALL_DECADE,
     STALL_PROGRESS,
@@ -285,6 +299,356 @@ class ApproachCriterionTests(unittest.TestCase):
                 status = cli.main([str(path)])
             self.assertEqual(status, 2)
             self.assertIn(f"Input error: {APPROACH_SWITCH} must be auto, off or fortran", error.getvalue())
+            self.assertFalse((folder / "parsec.out").exists())
+
+
+#: An interval and a frontier of each kind the rule meets: a coarse soft grid, a fine hard grid, a metal whose
+#: buffer ends just above the Fermi level, and a small molecule (the numbers of section 3 of the stream's notes).
+INTERVALS = {
+    "coarse": (-36.0, 100.0, -36.4),
+    "fine": (1.64, 400.0, 1.21),
+    "metal": (2.28, 420.0, 1.71),
+    "molecule": (1.59, 153.6, -0.06),
+}
+
+
+class AutomaticDegreeTests(unittest.TestCase):
+    """``Chebyshev_Degree: auto``: the degree of a pass from the damping its own interval gives the frontier."""
+
+    def _environment(self, **values):
+        names = (AUTO_SWITCH, "PARSEC_FORTRAN_NUMERICS")
+        environment = {name: value for name, value in os.environ.items() if name not in names}
+        environment.update(values)
+        return mock.patch.dict(os.environ, environment, clear=True)
+
+    def test_the_switch(self):
+        with self._environment():
+            self.assertEqual(filter_degree_auto_setting(), AUTO_DEFAULT)
+        for value, expected in (("auto", "auto"), (" OFF ", "off"), ("", AUTO_DEFAULT)):
+            with self._environment(**{AUTO_SWITCH: value}):
+                self.assertEqual(filter_degree_auto_setting(), expected)
+        with self._environment(**{AUTO_SWITCH: "on"}):
+            with self.assertRaises(ValueError):
+                filter_degree_auto_setting()
+        # PARSEC 1.5's fixed degree under the umbrella
+        with self._environment(PARSEC_FORTRAN_NUMERICS="on"):
+            self.assertEqual(filter_degree_auto_setting(), "off")
+
+    def test_the_rate_is_the_chebyshev_one_and_zero_without_damping(self):
+        for lower, upper, level in INTERVALS.values():
+            center, half = 0.5 * (upper + lower), 0.5 * (upper - lower)
+            self.assertAlmostEqual(
+                damping_rate(lower, upper, level), np.arccosh((center - level) / half), delta=1e-12
+            )
+        # a level inside or above the interval, and an empty interval: no damping is defined
+        self.assertEqual(damping_rate(1.0, 100.0, 50.0), 0.0)
+        self.assertEqual(damping_rate(1.0, 100.0, 1.0), 0.0)
+        self.assertEqual(damping_rate(100.0, 1.0, 0.0), 0.0)
+        self.assertEqual(damping_rate(1.0, 1.0, 0.0), 0.0)
+
+    def test_the_degree_is_the_smallest_that_reaches_the_target(self):
+        for name, (lower, upper, level) in INTERVALS.items():
+            degree = automatic_filter_degree(lower, upper, level)
+            rate = damping_rate(lower, upper, level)
+            self.assertGreaterEqual(degree, AUTO_MINIMUM, name)
+            self.assertLessEqual(degree, AUTO_MAXIMUM, name)
+            if AUTO_MINIMUM < degree < AUTO_MAXIMUM:
+                self.assertGreaterEqual(np.cosh(degree * rate), TARGET_DAMPING, name)
+                self.assertLess(np.cosh((degree - 1) * rate), TARGET_DAMPING, name)
+        # the law: the degree grows as the square root of the interval's width (the grid's 1/h^2)
+        wide = automatic_filter_degree(1.64, 4.0 * 400.0, 1.21)
+        self.assertAlmostEqual(wide / automatic_filter_degree(1.64, 400.0, 1.21), 2.0, delta=0.12)
+
+    def test_the_rule_does_not_turn_on_the_per_column_plan(self):
+        from parsec_python.Eigensolvers.filter_plan import later_filter_blocks
+
+        # a basis whose deep columns the plan does lower (40 Ritz values from -2 to 1.8 Ry below the interval)
+        lower, upper, level = 1.9, 150.0, -0.3
+        values = np.linspace(-2.0, 1.8, 40)
+        plain = SubspaceSettings(polynomial_degree=15, block_size=6)
+        rule = SubspaceSettings(
+            polynomial_degree=15, block_size=6, frontier_level=level, automatic_degree=True, occupied_movement=0.0
+        )
+        self.assertEqual(
+            later_filter_blocks(plain, values, lower, upper, 15, values.size),
+            later_filter_blocks(rule, values, lower, upper, 15, values.size),
+        )
+        # the plan's own field still plans (PARSEC_FILTER_DEGREE_PLAN=rate sets it in the loops)
+        planned = SubspaceSettings(polynomial_degree=15, block_size=6, occupied_level=level)
+        self.assertNotEqual(
+            later_filter_blocks(plain, values, lower, upper, 15, values.size),
+            later_filter_blocks(planned, values, lower, upper, 15, values.size),
+        )
+
+    def test_the_rule_waits_for_a_settled_frontier(self):
+        lower, upper, level = INTERVALS["fine"]
+        gap = lower - level
+        # a frontier that moved further than the gap it would measure: the pass keeps its degree
+        self.assertIsNone(automatic_filter_degree(lower, upper, level, movement=2.0 * gap))
+        self.assertIsNotNone(automatic_filter_degree(lower, upper, level, movement=0.5 * gap))
+        self.assertIsNotNone(automatic_filter_degree(lower, upper, level, movement=None))
+        settings = SubspaceSettings(
+            polynomial_degree=15, frontier_level=level, automatic_degree=True, occupied_movement=2.0 * gap
+        )
+        self.assertEqual(subspace_filter_degree(settings, 15, lower, upper), 15)
+        # and the first later pass of a loop keeps it whatever the levels say (its lower bound is the first
+        # solve's largest Ritz value, not a bound of a converged subspace)
+        settled = replace(settings, occupied_movement=0.0)
+        self.assertEqual(subspace_filter_degree(settled, 15, lower, upper, first_pass=True), 15)
+        self.assertGreater(subspace_filter_degree(settled, 15, lower, upper), 15)
+
+    def test_the_schedule_measures_the_movement_of_the_frontier(self):
+        schedule = LaterFilterDegree.for_loop(15, 10)
+        self.assertIsNone(schedule.occupied_movement)
+        levels, occupations = np.array([-1.0, -0.5, 0.2]), np.array([1.0, 1.0, 0.0])
+        schedule.note_levels(levels, occupations)
+        self.assertEqual(schedule.occupied_level, -0.5)
+        self.assertIsNone(schedule.occupied_movement)
+        schedule.note_levels(levels - 0.25, occupations)
+        self.assertAlmostEqual(schedule.occupied_level, -0.75, delta=1e-12)
+        self.assertAlmostEqual(schedule.occupied_movement, 0.25, delta=1e-12)
+
+    def test_no_degree_where_the_rule_does_not_apply(self):
+        self.assertIsNone(automatic_filter_degree(1.64, 400.0, None))
+        self.assertIsNone(automatic_filter_degree(1.64, 400.0, float("nan")))
+        # a sector whose saved Ritz values all lie at or below the Fermi level
+        self.assertIsNone(automatic_filter_degree(1.64, 400.0, 1.64))
+        self.assertIsNone(automatic_filter_degree(1.64, 400.0, 300.0))
+        self.assertIsNone(automatic_filter_degree(400.0, 1.64, 1.21))
+
+    def test_the_target_switch(self):
+        from parsec_python.Eigensolvers.filter_plan import TARGET_SWITCH, target_damping
+
+        lower, upper, level = INTERVALS["fine"]
+        with self._environment():
+            self.assertEqual(target_damping(), TARGET_DAMPING)
+            strong = automatic_filter_degree(lower, upper, level)
+        with mock.patch.dict(os.environ, {TARGET_SWITCH: "1.6"}):
+            self.assertEqual(target_damping(), 1.6)
+            self.assertLess(automatic_filter_degree(lower, upper, level), strong)
+        for bad in ("1.0", "0.5", "x", "-2"):
+            with mock.patch.dict(os.environ, {TARGET_SWITCH: bad}):
+                with self.assertRaises(ValueError):
+                    target_damping()
+                # and the run stops at the switch, before the SCF
+                with self.assertRaises(ValueError):
+                    filter_degree_auto_setting()
+
+    def test_a_target_at_or_below_one_is_the_minimum(self):
+        self.assertEqual(automatic_filter_degree(1.64, 400.0, 1.21, target=1.0), AUTO_MINIMUM)
+
+    def test_the_pass_keeps_its_degree_without_the_rule(self):
+        lower, upper, level = INTERVALS["fine"]
+        plain = SubspaceSettings(polynomial_degree=15, occupied_level=level)
+        self.assertEqual(subspace_filter_degree(plain, 15, lower, upper), 15)
+        # the spectral-width floor of PARSEC still acts, as before
+        self.assertEqual(subspace_filter_degree(plain, 10, 0.0, 1500.0), 15)
+        # and a pass with the rule but no level keeps it too
+        self.assertEqual(
+            subspace_filter_degree(SubspaceSettings(automatic_degree=True), 15, lower, upper), 15
+        )
+        # and the per-column plan of occupied_level is not the rule's business: a pass that carries only that
+        # level keeps its degree (the plan is opt-in, PARSEC_FILTER_DEGREE_PLAN=rate)
+        self.assertEqual(
+            subspace_filter_degree(
+                SubspaceSettings(occupied_level=level, automatic_degree=True), 15, lower, upper
+            ),
+            15,
+        )
+
+    def test_the_rule_replaces_the_degree_and_the_loop_still_lowers_it(self):
+        lower, upper, level = INTERVALS["fine"]
+        automatic = automatic_filter_degree(lower, upper, level)
+        settings = SubspaceSettings(polynomial_degree=15, frontier_level=level, automatic_degree=True)
+        self.assertEqual(subspace_filter_degree(settings, 15, lower, upper), automatic)
+        for reduction in (1, 3, 100):
+            lowered = replace(settings, degree_reduction=reduction)
+            self.assertEqual(
+                subspace_filter_degree(lowered, 15, lower, upper),
+                max(settings.degree_minimum, automatic - reduction),
+            )
+        # the floor of the table wins over a lowered automatic degree, as it wins over a lowered written one
+        wide = replace(settings, degree_reduction=100, occupied_level=0.0)
+        self.assertEqual(subspace_filter_degree(wide, 15, 0.0, 1500.0), 15)
+
+    def test_every_route_takes_the_same_degree(self):
+        from parsec_python.acceleration.Eigensolvers.subspace import DeviceSubspaceState, filter_degree
+
+        lower, upper, level = INTERVALS["fine"]
+        settings = SubspaceSettings(polynomial_degree=15, frontier_level=level, automatic_degree=True)
+        state = DeviceSubspaceState(
+            operator_dimension=8, working_states=2, eigenvalues=np.array([0.5, level]),
+            vectors=np.zeros((8, 2)), filter_lower_bound=lower, first_filter=False, filters_completed=1,
+        )
+        self.assertEqual(
+            filter_degree(settings, state, lower, upper), subspace_filter_degree(settings, 15, lower, upper)
+        )
+
+    def test_the_experimental_cap_of_the_device_route_still_caps(self):
+        from parsec_python.acceleration.Eigensolvers.subspace import DeviceSubspaceState, filter_degree
+
+        lower, upper, level = INTERVALS["fine"]
+        settings = SubspaceSettings(
+            polynomial_degree=15, frontier_level=level, automatic_degree=True, occupied_movement=0.0
+        )
+        state = DeviceSubspaceState(
+            operator_dimension=8, working_states=2, eigenvalues=np.array([0.5, level]),
+            vectors=np.zeros((8, 2)), filter_lower_bound=lower, first_filter=False, filters_completed=6,
+        )
+        uncapped = filter_degree(settings, state, lower, upper)
+        self.assertGreater(uncapped, AUTO_MINIMUM)
+        with mock.patch.dict(os.environ, {"PARSEC_CUPY_FILTER_DEGREE_CAP": str(uncapped - 2)}):
+            self.assertEqual(filter_degree(settings, state, lower, upper), uncapped - 2)
+            # before the fifth pass the cap does not act, as before
+            early = replace(state, filters_completed=2)
+            self.assertEqual(filter_degree(settings, early, lower, upper), uncapped)
+
+    def test_the_note_names_the_degree_and_its_numbers(self):
+        lower, upper, level = INTERVALS["fine"]
+        schedule = LaterFilterDegree.for_loop(15, 10)
+        self.assertEqual(schedule.take_note(), ())
+        settings = SubspaceSettings(polynomial_degree=15, frontier_level=level, automatic_degree=True)
+        degree = subspace_filter_degree(settings, 15, lower, upper)
+        (line,) = schedule.take_note()
+        self.assertIn(f"degree is {degree}", line)
+        self.assertIn(f"{lower:.3f}", line)
+        self.assertIn(f"{level:.3f}", line)
+        self.assertIn("automatic", line)
+        # once, until the degree moves by AUTOMATIC_NOTE_STEP
+        subspace_filter_degree(settings, 15, lower, upper)
+        self.assertEqual(schedule.take_note(), ())
+        far = replace(settings, degree_reduction=AUTOMATIC_NOTE_STEP)
+        subspace_filter_degree(far, 15, lower, upper)
+        self.assertIn("changed", schedule.take_note()[0])
+
+    def test_the_note_says_when_the_clamp_and_not_the_target_sets_the_degree(self):
+        from parsec_python.Eigensolvers.filter_plan import AUTO_MINIMUM, degree_estimate
+
+        lower, upper, level = INTERVALS["molecule"]
+        schedule = LaterFilterDegree.for_loop(15, 10)
+        settings = SubspaceSettings(
+            polynomial_degree=15, frontier_level=level, automatic_degree=True, occupied_movement=0.0
+        )
+        degree = subspace_filter_degree(settings, 15, lower, upper)
+        self.assertEqual(degree, AUTO_MINIMUM)
+        estimate = degree_estimate(damping_rate(lower, upper, level))
+        self.assertLess(estimate, AUTO_MINIMUM)
+        (line,) = schedule.take_note()
+        self.assertIn(f"needs only {estimate}", line)
+        self.assertIn(f"stays at PARSEC's {AUTO_MINIMUM}", line)
+
+    def test_a_pass_of_an_earlier_loop_brings_no_note(self):
+        lower, upper, level = INTERVALS["fine"]
+        settings = SubspaceSettings(polynomial_degree=15, frontier_level=level, automatic_degree=True)
+        subspace_filter_degree(settings, 15, lower, upper)
+        self.assertEqual(LaterFilterDegree.for_loop(15, 10).take_note(), ())
+
+    def test_a_written_degree_brings_no_note(self):
+        lower, upper, level = INTERVALS["fine"]
+        schedule = LaterFilterDegree.for_loop(15, 10)
+        subspace_filter_degree(SubspaceSettings(polynomial_degree=25, occupied_level=level), 25, lower, upper)
+        self.assertEqual(schedule.take_note(), ())
+        record = last_automatic_degree()
+        self.assertEqual(record["degree"], 25)
+        self.assertIsNone(record["automatic"])
+
+
+class AutomaticDegreeInputTests(unittest.TestCase):
+    """The input side: ``Chebyshev_Degree: auto``, a written number, and the switch."""
+
+    def _environment(self, **values):
+        names = (AUTO_SWITCH, "PARSEC_FORTRAN_NUMERICS")
+        environment = {name: value for name, value in os.environ.items() if name not in names}
+        environment.update(values)
+        return mock.patch.dict(os.environ, environment, clear=True)
+
+    def _input(self, folder: Path, *, degree: str | None, solver: str = "chebff") -> Path:
+        text = (_DATA / "H2_parsec.in").read_text().splitlines()
+        kept = [
+            line for line in text
+            if line.split(":", 1)[0].strip().lower() not in ("chebyshev_degree", "eigensolver")
+        ]
+        kept.insert(0, f"Eigensolver: {solver}")
+        if degree is not None:
+            kept.insert(0, f"Chebyshev_Degree: {degree}")
+        path = folder / "parsec.in"
+        path.write_text(os.linesep.join(kept) + os.linesep)
+        shutil.copy(_DATA / "H_POTRE.DAT", folder / "H_POTRE.DAT")
+        return path
+
+    def test_the_label_wins_and_the_switch_decides_an_input_without_it(self):
+        from parsec_python.Input.parsec_input import parse_parsec_input
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            for degree, value, expected, number in (
+                ("17", "auto", False, 17),      # a written number keeps its value under every setting
+                ("17", "off", False, 17),
+                ("auto", "off", True, 15),      # the label asks for the rule under every setting
+                ("auto", "auto", True, 15),
+                (None, "auto", True, 15),       # no label: the switch decides
+                (None, "off", False, 15),
+            ):
+                path = self._input(folder, degree=degree)
+                with self._environment(**{AUTO_SWITCH: value}):
+                    eigensolver = parse_parsec_input(path).problem.eigensolver
+                self.assertEqual(eigensolver.automatic_filter_degree, expected, (degree, value))
+                self.assertEqual(eigensolver.filter_degree, number, (degree, value))
+
+    def test_a_solver_without_the_later_filter_refuses_the_label(self):
+        from parsec_python.Input.parsec_input import ParsecInputError, parse_parsec_input
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            path = self._input(folder, degree="auto", solver="arpack")
+            with self._environment(**{AUTO_SWITCH: "auto"}):
+                with self.assertRaises(ParsecInputError):
+                    parse_parsec_input(path)
+                # and an input without the label simply keeps a fixed degree there
+                eigensolver = parse_parsec_input(self._input(folder, degree=None, solver="arpack")).problem.eigensolver
+                self.assertFalse(eigensolver.automatic_filter_degree)
+
+    def test_the_complete_input_reads_back_as_the_same_problem(self):
+        from parsec_python.Input.complete_input import complete_input_text
+        from parsec_python.Input.parsec_input import parse_parsec_input
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            path = self._input(folder, degree="auto")
+            with self._environment(**{AUTO_SWITCH: "off"}):
+                translation = parse_parsec_input(path)
+                text = complete_input_text(translation, {}, {})
+                self.assertIn("Chebyshev_Degree  auto", text)
+                again = folder / "complete.in"
+                again.write_text(text)
+                shutil.copy(_DATA / "H_POTRE.DAT", folder / "H_POTRE.DAT")
+                self.assertTrue(parse_parsec_input(again).problem.eigensolver.automatic_filter_degree)
+            # a written number is written as the number
+            with self._environment(**{AUTO_SWITCH: "auto"}):
+                written = complete_input_text(parse_parsec_input(self._input(folder, degree="17")), {}, {})
+                self.assertIn("Chebyshev_Degree  17", written)
+
+    def test_the_header_names_the_rule(self):
+        from parsec_python.Output.parsec_output import automatic_filter_degree_line
+
+        line = automatic_filter_degree_line()
+        self.assertIn("Chebyshev_Degree: auto", line)
+        self.assertIn(f"{TARGET_DAMPING:.3g}", line)
+        self.assertIn(AUTO_SWITCH, line)
+
+    def test_the_command_line_refuses_an_unknown_value_before_the_scf(self):
+        from parsec_python import cli
+
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            shutil.copy(_DATA / "H_POTRE.DAT", folder / "H_POTRE.DAT")
+            path = folder / "parsec.in"
+            path.write_text((_DATA / "H_cli_smoke.in").read_text())
+            error = io.StringIO()
+            with self._environment(**{AUTO_SWITCH: "sometimes"}), contextlib.redirect_stderr(error):
+                status = cli.main([str(path)])
+            self.assertEqual(status, 2)
+            self.assertIn(f"Input error: {AUTO_SWITCH} must be auto or off", error.getvalue())
             self.assertFalse((folder / "parsec.out").exists())
 
 

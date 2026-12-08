@@ -171,8 +171,15 @@ class DeviceKroneckerPoisson:
                 self._parity_plans[index] = found
         return found
 
-    def solve_parity(self, parity, densities, *, batch_size: int | None = None):
-        """Potentials (Ry) on the octant points ``R`` of class densities ``(R, nb)``, host or device."""
+    def solve_parity(self, parity, densities, *, batch_size: int | None = None, scratch=None):
+        """Potentials (Ry) on the octant points ``R`` of class densities ``(R, nb)``, host or device.
+
+        With a ``scratch`` (:class:`~parsec_python.Hartree.kronecker.SolveScratch`
+        of CuPy) the work arrays of the solves and the result come from its
+        buffers, so that repeated calls of the same shape allocate nothing;
+        the result then belongs to the scratch and lives until the next call
+        with it (the values are bit-identical either way).
+        """
 
         cp = self.cp
         plan = self.parity_plan(parity)
@@ -190,11 +197,15 @@ class DeviceKroneckerPoisson:
             if data.ndim != 2 or data.shape[0] != size:
                 raise ValueError("class densities must have shape (octant points R, densities)")
             count = int(data.shape[1])
-            result = cp.empty((size, count), dtype=cp.float64)
+            result = (
+                cp.empty((size, count), dtype=cp.float64)
+                if scratch is None
+                else scratch.take("result", (size, count))
+            )
             for start in range(0, count, step):
                 stop = min(start + step, count)
                 block = cp.asarray(data[:, start:stop])
-                result[:, start:stop] = solve_block(plan, block, cp).T
+                result[:, start:stop] = solve_block(plan, block, cp, scratch=scratch).T
             if single:
                 result = result[:, 0]
             return result if on_device else cp.asnumpy(result)

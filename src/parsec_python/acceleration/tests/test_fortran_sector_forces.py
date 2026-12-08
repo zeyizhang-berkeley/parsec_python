@@ -585,7 +585,7 @@ class FortranSectorForceTests(unittest.TestCase):
 
 @unittest.skipUnless(cupy_available() and native_available(), "CUDA runtime or native extension is unavailable")
 class FortranSectorCoreCorrectionTests(unittest.TestCase):
-    """MgO with FHI pseudopotentials, the core correction of Mg and splines (C3v, weighted sectors)."""
+    """MgO with FHI pseudopotentials, the core correction of Mg and splines (C3v: two sectors, six operations)."""
 
     def test_forces_with_the_core_correction(self) -> None:
         with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as name:
@@ -597,10 +597,19 @@ class FortranSectorCoreCorrectionTests(unittest.TestCase):
         for setting, (status, _, log, errors) in runs.items():
             self.assertEqual(status, 0, f"{setting}: {errors}\n{log[-3000:]}")
             self.assertIn("Fortran-derived", log)
-        # C3v about the Mg atom at the origin: the sectors of its Abelian subgroup (the mirror x = y), whose two
-        # sectors cost less than the weighted ones of C3v here
-        self.assertIn("Forces of the periodic cell in the sectors of its point group: an Abelian group of 2 operations",
-                      runs["auto"][2])
+        # C3v about the Mg atom at the origin.  Its plan of real one-dimensional sectors is the mirror x = y and
+        # costs exactly what the Abelian route costs (an axis of order three or more gains nothing there), so since
+        # 2026-12-07 the cell takes that plan for its full group: the same two sectors, and the density, potentials
+        # and forces averaged over all six operations instead of two
+        # (PARSEC_ORBITAL_GROUP_UNIT_GATE; its units, which would solve 2.25 times fewer rows times states, are not
+        # taken here because this basis is below the floor per device, driver._orbital_irreps_rescue).  The
+        # projector line counts one atom per orbit of the group of the sectors, not a partial cover: the eight atoms
+        # of this cell fall into six orbits, whose six sets of columns the nonlocal term and its gradients read for
+        # all eight (compress_projectors_for_sectors, PARSEC_SECTOR_PROJECTOR_ORBITS).  The forces and the energy
+        # below are the proof that the wider average is right: they are those of the run without symmetry.
+        self.assertIn("Forces of the periodic cell in the sectors of its point group: averaged over 6 operations; "
+                      "projectors of 6 of 8 atoms (24 of 32 columns)", runs["auto"][2])
+        self.assertIn("exact point group of 6 signed permutations detected", runs["auto"][2])
         full, sectors = runs["off"][1], runs["auto"][1]
         self.assertGreater(float(np.abs(full["forces_total"]).max()), 1.0e-3)
         np.testing.assert_allclose(sectors["forces_total"], full["forces_total"], rtol=0, atol=2e-6)

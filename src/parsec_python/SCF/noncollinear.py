@@ -447,7 +447,11 @@ def _run_noncollinear(
         number_of_states,
         # (the occupied level of the step before: PARSEC_FILTER_DEGREE_PLAN, Eigensolvers/filter_plan.py)
         lambda degree, tolerance=None: _eigval_settings(
-            system, degree, tolerance, occupied_level=degree_schedule.occupied_level
+            system,
+            degree,
+            tolerance,
+            occupied_level=degree_schedule.occupied_level,
+            occupied_movement=degree_schedule.occupied_movement,
         ),
         lambda task, potentials: hamiltonian_for_k(
             task, potentials["V"], potentials["field"]

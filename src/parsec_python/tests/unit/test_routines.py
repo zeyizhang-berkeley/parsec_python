@@ -233,6 +233,88 @@ class RoutineChoiceTests(_ParserCase):
         self.assertIn("dimensions=2", repr(slab))
 
 
+_SPIN_PBE_FORCES = _bulk("Spin_Polarization: .true.\nSkip_Force: .false.").replace(
+    "Correlation_Type: ca", "Correlation_Type: pbe"
+)
+
+
+class SpinPBECellTests(_ParserCase):
+    """``PARSEC_SPIN_PBE_CELL_ROUTINES`` (since 2026-12-07): the forces, relaxation and dynamics of a spin-polarized PBE
+    bulk cell at Gamma keep the routines of its single point under ``neutral`` (the default; before, they ran on the
+    Fortran-derived routines by themselves, because Andrew Grieder's ``pbe_spin`` took no periodic grid on his branch,
+    which this port's does), and run there again under ``fortran``, with the reason of before."""
+
+    def test_the_switch(self) -> None:
+        from parsec_python.Input.routines import spin_pbe_cell_routines_setting
+
+        for value, expected in (("", "neutral"), ("neutral", "neutral"), (" FORTRAN ", "fortran")):
+            with mock.patch.dict(os.environ, {"PARSEC_SPIN_PBE_CELL_ROUTINES": value}):
+                self.assertEqual(spin_pbe_cell_routines_setting(), expected)
+        with mock.patch.dict(os.environ, {"PARSEC_SPIN_PBE_CELL_ROUTINES": "off"}), self.assertRaises(ValueError):
+            self.parse(_bulk())
+
+    def test_the_forces_keep_the_routines_of_the_single_point(self) -> None:
+        single = self.parse(_SPIN_PBE_FORCES.replace("Skip_Force: .false.", "Skip_Force: .true."))
+        self.assertFalse(single.routines.fortran)
+        for text in (_SPIN_PBE_FORCES, _SPIN_PBE_FORCES + "\n" + _HIS):
+            with self.subTest(text=text[-40:]):
+                forces = self.parse(text)
+                self.assertFalse(forces.routines.fortran, forces.routines.reasons)
+                self.assertTrue(forces.compute_forces)
+                self.assertEqual(forces.problem.grid, single.problem.grid)
+        relaxation = self.parse(_SPIN_PBE_FORCES.replace("Skip_Force: .false.", "Minimization: bfgs"))
+        self.assertFalse(relaxation.routines.fortran, relaxation.routines.reasons)
+
+    def test_the_table_of_which_runs_change(self) -> None:
+        # (spline, Use_Fortran_Routines, forces) -> (Fortran-derived before, Fortran-derived now). Only the forces
+        # runs that the stale refusal sent away change: with the keyword absent and no feature whose default is the
+        # Fortran-derived routines (the rule of the owner: Andrew Grieder's routines then), and with .false., which
+        # the refusal overrode. The default of the forces of Cubic_Spline species and .true. stay as they were.
+        expected = {
+            (False, None, False): (False, False),
+            (False, None, True): (True, False),
+            (False, ".false.", False): (False, False),
+            (False, ".false.", True): (True, False),
+            (False, ".true.", False): (True, True),
+            (False, ".true.", True): (True, True),
+            (True, None, False): (False, False),
+            (True, None, True): (True, True),
+            (True, ".false.", False): (False, False),
+            (True, ".false.", True): (True, False),
+            (True, ".true.", False): (True, True),
+            (True, ".true.", True): (True, True),
+        }
+        for (spline, keyword, forces), (before, now) in expected.items():
+            text = _bulk("Spin_Polarization: .true.\nSkip_Force: " + (".false." if forces else ".true.") + (
+                "" if keyword is None else f"\nUse_Fortran_Routines: {keyword}")).replace(
+                "Correlation_Type: ca", "Correlation_Type: pbe")
+            if spline:
+                text = text.replace("Local_Component: s", "Local_Component: s\nCubic_Spline: .true.")
+            for setting, fortran in (("fortran", before), ("neutral", now)):
+                with self.subTest(spline=spline, keyword=keyword, forces=forces, setting=setting):
+                    with mock.patch.dict(os.environ, {"PARSEC_SPIN_PBE_CELL_ROUTINES": setting}):
+                        translation = self.parse(text)
+                    self.assertEqual(translation.routines.fortran, fortran, translation.routines)
+                    if spline and keyword is None and forces:
+                        # the owner's default for the forces of Cubic_Spline species, not a refusal
+                        self.assertTrue(translation.routines.by_default)
+
+    def test_fortran_keeps_the_choice_of_before(self) -> None:
+        with mock.patch.dict(os.environ, {"PARSEC_SPIN_PBE_CELL_ROUTINES": "fortran"}):
+            for text in (_SPIN_PBE_FORCES, _SPIN_PBE_FORCES + "\n" + _HIS):
+                with self.subTest(text=text[-40:]):
+                    translation = self.parse(text)
+                    self.assertTrue(translation.routines.fortran)
+                    self.assertIn("spin-polarized pbe", "; ".join(translation.routines.reasons).lower())
+                    self.assertTrue(any("Fortran-derived routines" in warning for warning in translation.warnings))
+            # a single point keeps its routines under either value, as before
+            single = self.parse(_SPIN_PBE_FORCES.replace("Skip_Force: .false.", "Skip_Force: .true."))
+            self.assertFalse(single.routines.fortran)
+            # the other spin functionals were never refused
+            ca = self.parse(_bulk("Spin_Polarization: .true.\nSkip_Force: .false."))
+            self.assertFalse(ca.routines.fortran)
+
+
 class FallBackTests(_ParserCase):
     """Inputs the default routines do not compute run on the Fortran-derived ones, with the reason."""
 
@@ -249,7 +331,8 @@ class FallBackTests(_ParserCase):
         # parameter it is a default of the Fortran-derived ones, ThreeWayChoiceTests); its forces need theirs
         ("weighted k-points with forces", _bulk(_WEIGHTED + "\nSkip_Force: .false.\n" + _HIS), "unequal weights"),
         ("spin with k-points and forces", _bulk("Spin_Polarization: .true.\nKpoint_Method: mp\nbegin Monkhorst_Pack_Grid\n2 1 1\nend Monkhorst_Pack_Grid\nSkip_Force: .false."), "spin-polarized cell with k-points"),
-        ("spin PBE forces", _bulk("Spin_Polarization: .true.\nSkip_Force: .false.").replace("Correlation_Type: ca", "Correlation_Type: pbe"), "spin-polarized PBE"),
+        # (the forces of a spin-polarized PBE cell choose no routines under PARSEC_SPIN_PBE_CELL_ROUTINES=neutral, the
+        # default since 2026-12-07: SpinPBECellTests)
         ("Double_Grid_Order 2", _bulk("Double_Grid_Order: 2"), "Double_Grid_Order"),
         ("Super_Cell", _bulk("begin Super_Cell\n1 1 2\nend Super_Cell"), "super_cell"),
         ("Create_DOS", _bulk("Kpoint_Method: mp\nbegin Monkhorst_Pack_Grid\n2 2 2\nend Monkhorst_Pack_Grid\nCreate_DOS: .true."), "create_dos"),
@@ -289,6 +372,8 @@ class FallBackTests(_ParserCase):
             ("forces with k-points", _bulk(_MP222 + "\nSkip_Force: .false.")),
             ("Gamma forces with .false.", _bulk("Skip_Force: .false.\n" + _HIS)),
             ("spin forces with .false.", _bulk("Spin_Polarization: .true.\nSkip_Force: .false.\n" + _HIS)),
+            ("spin PBE forces", _SPIN_PBE_FORCES),
+            ("spin PBE forces with .false.", _SPIN_PBE_FORCES + "\n" + _HIS),
             ("slab", _slab(_HIS)),
             ("slab shifted grid of k-points", _slab("Kpoint_Method: mp\nbegin Monkhorst_Pack_Grid\n2 2\nend Monkhorst_Pack_Grid\nbegin Monkhorst_Pack_Shift\n0.5 0.5\nend Monkhorst_Pack_Shift\n" + _HIS)),
             # qian/slab_boundary's full mesh of equal weights also for a bulk cell (qian/pbc_forces refused the block)

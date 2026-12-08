@@ -143,6 +143,23 @@ def _read_values(lines: list[str], start: int, count: int) -> tuple[np.ndarray, 
 
 
 @dataclass(frozen=True)
+class AtomicShell:
+    """One pseudo-atomic shell ``u_nl(r)`` of a species: its angular momentum, principal quantum number, the
+    occupation of the reference configuration and the reduced radial function (``r R_nl``) on the table's radii.
+
+    A file may hold several shells of one angular momentum (the semicore shells of a species with a large valence
+    set: 2s and 3s of Mg, 3s and 4s of Cu), which :attr:`ParsecPseudopotential.radial_wavefunctions` cannot (one
+    function per channel); :attr:`ParsecPseudopotential.atomic_shells` holds all of them, for the pseudo-atomic
+    start of a first solve (:mod:`parsec_python.Eigensolvers.atomic_start`).
+    """
+
+    angular_momentum: int
+    principal: int
+    occupation: float
+    reduced: np.ndarray
+
+
+@dataclass(frozen=True)
 class SeparableChannel:
     """One separable (Kleinman-Bylander) channel of a species: ``2l+1`` projector columns ``table(r) Y_lm`` with the
     sign of their denominator (:meth:`ParsecPseudopotential.separable_channels`).
@@ -250,6 +267,10 @@ class ParsecPseudopotential:
     # The egg-box estimate of the core term on the grid that ``PARSEC_CORE_DENSITY_FILTER`` decided by (Ry,
     # :func:`parsec_python.Pseudopotential.local_filter.core_eggbox_estimate`); ``None`` where it was not made.
     core_eggbox_estimate: float | None = field(default=None, repr=False)
+    # Every pseudo-atomic shell the file holds (:class:`AtomicShell`), the semicore shells of one angular momentum
+    # included: the functions of the pseudo-atomic start.  Empty for a format with one function per channel, where
+    # ``radial_wavefunctions`` is the whole set (the start reads it then).
+    atomic_shells: tuple[AtomicShell, ...] = field(default=(), repr=False)
 
     @property
     def radial_offset(self) -> float:

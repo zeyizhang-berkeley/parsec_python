@@ -465,7 +465,12 @@ class DivisionTests(unittest.TestCase):
         self.assertEqual(whole[0], rows * count * 8 + streaming_workspace_bytes(rows, count))
         from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import exchange_bytes
 
-        self.assertEqual(divided[0], rows * (-(-count // 4)) * 8 + 4 * exchange_bytes() + 11 * count ** 2 * 8)
+        from parsec_python.acceleration.Eigensolvers.symmetry import _BLOCK_DENSE_MATRICES
+
+        self.assertEqual(
+            divided[0],
+            rows * (-(-count // 4)) * 8 + 4 * exchange_bytes() + _BLOCK_DENSE_MATRICES * count ** 2 * 8,
+        )
 
 
 class SchedulerTests(unittest.TestCase):
@@ -610,7 +615,11 @@ class StateCountTests(unittest.TestCase):
         with patch.object(symmetry, "require_cupy", return_value=(None, None)), \
                 patch.dict(os.environ, {"PARSEC_MPI_SHARED_RITZ": ""}):
             for route, columns, buffers in (
-                ("block", 1, 4 * exchange_bytes() + 11 * count ** 2 * 8),
+                # The block route: the four buffers of a round and the m x m arrays of the dense stage, nine of
+                # them since 2026-12-07 (symmetry._BLOCK_DENSE_MATRICES; eleven before, with the broadcast
+                # buffer of the coefficients and its Fortran-ordered copy, which the route no longer takes:
+                # mpi_shared_basis.coefficient_buffer_policy).
+                ("block", 1, 4 * exchange_bytes() + symmetry._BLOCK_DENSE_MATRICES * count ** 2 * 8),
                 ("rounds", 1, rows * share * 8 + 3 * exchange_bytes() + 2 * count ** 2 * 8),
                 ("rows", 1, 3 * rows * share * 8 + 2 * exchange_bytes()),
             ):

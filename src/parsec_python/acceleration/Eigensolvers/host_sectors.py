@@ -252,7 +252,7 @@ def host_decomposition_refusal(decomposition) -> str | None:
     (projected sectors, partner rows), a route of the CuPy backend; ``None`` otherwise."""
 
     if tuple(getattr(decomposition, "projected_sectors", ()) or ()):
-        return "the units of PARSEC_ORBITAL_IRREPS are a route of the CuPy backend"
+        return "the units of PARSEC_ORBITAL_IRREPS, which are a route of the CuPy backend"
     return None
 
 

@@ -57,6 +57,23 @@ condition number of its overlap is estimated on the next rank meanwhile
 (:meth:`MPIShardGroup._condition_helper`), and under the block route the
 eigensolve of its whitened matrix runs on the rank after that one
 (:meth:`MPIShardGroup._eigh_helper`).
+
+The ``m x m`` arrays of that stage, which no rank count divides, are what
+caps a cell without symmetry (one sector of the identity) on a given number
+of GPUs.  Of a Ritz step of the block route every rank holds the summed pair
+(two), the root beside it the Cholesky factor and the eigenvectors, the
+condition helper and the eigh helper the work array of cuSOLVER's ``syevd``
+(four more, for the values alone as for the vectors): the live peak of the
+step is 6 of those arrays on a helper, 4 on the root and 2 on every other
+rank, so the fullest device of a run is a helper.  The coefficients are
+broadcast in the memory of the pair's second matrix
+(:func:`coefficient_buffer_policy`) and the dense scratch of the solve is
+the lean one (:func:`rayleigh_ritz.dense_scratch_lean`), so that no rank
+holds a broadcast buffer, a copy of the factor or audit products besides.
+Measured on 16 A100 (bulk diamond of 8,800 atoms displaced at random, 17,606
+states, one rank per GPU, before those two): the fullest devices are the two
+helpers at 76,299 MiB, the root at 74,025 and the other thirteen ranks at
+70,005, of which 52.6 GiB is this rank's share of the basis.
 A failed stability audit raises :class:`rayleigh_ritz.GeneralizedRitzStabilityError`
 on every rank; :meth:`MPIShardGroup.orthonormal_ritz` then orthonormalizes
 the rows by shifted Cholesky QR (three passes) instead of gathering the
@@ -117,6 +134,9 @@ from .rayleigh_ritz import (
 from .tall_product import transposed_product
 
 
+# The ``m x m`` arrays of cuSOLVER's symmetric eigensolver work array (``xsyevd_bufferSize`` of CuPy 14 at
+# float64: 4.03 m^2 doubles at 2,048 states and above, for the eigenvectors and for the values alone).
+_CUSOLVER_SYEVD_MATRICES = 4.03
 # The tag of the messages between the root and the rank that estimates the condition number of its small solve.
 _CONDITION_TAG = 7301
 # The tag of the messages between the root and the rank that solves the whitened eigenproblem of its small solve.
@@ -229,6 +249,134 @@ def shared_ritz_route(default: str = "rows") -> str:
     if default not in {"rows", "rounds", "block"}:
         raise ValueError("the default Ritz route of a shared basis must be rows, rounds or block")
     return default if value == "auto" else value
+
+
+#: ``PARSEC_CUPY_SECTOR_BASIS_REUSE``: ``auto`` (the default since 2026-12-07) lets the basis of a sector that is
+#: solved again take the allocation of the basis it replaces where it fits in it, instead of returning that memory
+#: to the driver and asking for a block of nearly the same size beside everything else the device holds; ``off`` is
+#: the former behaviour.  It decides which memory the new basis occupies and nothing else: every column of it is
+#: written before it is read, from the random stream or from the host copy of a growth, so no value of any run
+#: changes.  On 16 A100 the 64,000-atom cell at the production settings died in its second SCF step because of it
+#: (M2 of the backlog: 36.7 GB asked of a card with 3.98 GB free, while the 36.9 GB allocation of the first solve
+#: had just been given up).
+SECTOR_BASIS_REUSE_ENV = "PARSEC_CUPY_SECTOR_BASIS_REUSE"
+
+
+def sector_basis_reuse_setting() -> str:
+    """``PARSEC_CUPY_SECTOR_BASIS_REUSE``: ``auto`` (the default) or ``off``; another value is refused."""
+
+    value = os.environ.get(SECTOR_BASIS_REUSE_ENV, "auto").strip().lower() or "auto"
+    if value not in {"auto", "off"}:
+        raise ValueError(f"{SECTOR_BASIS_REUSE_ENV} must be auto or off")
+    return value
+
+
+#: ``PARSEC_CUPY_SECTOR_GROWTH_RESERVE``: ``auto`` (the default since 2026-12-07) allocates a sector's share of a
+#: shared basis with room for the columns that one growth of the spectral bracket can add, so that the grown basis
+#: is re-sliced in that allocation (``PARSEC_CUPY_SECTOR_BASIS_REUSE``) instead of asking the device for a second
+#: block of its size; ``off`` is the former capacity.  The room is the growth law of the solver itself
+#: (:func:`symmetry.regrown_count`: a sector whose margin was cut for memory grows by the subspace buffer and at
+#: most 2 % of its states) and not a number fitted to one cell -- a sector that keeps its full margin grows by half
+#: instead, which no reserve can carry, and such a growth takes the former path.  Measured on 16 A100: the
+#: 64,000-atom cell asked for 1,341 columns where its allocation held 1,338, three short.
+SECTOR_GROWTH_RESERVE_ENV = "PARSEC_CUPY_SECTOR_GROWTH_RESERVE"
+#: The subspace buffer of the input (``Subspace_Buffer_Size``), which the growth law adds beside its 2 %: the
+#: increment a group is told by the first solve that knows the settings (``growth_increment``), and this where it
+#: was told none.
+DEFAULT_GROWTH_INCREMENT = 6
+
+
+def sector_growth_reserve_setting() -> str:
+    """``PARSEC_CUPY_SECTOR_GROWTH_RESERVE``: ``auto`` (the default) or ``off``; another value is refused."""
+
+    value = os.environ.get(SECTOR_GROWTH_RESERVE_ENV, "auto").strip().lower() or "auto"
+    if value not in {"auto", "off"}:
+        raise ValueError(f"{SECTOR_GROWTH_RESERVE_ENV} must be auto or off")
+    return value
+
+
+def growth_reserve_columns(width: int, increment: int = DEFAULT_GROWTH_INCREMENT, size: int = 1,
+                           wanted: bool = True) -> int:
+    """Columns of room for one growth of a share of ``width`` columns among ``size`` ranks (``0`` where off).
+
+    The law is the solver's own (:func:`symmetry.regrown_count`): a sector whose margin was cut for memory is
+    solved again with ``increment`` states more and at most 2 % of its states on top, so a rank's share grows by
+    the share of that.  The count behind ``width`` is at most ``width x size``, which is what is used here, and
+    one column is added for the rounding of the two shares -- so the room is never short of what such a growth
+    asks for, and is of the order of 2 % of a share: 30 columns of the 1,313 that a rank of the 64,000-atom cell
+    holds, of which its layout already left 25.
+
+    A sector that keeps its full margin grows by half (``_ensure_spectral_bracket``), which is 50 % of the basis
+    and cannot be reserved; that growth takes the former path, an allocation of its own, and the refusal of
+    :meth:`symmetry.CuPySymmetrySCFEigensolver._refuse_growth_that_cannot_fit` where the device cannot give it.
+    ``wanted`` is therefore ``False`` for such a sector -- the solve of a sector tells its group whether its
+    margin was cut (``growth_reserve_wanted``) -- so **a run whose margins are not cut keeps the capacity it has
+    today, to the byte**, and the room is taken only where a bounded growth can use it.
+    """
+
+    width, size = int(width), max(1, int(size))
+    if width <= 0 or not wanted or sector_growth_reserve_setting() == "off":
+        return 0
+    count = width * size
+    regrown = count + max(1, int(increment)) + -(-2 * count // 100)
+    return max(0, -(-regrown // size) - width) + 1
+
+
+def coefficient_buffer_policy() -> str:
+    """``pair`` (the default) or ``own`` from ``PARSEC_MPI_SHARED_COEFFICIENT_BUFFER``.
+
+    Where the block route broadcasts the coefficients of its small solve
+    (:meth:`MPIShardGroup._small_solve`).  ``pair`` writes them into the
+    second matrix of the summed pair, which only the root and its two
+    helpers read after the sum and none of them after the eigensolve: no
+    rank then holds a broadcast buffer of its own, and none the
+    Fortran-ordered copy that the broadcast made of it (two ``m x m`` arrays
+    on every rank).  The Ritz values and the coefficients are those of
+    ``own`` bit for bit; what changes is that the whitened projected
+    Hamiltonian is no longer returned by the step (an empty array, as on
+    every rank but the root before), since the coefficients take its memory.
+    Nothing in the SCF reads it there -- the next Ritz pass overwrote it in
+    any case, which the route has said since the memory round of 2026-11-15
+    -- and ``own`` restores it with the buffer of before.
+    """
+
+    value = os.environ.get("PARSEC_MPI_SHARED_COEFFICIENT_BUFFER", "pair").strip().lower() or "pair"
+    if value not in {"pair", "own"}:
+        raise ValueError("PARSEC_MPI_SHARED_COEFFICIENT_BUFFER must be pair or own")
+    return value
+
+
+def _stderr():
+    """``sys.stderr``, imported where it is used (the module keeps no import of ``sys``)."""
+
+    import sys
+
+    return sys.stderr
+
+
+def dense_refusal_setting() -> str:
+    """``PARSEC_CUPY_SECTOR_MEMORY_REFUSAL``: ``auto`` (the default) or ``off``; another value is refused.
+
+    ``auto`` stops a run before the first Ritz step of a shared basis where that step's own arrays -- the
+    ``m x m`` matrices of :meth:`MPIShardGroup._dense_stage_matrices` and the buffers of a round -- do not fit
+    what the device has free beside this rank's share of the basis
+    (:meth:`MPIShardGroup._refuse_dense_stage_that_cannot_fit`).  Such a run ended in an out-of-memory inside
+    the step, minutes after the set-up of a large cell (bulk diamond without symmetry, 9,680 atoms on 16 A100:
+    no SCF step in 30 minutes, no diagnostics).  ``off`` keeps that.
+
+    ONE switch stands for every memory refusal of the sector routes, and ONE reader reads it:
+    :func:`symmetry.sector_memory_refusal_setting`, which this function calls.  The other refusals under the same
+    name are the ones before the first SCF step and at a growth of the spectral bracket
+    (:meth:`symmetry.CuPySymmetrySCFEigensolver._refuse_growth_that_cannot_fit`), which count the resident state
+    vectors; this one counts what those leave out -- the ``m x m`` matrices and the round buffers of the Ritz step
+    -- so the three are complementary and a user who turns the switch off turns all of them off together.  The
+    import is inside the function because :mod:`symmetry` imports this module the same way, so neither can import
+    the other at module level.
+    """
+
+    from .symmetry import sector_memory_refusal_setting
+
+    return sector_memory_refusal_setting()
 
 
 def exchange_bytes() -> int:
@@ -647,6 +795,21 @@ class MPIShardGroup:
         self.exchanged_bytes = 0
         # Ritz steps of the block route whose columns had no room for their row block (see _ritz_one_block).
         self.separate_row_blocks = 0
+        # The allocation of a basis that is being replaced, offered for its replacement, and how often one
+        # served (see offer_basis_allocation).
+        self._offered: tuple | None = None
+        self.reused_allocations = 0
+        # The sector this group serves (the solve of the sector sets it) and whether its first allocation has
+        # been reported (_report_allocation).
+        self.sector: int | None = None
+        self._allocation_said = False
+        # The columns of room that the last allocation kept for one growth (growth_reserve_columns), the
+        # subspace buffer of the input, which the first solve that knows the settings hands in, and whether the
+        # margin of this sector was cut for memory, which is the class of growth a reserve can serve (the solve
+        # of the sector sets it: symmetry.CuPySymmetrySCFEigensolver._run_one_sector).
+        self.reserved_columns = 0
+        self.growth_increment = DEFAULT_GROWTH_INCREMENT
+        self.growth_reserve_wanted = False
         # The round buffers of the block route, kept from step to step (see _round_buffer); the groups of the
         # sectors that one rank solves one after another on its device may hand in one dict for all of them.
         self._buffers: dict = {} if round_buffers is None else round_buffers
@@ -680,6 +843,41 @@ class MPIShardGroup:
             ranges.extend([(end, end)] * (self.size - len(ranges)))
         return ColumnLayout(tuple(ranges))
 
+    def offer_basis_allocation(self, block) -> int:
+        """Keep the allocation of ``block`` for the next basis of this sector; return its elements (``0`` if none).
+
+        A sector that is solved again from a new basis (a growth of the spectral bracket, or a reset) drops its
+        old basis and asks :meth:`allocate_columns` for a new one.  The two are nearly the same size -- on the
+        64,000-atom cell of M2 the allocation of the first solve is 36,937,728,000 B (1,336 columns of
+        3,456,000 rows) and the growth asks for 36,734,976,000 B (1,329 columns), equal to the byte on other
+        ranks -- while the old one is handed back to the driver in between and the new one asked of it afresh:
+        a device that holds the bases of the sectors of its rank has no room for a second copy of one of them
+        (two shares of 36.97 GB and 4.9 GB of group buffers of an 85.09 GB card there), and the step ends in an
+        out-of-memory.  Offered here before the old basis is dropped, that allocation serves the new basis
+        where the new one fits in it, and nothing new is asked of the driver.
+
+        Only the pointer and the elements from it to the end of its allocation are kept
+        (:meth:`distributed_state.SectorDeviceGroup._room`), which holds that memory and nothing else alive,
+        and the next :meth:`allocate_columns` clears the offer whether it used it or not: the window is the one
+        between dropping a basis and allocating its replacement.  The data of the old basis is overwritten by
+        the new one, column by column, from the random stream or from the host copy that the growth staged
+        (:mod:`sector_growth`), so no value of any run changes.  ``PARSEC_CUPY_SECTOR_BASIS_REUSE=off`` keeps
+        the former behaviour.
+        """
+
+        self._offered = None
+        if sector_basis_reuse_setting() == "off" or block is None:
+            return 0
+        try:
+            pointer = block.data
+            room = int(SectorDeviceGroup._room(block))
+        except Exception:  # noqa: BLE001 - an offer that cannot be read is simply not made
+            return 0
+        if room <= 0:
+            return 0
+        self._offered = (pointer, room)
+        return room
+
     def allocate_columns(self, rows: int, layout):
         """This rank's columns (``rows x w``, Fortran order), in an allocation with room for the row block.
 
@@ -687,15 +885,123 @@ class MPIShardGroup:
         has the elements of :meth:`_RowExchange.block_storage`, so that
         :meth:`_ritz_one_block` lays the rows out inside it; otherwise it is
         the columns alone.
+
+        The allocation of the basis this one replaces serves it where it was offered
+        (:meth:`offer_basis_allocation`) and holds **what this basis itself needs** -- its columns and, on the
+        block route, the room of its own row block; nothing is asked of it for a further growth.  A new
+        allocation, on the other hand, is made large enough for the basis **after one growth**
+        (:meth:`growth_storage`), so that the two calls agree by construction: what the grown basis asks for is
+        what the first allocation was given.  A sector that grows twice therefore takes the former path and the
+        refusal's numbers.  The offer is cleared here either way.
         """
 
         cp, _ = require_cupy()
         layout = _as_layout(layout)
         shape = (int(rows), layout.widths[self.rank])
-        if shared_ritz_route(self.ritz_route) != "block" or not shape[0] * shape[1]:
+        offered, self._offered = getattr(self, "_offered", None), None
+        # What this basis needs: its columns, and on the block route the elements that let its row block lie in
+        # the same allocation (_ritz_one_block).
+        needed = shape[0] * shape[1]
+        block_route = shared_ritz_route(self.ritz_route) == "block" and needed
+        if block_route:
+            _offset, capacity = _RowExchange(self, layout, rows, self._round_width(rows)).block_storage()
+            needed = max(int(capacity), needed)
+        if offered is not None and needed and offered[1] >= needed:
+            self.reused_allocations += 1
+            return cp.ndarray(shape, dtype=cp.float64, memptr=offered[0], order="F")
+        if not needed:
             return cp.empty(shape, dtype=cp.float64, order="F")
-        _offset, capacity = _RowExchange(self, layout, rows, self._round_width(rows)).block_storage()
-        return SectorDeviceGroup._block(cp, shape, capacity)
+        # A new allocation carries what the basis after one growth of the spectral bracket will need
+        # (PARSEC_CUPY_SECTOR_GROWTH_RESERVE), so that the growth is re-sliced in it.
+        wanted = max(needed, self.growth_storage(rows, layout))
+        self.reserved_columns = max(0, wanted // shape[0] - shape[1])
+        self._report_allocation(shape[1], wanted // shape[0])
+        # What the request is made of, where a diagnostic switch asks: a block of this size arriving while little
+        # is held is either a legitimate basis or an arithmetic fault, and the two cannot be told apart from the
+        # out-of-memory alone (the 20^3 record cell asked for 60,922,368,000 bytes with 3.5 GB held, 2026-12-08).
+        # The figures only; the rule is this module's.  ``capacity_bytes`` is what is actually asked for -- the
+        # reserve of one growth included, since that is the number the driver will refuse or grant.
+        from .atomic_start import memory_note
+
+        memory_note(cp, "basis block", self.rank, rows=shape[0], columns=shape[1],
+                    columns_of_the_sector=int(sum(layout.widths)), block_bytes=shape[0] * shape[1] * 8,
+                    capacity_bytes=int(wanted) * 8, round_width=int(self._round_width(rows)))
+        return SectorDeviceGroup._block(cp, shape, wanted)
+
+    def _report_allocation(self, width: int, columns: int) -> None:
+        """Say once what this rank's first allocation of the sector holds, and why.
+
+        A reserve that does not reach an allocation is otherwise seen only when a growth is refused, after the
+        first SCF step of a large cell (a run of the 64,000-atom cell spent 2.7 node-hours on that).  One line a rank and
+        sector, at the first allocation: the columns allocated, the columns of room above this rank's share, and
+        whether the room of one growth was taken at all -- which it is only where the margin of the sector was
+        cut for memory.
+        """
+
+        if getattr(self, "_allocation_said", False):
+            return
+        self._allocation_said = True
+        import sys
+
+        wanted = bool(getattr(self, "growth_reserve_wanted", False))
+        print(
+            f" NOTE: sector {getattr(self, 'sector', '?')} on rank {self.rank} of {self.size} allocates "
+            f"{int(columns)} columns for its {int(width)} ({int(columns) - int(width)} of room), with the room "
+            f"of one growth {'taken' if wanted else 'not taken'} "
+            f"(margin {'cut for memory' if wanted else 'not cut'}, subspace buffer "
+            f"{int(getattr(self, 'growth_increment', DEFAULT_GROWTH_INCREMENT) or 0)}; "
+            f"PARSEC_CUPY_SECTOR_GROWTH_RESERVE)",
+            file=sys.stderr, flush=True,
+        )
+
+    def growth_storage(self, rows: int, layout) -> int:
+        """Elements this rank's share needs after one growth of the spectral bracket (``0`` where none is kept).
+
+        The law is the solver's own (:func:`symmetry.regrown_count`, see :func:`growth_reserve_columns`): the
+        count of the sector grows by the subspace buffer and at most 2 % of its states, and the ranks share it as
+        they share the count they have.  The layout after that growth is formed here with equal shares of the
+        grown count -- the widths of every rank, since the room of a row block depends on all of them -- and the
+        storage of that layout is what the allocation must hold.  So the capacity of the first allocation and the
+        capacity the grown basis asks for are the same number, by construction, and the grown basis is re-sliced
+        where the first one lies: on the 64,000-atom cell of M2 that is 1,366 columns against the 1,338 of today,
+        28 more (2.1 % of a block, 1.55 GB on a card that holds two of them).
+
+        ``0`` where the sector keeps its full margin (its growth is by half, which no reserve carries) or where
+        the switch is ``off``: there the allocation is what it is today, to the byte.
+        """
+
+        if not bool(getattr(self, "growth_reserve_wanted", False)):
+            return 0
+        if sector_growth_reserve_setting() == "off":
+            return 0
+        layout = _as_layout(layout)
+        rows, mine = int(rows), int(layout.widths[self.rank])
+        total = int(layout.columns)
+        if not rows or not mine or not total:
+            return 0
+        increment = max(1, int(getattr(self, "growth_increment", DEFAULT_GROWTH_INCREMENT) or 1))
+        # regrown_count of symmetry.py, kept here as its own line so that this module needs no import of it.
+        grown = total + increment + -(-2 * total // 100)
+        # The layout after the growth: the widths of this one, each wider by the share of the growth.  The
+        # differences between the ranks' widths are what the room of a row block is made of ("at most a round or
+        # two where the widths of the ranks differ", block_storage), so they are kept: a layout of equal shares
+        # would predict no room at all and the grown basis would ask for more than the allocation holds, which
+        # is what the first run of this reserve did.
+        # One column more a rank than the growth needs, so that a grown layout whose shares round the other way
+        # (the room of a row block is made of their differences) is still held: it costs one column of some
+        # 1,340 on the 64,000-atom cell.
+        step = -(-(grown - total) // self.size) + 1
+        widths = [int(value) + step for value in layout.widths]
+        offsets = [0]
+        for value in widths:
+            offsets.append(offsets[-1] + value)
+        grown_layout = ColumnLayout(tuple(zip(offsets[:-1], offsets[1:])))
+        width = widths[self.rank]
+        if shared_ritz_route(self.ritz_route) != "block":
+            return rows * width
+        _offset, capacity = _RowExchange(
+            self, grown_layout, rows, self._round_width(rows)).block_storage()
+        return max(int(capacity), rows * width)
 
     @_ends_the_job_on_failure
     def random_basis(self, generator: LapackRandom, rows: int, layout) -> SharedBasis:
@@ -1198,6 +1504,10 @@ class MPIShardGroup:
             return device_stage(operator, name) if stages else _NoStage()
 
         with cp.cuda.Device(self.device):
+            if not self.passes:
+                # Before the first Ritz step of the sector: what this step needs against what the device has
+                # (_refuse_dense_stage_that_cannot_fit); a refusal names the rank count that would hold the run.
+                self._refuse_dense_stage_that_cannot_fit(cp, plan, states, columns)
             row_basis, _separate = self._row_block_in_place(cp, columns, plan)
             most_sent, most_received = self._round_sizes(plan)
             send_buffer = self._round_buffer(cp, "send", most_sent)
@@ -1303,8 +1613,12 @@ class MPIShardGroup:
                     gram = self._round_buffer(cp, "pair", states * states).reshape((1, states, states))
                     cp.matmul(row_basis.T, row_basis, out=gram[0])
                     overlap = self._sum(gram, in_place=True)[0]
+                    # The factor of the pass travels in the memory of that overlap, which no rank reads
+                    # again (the next pass forms its own): no buffer and no copy of its own.
+                    factor_buffer = overlap if coefficient_buffer_policy() == "pair" else None
                 else:
                     overlap = self._sum(cp.ascontiguousarray(row_basis.T @ row_basis)[None])[0]
+                    factor_buffer = None
                 status, factor = None, None
                 if self.rank == self.owner:
                     try:
@@ -1321,7 +1635,7 @@ class MPIShardGroup:
                         "the filtered basis failed the generalized-Ritz stability audit and could not "
                         "be orthonormalized across the ranks: " + status
                     )
-                factor = self._broadcast_matrix(factor, states)
+                factor = self._broadcast_matrix(factor, states, into=factor_buffer)
                 # X <- X L^-T, row by row: in place on the device route (no copy of the rows),
                 # through the transposed rows as before on the host route.
                 if on_device:
@@ -1375,18 +1689,49 @@ class MPIShardGroup:
         self.comm.Allreduce(host, total)
         return cp.asarray(total)
 
-    def _broadcast_matrix(self, matrix, size: int):
-        """The root's ``size x size`` matrix (device or host) as a device array on every rank."""
+    def _broadcast_matrix(self, matrix, size: int, into=None, order=None):
+        """The root's ``size x size`` matrix (device or host) as a Fortran-ordered device array on every rank.
+
+        Under the block route the broadcast goes through one allocation for
+        the run (:meth:`_round_buffer`), or through ``into``, a C-contiguous
+        ``size x size`` device array that the caller gives it
+        (:meth:`_small_solve`: the second matrix of the summed pair).  The
+        memory is read Fortran-ordered on every rank -- the transpose of the
+        C-ordered buffer the message travels in -- so the matrix needs no
+        copy into an array of its own, as ``cupy.asfortranarray`` made one
+        before.  With ``order``, an index array, the root's matrix goes in
+        with its columns in that order, which it gathered into an array of
+        its own before.
+        """
 
         cp, _ = require_cupy()
-        if self.transport == "cuda" and shared_ritz_route(self.ritz_route) == "block":
-            # The block route broadcasts into one allocation for the run (see _round_buffer).
-            buffer = self._round_buffer(cp, "matrix", size * size).reshape((size, size))
+        block = shared_ritz_route(self.ritz_route) == "block"
+        if block or into is not None:
+            buffer = (
+                into
+                if into is not None
+                else self._round_buffer(cp, "matrix", size * size).reshape((size, size))
+            )
+            # The C-ordered memory of the message, read F-ordered: the matrix itself.
+            target = buffer.T
             if self.rank == self.owner:
-                buffer[...] = cp.asarray(matrix, dtype=cp.float64)
+                self._write_matrix(cp, target, matrix, order)
+            if self.transport == "cuda":
+                self._sync()
+                self.comm.Bcast(buffer, root=self.owner)
+                return target
+            # The host transport sends the same memory through the host.
+            host = np.empty((size, size), dtype=np.float64)
+            if self.rank == self.owner:
+                self._sync()
+                host[...] = cp.asnumpy(buffer)
+            self.comm.Bcast(host, root=self.owner)
+            buffer.set(np.ascontiguousarray(host))
             self._sync()
-            self.comm.Bcast(buffer, root=self.owner)
-            return cp.asfortranarray(buffer)
+            return target
+        if order is not None:
+            # The routes without a buffer of this kind order the columns where they are formed (_small_solve).
+            raise ValueError("a column order needs the buffer of the block route")
         if self.transport == "cuda":
             buffer = (
                 cp.ascontiguousarray(cp.asarray(matrix, dtype=cp.float64))
@@ -1403,6 +1748,157 @@ class MPIShardGroup:
         )
         self.comm.Bcast(host, root=self.owner)
         return cp.asfortranarray(cp.asarray(host))
+
+    def _dense_stage_matrices(self) -> float:
+        """The ``m x m`` arrays of a Ritz step of the block route on THIS rank (:func:`dense_refusal_setting`).
+
+        Two on every rank (the summed pair, the Allreduce buffer of every pass); on the root two more (the
+        Cholesky factor and the eigenvectors, which become the coefficients); and on the rank that estimates
+        the condition number (:meth:`_condition_helper`) or solves the whitened eigenproblem
+        (:meth:`_eigh_helper`) the work array of cuSOLVER's ``syevd``, which asks
+        ``_CUSOLVER_SYEVD_MATRICES`` of them for the eigenvectors and as many for the values alone (measured
+        with ``xsyevd_bufferSize`` on an A100 and a laptop GPU: 4.03 at 2,048 states and above, 4.16 at 1,024,
+        4.75 at 512).
+        """
+
+        matrices = 2.0
+        if self.rank == self.owner:
+            matrices += 2.0
+        if self.rank in {self._condition_helper(), self._eigh_helper()}:
+            matrices += _CUSOLVER_SYEVD_MATRICES
+        return matrices
+
+    def _rank_role(self) -> str:
+        if self.rank == self.owner:
+            return "the root of the sector"
+        if self.rank == self._eigh_helper():
+            return "the rank that solves the eigenproblem of its small solve"
+        if self.rank == self._condition_helper():
+            return "the rank that estimates the condition number of its small solve"
+        return "a rank of the sector"
+
+    def _refuse_dense_stage_that_cannot_fit(self, cp, plan, states: int, columns) -> None:
+        """Stop a run before its first Ritz step where that step's own arrays do not fit this device.
+
+        The arrays of the step are counted, not guessed: the ``m x m`` arrays of
+        :meth:`_dense_stage_matrices` and the buffers of a round of this plan (the send, receive and ``H``
+        buffers and the rotation tile).  They are compared with what the device has free, plus what its pool
+        still holds, after the basis share of this rank and everything else of the run are allocated -- which
+        is all the step can draw on.  A run that fails this check ends in an out-of-memory inside the step
+        (the first solve of a large cell, minutes after its set-up); here it ends with one sentence that names
+        the bytes, the rank count that would hold it (the basis share falls with the rank count, the ``m x m``
+        arrays do not) and, where no rank count would, the state count that is the ceiling of this device.
+        ``PARSEC_CUPY_SECTOR_MEMORY_REFUSAL=off`` keeps the out-of-memory of before.
+
+        Nothing is refused that could have worked: the count is a lower limit of the step's own memory and the
+        comparison is with the free bytes plus the pool's cached ones.  What it cannot catch is a peak that comes
+        before it: the start of the first solve, where an atomic start holds a block of its own that is released
+        before the filter allocates (6.3 GiB for 512 atoms of MgO, 16.8 for 256 of fcc Cu on one node), so the
+        sizes this refusal names are what the subspace stage allows, not what the start of a run allows.
+        """
+
+        if dense_refusal_setting() == "off" or not states:
+            return
+        try:
+            free, total = (int(value) for value in cp.cuda.runtime.memGetInfo())
+            cached = int(cp.get_default_memory_pool().free_bytes())
+        except Exception:  # noqa: BLE001 - a check that cannot read the device refuses nothing
+            return
+        item = np.dtype(np.float64).itemsize
+        matrices = self._dense_stage_matrices()
+        dense = int(matrices * states * states * item)
+        most_sent, most_received = self._round_sizes(plan)
+        tile = max(1, min(plan.own, exchange_bytes() // (8 * states))) * states
+        buffers = int(
+            (most_sent + most_received + plan.rows * max(plan.counts(0)[self.rank], 1) + tile) * item
+        )
+        available = free + cached
+        giga = 1024.0**3
+        share = int(getattr(columns, "nbytes", 0))
+        # The same figures as a NOTE on every rank, whether or not the step fits: a run that is killed by a
+        # time limit inside its first solve leaves no timing.json and no peak, and this line is then all there
+        # is to say what the device held when the step began (the console of every rank keeps it).
+        print(
+            f"NOTE: dense stage of the shared basis on cuda:{self.device} (rank {self.rank} of {self.size}, "
+            f"{self._rank_role()}): {states} states, {matrices:.3g} m x m matrices = {dense / giga:.2f} GiB "
+            f"and {buffers / giga:.2f} GiB of round buffers against {free / giga:.2f} GiB free + "
+            f"{cached / giga:.2f} GiB in the pool, this rank's basis share {share / giga:.2f} GiB of "
+            f"{total / giga:.2f} GiB on the card",
+            file=_stderr(),
+            flush=True,
+        )
+        if dense + buffers <= available:
+            return
+        # Everything the device holds besides this rank's share of the basis and what is free.
+        other = max(0, total - free - cached - share)
+        room = total - other - buffers
+        parts = [
+            f"the first Rayleigh-Ritz step of this sector needs {dense / giga:.1f} GiB of {states} x {states} "
+            f"matrices ({matrices:.3g} of them on this rank, {self._rank_role()}) and {buffers / giga:.1f} GiB "
+            f"of round buffers on cuda:{self.device}, which has {free / giga:.1f} GiB free beside "
+            f"{cached / giga:.1f} GiB in its pool, with {share / giga:.1f} GiB of this rank's share of the "
+            f"basis already on it ({self.size} ranks share the sector)"
+        ]
+        if room > dense > 0 and share > 0:
+            # The largest state count this rank count would hold: the basis share grows as m, these matrices
+            # as m^2 (b x + a x^2 = room, x = m'/m).
+            a, b = float(dense), float(share)
+            factor = (-b + (b * b + 4.0 * a * room) ** 0.5) / (2.0 * a)
+            parts.append(f"about {int(factor * states):,} states would fit on {self.size} ranks")
+        if room - dense > 0 and share > 0:
+            needed = -(-share * self.size // (room - dense))
+            parts.append(
+                f"{needed} ranks of this kind would hold this one (the share of the basis falls with the rank "
+                "count, these matrices do not)"
+            )
+        else:
+            ceiling = (max(0.0, float(room)) / (matrices * item)) ** 0.5
+            parts.append(
+                f"no rank count would hold it: the matrices of the subspace stage alone reach this device at "
+                f"about {int(ceiling):,} states"
+            )
+        raise MemoryError(
+            "; ".join(parts)
+            + ".  Give the calculation more GPUs, or fewer states, or a coarser grid; "
+            "PARSEC_CUPY_SECTOR_MEMORY_REFUSAL=off runs it into the out-of-memory of the step"
+        )
+
+    @staticmethod
+    def _write_matrix(cp, target, matrix, order=None) -> None:
+        """The root's ``matrix`` into ``target`` (Fortran-ordered), its columns in ``order`` where given.
+
+        The gather of the columns is the write itself (``cupy.take`` into
+        ``target``), value for value the fancy index that made an array of
+        its own before.  A matrix that lies in ``target`` already is copied
+        first, since a gather cannot read and write one array.
+        """
+
+        if not isinstance(matrix, cp.ndarray):
+            matrix = cp.asarray(matrix, dtype=cp.float64)
+        if order is None:
+            if matrix.data.ptr != target.data.ptr:
+                target[...] = matrix
+            return
+        index = order if isinstance(order, cp.ndarray) else cp.asarray(np.asarray(order, dtype=np.int64))
+        if matrix.data.ptr == target.data.ptr:
+            matrix = matrix.copy(order="F")
+        cp.take(matrix, index, axis=1, out=target)
+
+    def _coefficient_buffer(self, packed):
+        """The ``m x m`` memory in which the coefficients are broadcast, or ``None`` for a buffer of its own.
+
+        The second matrix of the summed pair under the block route
+        (:func:`coefficient_buffer_policy`), which holds the whitened matrix
+        of the root and nothing any rank reads after the eigensolve.
+        """
+
+        if shared_ritz_route(self.ritz_route) != "block" or coefficient_buffer_policy() != "pair":
+            return None
+        if packed is None or getattr(packed, "ndim", 0) != 3 or not packed.flags.c_contiguous:
+            return None
+        if packed.shape[0] < 2 or packed.shape[1] != packed.shape[2]:
+            return None
+        return packed[1]
 
     def _condition_helper(self) -> int | None:
         """The rank that estimates the condition number of the root's small solve meanwhile, or ``None``.
@@ -1430,11 +1926,11 @@ class MPIShardGroup:
     def _eigh_helper(self) -> int | None:
         """The rank that solves the whitened eigenproblem of the root's small solve, or ``None`` (the root does).
 
-        Under the block route the root's device holds, at that eigensolve,
+        Under the block route the root's device held, at that eigensolve,
         its share of the basis, the summed pair, the Cholesky factor, the
         coefficients' buffer and the eigensolver's copy and work space (five
         ``m x m`` arrays: cuSOLVER's ``syevd`` takes four), while the
-        condition helper holds its spectrum's copy and work and every other
+        condition helper held its spectrum's copy and work and every other
         rank only its pair and the buffer.  At 8,000 atoms of bulk diamond on
         16 A100 (16,006 states) the root then held 70.1 GiB of arrays, the
         helper 64.1 and the others 55.5.  The rank after the condition
@@ -1639,6 +2135,12 @@ class MPIShardGroup:
         Returns ``(None, message, None)`` on every rank when the root's
         solve failed its stability audit.  With ``column_order`` the root
         broadcasts the columns of the coefficients in that order.
+
+        Where the coefficients are broadcast in the memory of the pair's
+        second matrix (:func:`coefficient_buffer_policy`, the default of the
+        block route) the whitened projected Hamiltonian is returned as an
+        empty array on every rank, the root included: its memory now holds
+        the coefficients.
         """
 
         cp, _ = require_cupy()
@@ -1650,6 +2152,8 @@ class MPIShardGroup:
         symmetric = _condition_policy(on_device=True) != "svd"
         helper = self._condition_helper() if on_device and symmetric else None
         solver = self._eigh_helper() if on_device else None
+        # The memory the coefficients are broadcast in: the pair's second matrix, or a buffer of its own.
+        buffer = self._coefficient_buffer(packed)
         if self.rank == self.owner:
             asked, solved = [], []
             try:
@@ -1684,7 +2188,7 @@ class MPIShardGroup:
                 if solver is not None and not solved:
                     # So does the eigh helper for a whitened matrix.
                     self.comm.send(0, dest=solver, tag=_EIGH_TAG)
-            if status is None and column_order is not None:
+            if status is None and column_order is not None and buffer is None:
                 order = np.asarray(column_order, dtype=np.int64)
                 coefficients = coefficients[:, cp.asarray(order) if isinstance(coefficients, cp.ndarray) else order]
         elif self.rank == helper:
@@ -1698,8 +2202,11 @@ class MPIShardGroup:
         eigenvalues = self.comm.bcast(
             None if eigenvalues is None else np.asarray(eigenvalues, dtype=np.float64), root=self.owner
         )
-        coefficients = self._broadcast_matrix(coefficients, states)
-        if self.rank != self.owner:
+        coefficients = self._broadcast_matrix(
+            coefficients, states, into=buffer, order=None if buffer is None else column_order
+        )
+        if self.rank != self.owner or buffer is not None:
+            # The coefficients took the memory of the root's whitened matrix (see _coefficient_buffer).
             whitened = np.zeros((0, 0), dtype=np.float64)
         self.seconds["dense"] += perf_counter() - started
         return eigenvalues, coefficients, whitened
@@ -1788,6 +2295,8 @@ __all__ = [
     "MPIShardGroup",
     "SharedBasis",
     "attach_shared_group",
+    "coefficient_buffer_policy",
+    "dense_refusal_setting",
     "exchange_bytes",
     "row_edges",
     "set_failure_handler",

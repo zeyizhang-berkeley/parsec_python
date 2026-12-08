@@ -8,6 +8,7 @@ and exchange rounds, and the launch reading of the runner.
 
 from concurrent.futures import ThreadPoolExecutor
 import os
+from pathlib import Path
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -248,6 +249,541 @@ class ExchangeRoundTests(unittest.TestCase):
                                                           basis[:, column : column + count])
 
 
+class BasisAllocationReuseTests(unittest.TestCase):
+    """``PARSEC_CUPY_SECTOR_BASIS_REUSE``: the basis of a sector solved again takes the allocation of the one it
+    replaces (M2 of the backlog).
+
+    A rank that owns two sectors of a large cell holds both their bases on its device (measured on 16 A100 at
+    64,000 atoms: two shares of 36.97 GB and 4.9 GB of group buffers of an 85.09 GB card), and a growth of the
+    spectral bracket gave the old allocation of one of them back to the driver and asked for a new one of nearly
+    the same size: 36,734,976,000 B where the allocation just given up was 36,937,728,000 B.  Offered, that
+    allocation serves the new basis and the driver is asked for nothing.
+    """
+
+    def setUp(self):
+        # These are about the reuse alone: the room that one growth needs has its own test below, and with it
+        # every allocation here would be the wider one.
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import SECTOR_GROWTH_RESERVE_ENV
+
+        self.enterContext(patch.dict(os.environ, {SECTOR_GROWTH_RESERVE_ENV: "off"}))
+
+    def _group(self, route="rows", width=4, size=3, rank=0):
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import MPIShardGroup
+
+        group = object.__new__(MPIShardGroup)
+        group.rank, group.size = rank, size
+        group.devices = tuple(range(size))
+        group.device = 0
+        group.local_devices = (0,)
+        group.ritz_route = route
+        group._offered = None
+        group.reused_allocations = 0
+        group._buffers = {}
+        return group
+
+    def _module(self, allocations):
+        """A stand-in for CuPy that counts the allocations it is asked for and views the memory it is given."""
+
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        base = [1 << 40]
+
+        class Memory:
+            def __init__(self, elements):
+                self.size = 8 * int(elements)
+                self.ptr = base[0]
+                base[0] += self.size + (1 << 20)
+
+        class Pointer:
+            def __init__(self, memory, offset=0):
+                self.mem = memory
+                self.ptr = memory.ptr + offset
+
+        class Array:
+            def __init__(self, shape, memptr):
+                self.shape = tuple(int(value) for value in shape)
+                self.size = int(np.prod(self.shape))
+                self.nbytes = 8 * self.size
+                self.ndim = len(self.shape)
+                self.dtype = np.dtype(np.float64)
+                self.data = memptr
+                self.flags = SimpleNamespace(f_contiguous=True)
+
+        def empty(shape, dtype=None, order="F"):
+            shape = (shape,) if isinstance(shape, int) else tuple(shape)
+            allocations.append(int(np.prod(shape)))
+            return Array(shape, Pointer(Memory(int(np.prod(shape)))))
+
+        def ndarray(shape, dtype=None, memptr=None, order="F"):
+            return Array(shape, memptr)
+
+        return SimpleNamespace(empty=empty, ndarray=ndarray, float64=np.float64)
+
+    def test_the_new_basis_takes_the_allocation_of_the_one_it_replaces(self):
+        from parsec_python.acceleration.Eigensolvers import mpi_shared_basis
+
+        allocations = []
+        module = self._module(allocations)
+        group = self._group()
+        layout = ColumnLayout(((0, 4), (4, 8), (8, 12)))
+        with patch.object(mpi_shared_basis, "require_cupy", lambda: (module, None)):
+            first = group.allocate_columns(100, layout)
+            self.assertEqual(allocations, [400])
+            # The growth of this cell: the same rows, one column fewer for this rank.
+            self.assertEqual(group.offer_basis_allocation(first), 400)
+            grown = group.allocate_columns(100, ColumnLayout(((0, 3), (3, 7), (7, 11))))
+            # Nothing was asked of the driver, and the new block lives at the address of the old allocation.
+            self.assertEqual(allocations, [400])
+            self.assertEqual(grown.data.ptr, first.data.ptr)
+            self.assertEqual(grown.shape, (100, 3))
+            self.assertEqual(group.reused_allocations, 1)
+            # The offer is cleared by the allocation that took it: the next one allocates again.
+            self.assertIsNone(group._offered)
+            group.allocate_columns(100, layout)
+            self.assertEqual(allocations, [400, 400])
+
+    def test_a_basis_that_does_not_fit_the_old_allocation_falls_back_to_a_new_one(self):
+        from parsec_python.acceleration.Eigensolvers import mpi_shared_basis
+
+        allocations = []
+        module = self._module(allocations)
+        group = self._group()
+        with patch.object(mpi_shared_basis, "require_cupy", lambda: (module, None)):
+            first = group.allocate_columns(100, ColumnLayout(((0, 4), (4, 8), (8, 12))))
+            self.assertEqual(group.offer_basis_allocation(first), 400)
+            # A growth that really grows beyond the room of the old allocation: six columns of 100 rows.
+            grown = group.allocate_columns(100, ColumnLayout(((0, 6), (6, 12), (12, 18))))
+            self.assertEqual(allocations, [400, 600])
+            self.assertNotEqual(grown.data.ptr, first.data.ptr)
+            self.assertEqual(group.reused_allocations, 0)
+            self.assertIsNone(group._offered)
+            # So does a basis of more rows, which is what a new grid gives.
+            self.assertEqual(group.offer_basis_allocation(first), 400)
+            taller = group.allocate_columns(200, ColumnLayout(((0, 4), (4, 8), (8, 12))))
+            self.assertEqual(allocations, [400, 600, 800])
+            self.assertNotEqual(taller.data.ptr, first.data.ptr)
+
+    def test_the_switch_and_what_cannot_be_offered(self):
+        from parsec_python.acceleration.Eigensolvers import mpi_shared_basis
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import (
+            SECTOR_BASIS_REUSE_ENV, sector_basis_reuse_setting,
+        )
+
+        for value, expected in (("off", "off"), (" AUTO ", "auto"), ("", "auto")):
+            with patch.dict(os.environ, {SECTOR_BASIS_REUSE_ENV: value}):
+                self.assertEqual(sector_basis_reuse_setting(), expected)
+        with patch.dict(os.environ, {SECTOR_BASIS_REUSE_ENV: "yes"}):
+            with self.assertRaisesRegex(ValueError, "must be auto or off"):
+                sector_basis_reuse_setting()
+        allocations = []
+        module = self._module(allocations)
+        group = self._group()
+        layout = ColumnLayout(((0, 4), (4, 8), (8, 12)))
+        with patch.object(mpi_shared_basis, "require_cupy", lambda: (module, None)):
+            first = group.allocate_columns(100, layout)
+            # Off: nothing is offered and the next basis is a new allocation.
+            with patch.dict(os.environ, {SECTOR_BASIS_REUSE_ENV: "off"}):
+                self.assertEqual(group.offer_basis_allocation(first), 0)
+            self.assertIsNone(group._offered)
+            with patch.object(mpi_shared_basis, "require_cupy", lambda: (module, None)):
+                group.allocate_columns(100, layout)
+            self.assertEqual(allocations, [400, 400])
+            # Nothing to offer: no block, and a block whose memory cannot be read (a host array).
+            import numpy as np
+
+            self.assertEqual(group.offer_basis_allocation(None), 0)
+            self.assertEqual(group.offer_basis_allocation(np.zeros((4, 4), order="F")), 0)
+            self.assertIsNone(group._offered)
+
+
+class GrowthReserveTests(unittest.TestCase):
+    """``PARSEC_CUPY_SECTOR_GROWTH_RESERVE``: the room that one growth of the spectral bracket needs.
+
+    The reuse above succeeds only where the allocation of the old basis holds the grown one, and the room that a
+    layout happens to leave is 0 to 26 columns: on the 64,000-atom cell of M2 two of the growing sectors asked
+    for three and five columns more than their allocation held and fell back to a block of their own, which the
+    card could not give.  The room is the solver's own growth law and not a number of this cell.
+    """
+
+    def test_the_room_is_the_law_of_the_solver(self):
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import growth_reserve_columns
+        from parsec_python.acceleration.Eigensolvers.symmetry import regrown_count
+
+        # A rank of the 64,000-atom cell holds 1,313 of the 3,938 states of its sector, over three ranks; the
+        # growth asks for regrown_count(3938, 6) = 4,023 states, 1,341 columns a rank -- 28 more than it holds.
+        self.assertEqual(regrown_count(3938, 6), 4023)
+        reserve = growth_reserve_columns(1313, 6, 3, True)
+        self.assertGreaterEqual(1313 + reserve, -(-4023 // 3))
+        self.assertEqual(reserve, 30)
+        # It is of the order of the 2 % of the law, and the layout of that cell already left 25 columns of it,
+        # so the allocation grows by five columns of 1,338: 0.4 %.
+        self.assertLess(reserve, 0.025 * 1313 + 4)
+        # The share of any count behind that width is covered, whatever the rounding of the two shares.
+        for count in range(3 * 1313 - 2, 3 * 1313 + 1):
+            self.assertGreaterEqual(1313 + reserve, -(-regrown_count(count, 6) // 3))
+        # One device, and a width that no growth can divide: the law holds there too.
+        self.assertGreaterEqual(100 + growth_reserve_columns(100, 6, 1, True), regrown_count(100, 6))
+        self.assertEqual(growth_reserve_columns(0, 6, 3, True), 0)
+        # And no room at all for a sector that keeps its full margin: its growth is by half, which no reserve
+        # carries, so a run whose margins are not cut allocates what it allocates today.
+        self.assertEqual(growth_reserve_columns(1313, 6, 3, False), 0)
+        self.assertEqual(growth_reserve_columns(1313, 6, 3), 30)
+
+    def test_the_switch_and_the_default_increment(self):
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import (
+            DEFAULT_GROWTH_INCREMENT, SECTOR_GROWTH_RESERVE_ENV, growth_reserve_columns,
+            sector_growth_reserve_setting,
+        )
+
+        for value, expected in (("off", "off"), (" AUTO ", "auto"), ("", "auto")):
+            with patch.dict(os.environ, {SECTOR_GROWTH_RESERVE_ENV: value}):
+                self.assertEqual(sector_growth_reserve_setting(), expected)
+        with patch.dict(os.environ, {SECTOR_GROWTH_RESERVE_ENV: "yes"}):
+            with self.assertRaisesRegex(ValueError, "must be auto or off"):
+                sector_growth_reserve_setting()
+        with patch.dict(os.environ, {SECTOR_GROWTH_RESERVE_ENV: "off"}):
+            self.assertEqual(growth_reserve_columns(1313, 6, 3, True), 0)
+        # The default increment is the input's subspace buffer, and a buffer of none still leaves a column.
+        self.assertEqual(DEFAULT_GROWTH_INCREMENT, 6)
+        self.assertGreaterEqual(growth_reserve_columns(1313, 0, 3, True), 1)
+
+    def test_an_allocation_carries_the_room_and_the_first_solve_hands_in_the_buffer(self):
+        import inspect
+
+        from parsec_python.acceleration.Eigensolvers import distributed_state, mpi_shared_basis
+
+        source = inspect.getsource(mpi_shared_basis.MPIShardGroup.allocate_columns)
+        self.assertIn("wanted = max(needed, self.growth_storage(rows, layout))", source)
+        self.assertIn('bool(getattr(self, "growth_reserve_wanted", False))',
+                      inspect.getsource(mpi_shared_basis.MPIShardGroup.growth_storage))
+        # The offer is tested against what this basis needs, with no reserve of its own in it.
+        self.assertIn("if offered is not None and needed and offered[1] >= needed:", source)
+        # The subspace buffer of the run does NOT come from the settings of a sector solve, which carry zero
+        # (symmetry: sector_settings = replace(settings, safety_buffer=0)); it reaches the group from the margin
+        # fitting of the run, which is also what says whether the margin was cut.
+        self.assertNotIn("group.growth_increment = int(getattr(settings",
+                         inspect.getsource(distributed_state))
+        from parsec_python.acceleration.Eigensolvers import symmetry
+
+        marker = inspect.getsource(symmetry.CuPySymmetrySCFEigensolver._mark_growth_reserve)
+        self.assertIn("group.growth_reserve_wanted = bool(int(representation) in cut)", marker)
+        self.assertIn("group.growth_increment = increment", marker)
+        remember = inspect.getsource(symmetry.CuPySymmetrySCFEigensolver._remember_margin_fraction)
+        self.assertIn("self._growth_increment = max(1, int(increment))", remember)
+        self.assertIn("self._mark_growth_reserve(representation)",
+                      inspect.getsource(symmetry.CuPySymmetrySCFEigensolver._run_one_sector))
+
+
+class GrowthServedInPlaceTests(unittest.TestCase):
+    """The two calls must agree: what the first allocation is given is what the grown basis asks for.
+
+    The first run of the reserve served two sectors of the 64,000-atom cell in place and
+    ran out of memory on three ranks of two others, because the grown call asked the old allocation to hold the
+    grown columns **plus a reserve for a further growth** and plus the storage of the grown layout: 1,373
+    columns against the 1,368 the first allocation had.  Since then the offer is tested against what the basis
+    itself needs and a new allocation carries the storage of the layout after one growth, both from the same
+    law, so the test below walks every rank of a group from the first width to the grown one and the offer is
+    taken every time.
+    """
+
+    ROWS = 3_456_000
+
+    def _module(self, allocations):
+        return BasisAllocationReuseTests._module(self, allocations)
+
+    def _group(self, size, rank, increment=6, route="block"):
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import MPIShardGroup
+
+        group = object.__new__(MPIShardGroup)
+        group.rank, group.size = rank, size
+        group.devices = tuple(range(size))
+        group.device = 0
+        group.local_devices = (0,)
+        group.ritz_route = route
+        group._offered = None
+        group.reused_allocations = 0
+        group.reserved_columns = 0
+        group.growth_increment = increment
+        group.growth_reserve_wanted = True
+        group._buffers = {}
+        return group
+
+    @staticmethod
+    def _layout(count, size):
+        from parsec_python.acceleration.Eigensolvers.distributed_state import ColumnLayout
+
+        width = -(-int(count) // int(size))
+        edges = [min(int(count), index * width) for index in range(int(size) + 1)]
+        edges[-1] = int(count)
+        return ColumnLayout(tuple(zip(edges[:-1], edges[1:])))
+
+    def _walk(self, count, size, increment=6, route="block"):
+        """Allocate at ``count``, offer, allocate at the grown count: the columns each call asked the driver for."""
+
+        from parsec_python.acceleration.Eigensolvers import mpi_shared_basis
+        from parsec_python.acceleration.Eigensolvers.symmetry import regrown_count
+
+        grown = regrown_count(count, increment)
+        asked = []
+        for rank in range(size):
+            allocations = []
+            module = self._module(allocations)
+            group = self._group(size, rank, increment, route)
+            with patch.object(mpi_shared_basis, "require_cupy", lambda: (module, None)):
+                first = group.allocate_columns(self.ROWS, self._layout(count, size))
+                self.assertEqual(group.offer_basis_allocation(first), allocations[0])
+                second = group.allocate_columns(self.ROWS, self._layout(grown, size))
+                self.assertEqual(group.reused_allocations, 1, f"rank {rank} of {size} did not take the offer")
+                self.assertEqual(second.data.ptr, first.data.ptr)
+                self.assertEqual(len(allocations), 1, f"rank {rank} of {size} asked the driver twice")
+            asked.append(allocations[0] // self.ROWS)
+        return grown, asked
+
+    def test_every_rank_of_the_cells_sectors_takes_the_offer(self):
+        # The four growing sectors of the 64,000-atom cell, each shared by three ranks, with the counts from the
+        # run's own notes and refusals (3,938 -> 4,023, 3,905 -> 3,990, 3,901 -> 3,986, 3,923 -> 4,008).
+        for count, expected in ((3938, 4023), (3905, 3990), (3901, 3986), (3923, 4008)):
+            with self.subTest(count=count):
+                grown, asked = self._walk(count, 3)
+                self.assertEqual(grown, expected)
+                # Every allocation holds the grown share of its rank, and no more than a few columns above it.
+                share = -(-grown // 3)
+                self.assertTrue(all(share <= columns <= share + 40 for columns in asked), (asked, share))
+        # The two sectors that have two ranks each, and the one sector of a cell without symmetry on sixteen.
+        for size in (2, 3, 16):
+            with self.subTest(size=size):
+                self._walk(3938, size)
+        # Counts that no rank count divides, and a subspace buffer of another size.
+        for count in (3937, 3939, 4000, 101):
+            with self.subTest(count=count):
+                self._walk(count, 3)
+        for increment in (1, 6, 20):
+            with self.subTest(increment=increment):
+                self._walk(3938, 3, increment=increment)
+        # The routes that keep the columns alone take the offer as well.
+        self._walk(3938, 3, route="rows")
+
+    def test_what_the_reserve_costs_on_the_cell(self):
+        # One rank's share of the 64,000-atom cell: 1,338 columns today, 1,366 with the room of one growth.
+        from parsec_python.acceleration.Eigensolvers import mpi_shared_basis
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import SECTOR_GROWTH_RESERVE_ENV
+
+        today, reserved = [], []
+        for store, environment in ((today, {SECTOR_GROWTH_RESERVE_ENV: "off"}), (reserved, {})):
+            allocations = []
+            module = self._module(allocations)
+            group = self._group(3, 0)
+            with patch.dict(os.environ, environment),                     patch.object(mpi_shared_basis, "require_cupy", lambda: (module, None)):
+                group.allocate_columns(self.ROWS, self._layout(3938, 3))
+            store.append(allocations[0] // self.ROWS)
+        # The synthetic layout here has equal shares, where a row block needs no room of its own, so the two
+        # numbers are the columns alone: 1,313 today and 30 more with the room of one growth (the growth of a
+        # share, 29 columns, and the one column that covers the rounding of the grown layout).
+        self.assertEqual(today, [1313])
+        self.assertEqual(reserved, [1343])
+        self.assertEqual(reserved[0] - today[0], -(-(4023 - 3938) // 3) + 1)
+        # On the run's own layout, whose shares differ and whose row block therefore takes 25 columns of room,
+        # the same rule gives 1,369 columns where today's allocation holds 1,338: 31 columns, 2.3 % of a block,
+        # 0.86 GB a block and 1.71 GB on a card that holds two of them.  Two blocks and the group's buffers then
+        # stand at 80.7 GB of the 85.09 a card has -- which is where the run that failed stood through its whole
+        # first step (80.5 to 80.8 GB), so the room is inside what the cell has to spare.
+        self.assertAlmostEqual(31 * self.ROWS * 8 / 1e9, 0.857, places=3)
+        self.assertAlmostEqual((2 * 1369 * self.ROWS * 8 + 4.9e9) / 1e9, 80.6, places=1)
+
+
+class GrowthReserveThroughTheRunnerTests(unittest.TestCase):
+    """The whole way from the margin fitting to the two allocations, as the runner walks it.
+
+    The unit tests above hand ``allocate_columns`` its inputs; the run does not.  ``_fit_sector_margins`` runs on
+    the root alone and fills ``_margin_cut`` there, while a worker only answers the ``sector_margin`` command
+    with the fraction of its own devices -- and kept nothing of it before 2026-12-07.  So on every worker the
+    room of one growth was "not worth taking", the first bases were allocated without it, and the growths of the
+    64,000-atom cell were refused for want of three to five columns (2.7 node-hours).  This test
+    walks the real pieces: the command handler of the runner, the mark it leaves on the group, and the two
+    allocations of every rank of this cell's placement.
+    """
+
+    ROWS = 3_456_000
+    #: The placement of the 64,000-atom cell (its parsec.out): ten weighted sectors over sixteen ranks.
+    PLACEMENT = {4: (0, 1), 0: (2, 3, 4), 6: (2, 3, 4), 1: (5, 6, 7), 7: (5, 6, 7), 2: (8, 9, 10),
+                 8: (8, 9, 10), 3: (11, 12, 13), 9: (11, 12, 13), 5: (14, 15)}
+    #: The first counts of its growing sectors and the counts their growth asked for (the run's own notes).
+    COUNTS = {1: (3938, 4023), 3: (3923, 4008), 0: (3981, 3990), 2: (3977, 3986)}
+
+    def _solver(self, rank, groups):
+        from parsec_python.acceleration.Eigensolvers.symmetry import CuPySymmetrySCFEigensolver
+
+        solver = object.__new__(CuPySymmetrySCFEigensolver)
+        solver._owned_representations = tuple(sorted(groups))
+        solver._operators = [
+            SimpleNamespace(_mpi_shared_group=groups[sector]) if sector in groups else None
+            for sector in range(10)
+        ]
+        return solver
+
+    def _group(self, size, rank):
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import MPIShardGroup
+
+        group = object.__new__(MPIShardGroup)
+        group.rank, group.size = rank, size
+        group.devices = tuple(range(size))
+        group.device = 0
+        group.local_devices = (0,)
+        group.ritz_route = "block"
+        group._offered = None
+        group.reused_allocations = 0
+        group.reserved_columns = 0
+        group.growth_increment = 0   # as a rank starts: the run's own value arrives with the margin fitting
+        group.growth_reserve_wanted = False
+        group.sector = None
+        group._allocation_said = True   # the line of a first allocation is tested separately
+        group._buffers = {}
+        return group
+
+    def test_every_rank_of_the_cells_placement_serves_its_growth_in_place(self):
+        import io
+        from contextlib import redirect_stderr
+
+        from parsec_python.acceleration.Eigensolvers import mpi_shared_basis
+        from parsec_python.acceleration.experimental.mpi_scf import MPISectorContext
+
+        walk = GrowthServedInPlaceTests
+        for sector, (count, grown) in self.COUNTS.items():
+            ranks = self.PLACEMENT[sector]
+            for rank in ranks:
+                with self.subTest(sector=sector, rank=rank):
+                    group = self._group(len(ranks), ranks.index(rank))
+                    solver = self._solver(rank, {sector: group})
+                    # The command of the runner, as the root's margin fitting asks it of this rank: its devices
+                    # hold six tenths of the margin, so the counts of its sectors are cut.
+                    context = object.__new__(MPISectorContext)
+                    with patch.object(type(solver), "_margin_fraction_local", lambda *_a, **_k: 0.6):
+                        answer = context._apply(solver, "sector_margin", ([0] * 10, [count] * 10, 6), None)
+                    self.assertAlmostEqual(answer, 0.6)
+                    self.assertIn(sector, getattr(solver, "_margin_cut", {}))
+                    # The solve of the sector marks its group, and then the two allocations must agree.
+                    solver._mark_growth_reserve(sector)
+                    self.assertTrue(group.growth_reserve_wanted)
+                    self.assertEqual(group.sector, sector)
+                    # The subspace buffer of the run travelled with the fraction, so the room is the law's.
+                    self.assertEqual(group.growth_increment, 6)
+                    allocations = []
+                    module = walk._module(self, allocations)
+                    with patch.object(mpi_shared_basis, "require_cupy", lambda: (module, None)):
+                        stream = io.StringIO()
+                        with redirect_stderr(stream):
+                            first = group.allocate_columns(self.ROWS, walk._layout(count, len(ranks)))
+                            group.offer_basis_allocation(first)
+                            second = group.allocate_columns(self.ROWS, walk._layout(grown, len(ranks)))
+                    self.assertEqual(group.reused_allocations, 1,
+                                     f"sector {sector} rank {rank} did not take the offer")
+                    self.assertEqual(second.data.ptr, first.data.ptr)
+                    self.assertEqual(len(allocations), 1)
+
+    def test_a_rank_that_keeps_its_full_margin_records_nothing(self):
+        from parsec_python.acceleration.experimental.mpi_scf import MPISectorContext
+
+        group = self._group(3, 0)
+        solver = self._solver(5, {1: group})
+        context = object.__new__(MPISectorContext)
+        with patch.object(type(solver), "_margin_fraction_local", lambda *_a, **_k: 1.0):
+            self.assertAlmostEqual(context._apply(solver, "sector_margin", ([0] * 10, [3938] * 10, 6), None), 1.0)
+        self.assertEqual(getattr(solver, "_margin_cut", {}), {})
+        solver._mark_growth_reserve(1)
+        self.assertFalse(group.growth_reserve_wanted)
+
+    def test_the_first_allocation_of_a_share_says_what_it_holds(self):
+        import io
+        from contextlib import redirect_stderr
+
+        from parsec_python.acceleration.Eigensolvers import mpi_shared_basis
+
+        walk = GrowthServedInPlaceTests
+        for wanted, expected in ((True, "taken"), (False, "not taken")):
+            group = self._group(3, 0)
+            group.growth_reserve_wanted = wanted
+            group.sector = 1
+            group.growth_increment = 6   # as the margin fitting of the run told it
+            group._allocation_said = False
+            allocations = []
+            module = walk._module(self, allocations)
+            with patch.object(mpi_shared_basis, "require_cupy", lambda: (module, None)):
+                stream = io.StringIO()
+                with redirect_stderr(stream):
+                    group.allocate_columns(self.ROWS, walk._layout(3938, 3))
+                    group.allocate_columns(self.ROWS, walk._layout(3938, 3))
+            text = stream.getvalue()
+            self.assertEqual(text.count("NOTE: sector 1 on rank 0 of 3 allocates"), 1, text)
+            self.assertIn(f"the room of one growth {expected}", text)
+            self.assertIn("subspace buffer 6", text)
+            if wanted:
+                # 30 columns with the buffer of the run, where a buffer of zero would reserve 28: the law is
+                # the increment and 2 % of the count (a run printed "subspace buffer 0").
+                self.assertIn("allocates 1343 columns for its 1313 (30 of room)", text)
+            self.assertIn("of room)", text)
+
+
+class BasisAllocationReuseOnADeviceTests(unittest.TestCase):
+    """The same reuse on a real device: the memory of the replaced basis serves the new one and the pool is
+    asked for nothing (``PARSEC_CUPY_SECTOR_BASIS_REUSE``)."""
+
+    def setUp(self):
+        from parsec_python.acceleration.backends.cupy import cupy_available
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import SECTOR_GROWTH_RESERVE_ENV
+
+        if not cupy_available():
+            self.skipTest("CuPy and a CUDA device are required")
+        # As above: the reuse alone, so that the addresses and the pool's bytes are those of the plain blocks.
+        self.enterContext(patch.dict(os.environ, {SECTOR_GROWTH_RESERVE_ENV: "off"}))
+
+    def _group(self):
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import MPIShardGroup
+
+        group = object.__new__(MPIShardGroup)
+        group.rank, group.size = 0, 1
+        group.devices = (0,)
+        group.device = 0
+        group.local_devices = (0,)
+        group.ritz_route = "rows"
+        group._offered = None
+        group.reused_allocations = 0
+        group._buffers = {}
+        return group
+
+    def test_the_replacement_keeps_the_address_and_the_pool_does_not_grow(self):
+        import cupy as cp
+
+        group = self._group()
+        pool = cp.get_default_memory_pool()
+        with cp.cuda.Device(0):
+            pool.free_all_blocks()
+            first = group.allocate_columns(4096, ColumnLayout(((0, 8),)))
+            first[...] = 1.0
+            cp.cuda.get_current_stream().synchronize()
+            address, held = int(first.data.ptr), int(pool.total_bytes())
+            self.assertEqual(group.offer_basis_allocation(first), 4096 * 8)
+            # The basis itself is gone; the offer holds its memory, as the window between the two does.
+            del first
+            grown = group.allocate_columns(4096, ColumnLayout(((0, 7),)))
+            self.assertEqual(int(grown.data.ptr), address)
+            self.assertEqual(int(pool.total_bytes()), held)
+            self.assertEqual(group.reused_allocations, 1)
+            self.assertIsNone(group._offered)
+            # It is an ordinary basis: every column of it is written before it is read.
+            grown[...] = 2.0
+            cp.cuda.get_current_stream().synchronize()
+            self.assertTrue(bool((grown == 2.0).all()))
+            # One that does not fit comes from the pool, at another address.
+            self.assertEqual(group.offer_basis_allocation(grown), 4096 * 8)
+            wider = group.allocate_columns(4096, ColumnLayout(((0, 12),)))
+            self.assertNotEqual(int(wider.data.ptr), address)
+            self.assertEqual(group.reused_allocations, 1)
+            del grown, wider
+            pool.free_all_blocks()
+
+
 class SettingTests(unittest.TestCase):
     def test_transport_and_buffer_settings(self):
         with patch.dict(os.environ, {"MPICH_GPU_SUPPORT_ENABLED": "1"}, clear=False):
@@ -395,7 +931,7 @@ class SharedRitzRoundsTests(unittest.TestCase):
         self.matrix = generator.standard_normal((self.rows, self.states))
 
     def run_ranks(self, route, matrix, *, per_round=None, helper=None, failing_rank=None, world=None, padded=False,
-                  orthonormal=False, eigh=None):
+                  orthonormal=False, eigh=None, settings=None):
         import cupy as cp
         import cupyx.scipy.sparse as csp
         import numpy as np
@@ -441,13 +977,14 @@ class SharedRitzRoundsTests(unittest.TestCase):
                 plan = _RowExchange(group, layout, self.rows, group._round_width(self.rows))
                 needed = int(SectorDeviceGroup._room(block) < plan.block_storage()[1])
                 return (np.asarray(values), local, cp.asnumpy(rotated.local), layout,
-                        (group.separate_row_blocks, same, needed))
+                        (group.separate_row_blocks, same, needed), int(getattr(_whitened, "size", 0)))
 
         environment = {"PARSEC_MPI_SHARED_RITZ": route}
         if helper is not None:
             environment["PARSEC_CUPY_RITZ_CONDITION_HELPER"] = helper
         if eigh is not None:
             environment["PARSEC_MPI_SHARED_EIGH_HELPER"] = eigh
+        environment.update(settings or {})
         if per_round is not None:
             environment["PARSEC_MPI_SHARED_EXCHANGE_BYTES"] = str(8 * self.rows * per_round)
         with patch.dict(os.environ, environment):
@@ -462,7 +999,7 @@ class SharedRitzRoundsTests(unittest.TestCase):
 
         layout = results[0][3]
         basis = np.empty((results[0][2].shape[0], layout.columns))
-        for rank, (_values, _local, rotated, _layout, _blocks) in enumerate(results):
+        for rank, (_values, _local, rotated, _layout, _blocks, *_rest) in enumerate(results):
             for column, offset, count in layout.spans(rank):
                 basis[:, column : column + count] = rotated[:, offset : offset + count]
         return basis
@@ -563,6 +1100,74 @@ class SharedRitzRoundsTests(unittest.TestCase):
                         np.testing.assert_array_equal(ours[0], theirs[0])
                         np.testing.assert_array_equal(ours[2], theirs[2])
 
+    def test_the_coefficients_in_the_pair_and_the_lean_scratch_change_no_bit(self):
+        """The two memory settings of the dense stage: the same Ritz values and the same rotated columns."""
+
+        import numpy as np
+
+        before = self.run_ranks("block", self.matrix, per_round=5, padded=True, settings={
+            "PARSEC_MPI_SHARED_COEFFICIENT_BUFFER": "own", "PARSEC_CUPY_RITZ_DENSE_SCRATCH": "full"})
+        for buffer in ("own", "pair"):
+            for scratch in ("full", "lean"):
+                with self.subTest(buffer=buffer, scratch=scratch):
+                    results = self.run_ranks("block", self.matrix, per_round=5, padded=True, settings={
+                        "PARSEC_MPI_SHARED_COEFFICIENT_BUFFER": buffer,
+                        "PARSEC_CUPY_RITZ_DENSE_SCRATCH": scratch})
+                    for ours, theirs in zip(results, before):
+                        np.testing.assert_array_equal(ours[0], theirs[0])
+                        np.testing.assert_array_equal(ours[2], theirs[2])
+                    # The whitened projected Hamiltonian: the root keeps it with a buffer of its own and
+                    # hands back an empty array where the coefficients took its memory.
+                    self.assertEqual(results[0][5] > 0, buffer == "own")
+                    self.assertEqual([ours[5] for ours in results[1:]], [0] * (self.size - 1))
+        # The fallback of a refused step takes the same two settings (the factor of every pass is
+        # broadcast in the memory of its overlap).
+        for buffer in ("own", "pair"):
+            with self.subTest(buffer=buffer, orthonormal=True):
+                results = self.run_ranks("block", self.matrix, per_round=5, padded=True, orthonormal=True,
+                                         settings={"PARSEC_MPI_SHARED_COEFFICIENT_BUFFER": buffer})
+                reference = self.run_ranks("block", self.matrix, per_round=5, padded=True, orthonormal=True,
+                                           settings={"PARSEC_MPI_SHARED_COEFFICIENT_BUFFER": "own",
+                                                     "PARSEC_CUPY_RITZ_DENSE_SCRATCH": "full"})
+                for ours, theirs in zip(results, reference):
+                    np.testing.assert_array_equal(ours[0], theirs[0])
+                    np.testing.assert_array_equal(ours[2], theirs[2])
+
+    def test_a_broadcast_into_a_given_buffer_takes_no_array_of_its_own(self):
+        import cupy as cp
+        import numpy as np
+
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import MPIShardGroup
+
+        world = _ThreadWorld(self.size)
+        states = 23
+        generator = np.random.default_rng(31)
+        matrix = cp.asfortranarray(cp.asarray(generator.standard_normal((states, states))))
+        order = generator.permutation(states)
+
+        def run(rank):
+            with cp.cuda.Device(0):
+                class Operator:
+                    effective_potential = cp.zeros(1)
+
+                group = MPIShardGroup(_ThreadComm(world, rank), Operator(), transport="host", ritz_route="block")
+                pair = cp.zeros((2, states, states), dtype=cp.float64)
+                given = group._coefficient_buffer(pair)
+                result = group._broadcast_matrix(matrix if rank == group.owner else None, states,
+                                                 into=given, order=order)
+                return (cp.asnumpy(result), result.flags.f_contiguous,
+                        result.data.ptr == pair[1].data.ptr, cp.asnumpy(pair[0]).any())
+
+        with patch.dict(os.environ, {"PARSEC_MPI_SHARED_RITZ": "block"}):
+            with ThreadPoolExecutor(self.size) as pool:
+                results = list(pool.map(run, range(self.size)))
+        expected = cp.asnumpy(matrix)[:, order]
+        for values, fortran, same, touched in results:
+            np.testing.assert_array_equal(values, expected)
+            self.assertTrue(fortran)
+            self.assertTrue(same)
+            self.assertFalse(touched)
+
     def test_an_error_of_one_rank_goes_to_the_failure_handler(self):
         import threading
 
@@ -612,6 +1217,175 @@ class SharedRitzRoundsTests(unittest.TestCase):
         finally:
             mpi_shared_basis.set_failure_handler(None)
         self.assertEqual(calls, [])
+
+
+class _PlainComm:
+    """A communicator that only knows its rank and size (the refusal below makes no collective call)."""
+
+    def __init__(self, rank, size):
+        self.rank, self.size = rank, size
+
+
+class SharedDenseRefusalTests(unittest.TestCase):
+    """A run whose first Ritz step cannot fit the device is refused with the numbers (PARSEC_CUPY_SECTOR_MEMORY_REFUSAL)."""
+
+    rows, states, size = 2048, 97, 4
+
+    def setUp(self):
+        from parsec_python.acceleration.backends.cupy import cupy_available
+
+        if not cupy_available():
+            self.skipTest("CuPy and a CUDA device are required")
+
+    def group(self, rank):
+        import cupy as cp
+
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import MPIShardGroup
+
+        class Operator:
+            effective_potential = cp.zeros(1)
+
+        return MPIShardGroup(_PlainComm(rank, self.size), Operator(), transport="host", ritz_route="block")
+
+    def test_the_setting_is_auto_or_off(self):
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import dense_refusal_setting
+
+        self.assertEqual(dense_refusal_setting(), "auto")
+        with patch.dict(os.environ, {"PARSEC_CUPY_SECTOR_MEMORY_REFUSAL": "off"}):
+            self.assertEqual(dense_refusal_setting(), "off")
+        with patch.dict(os.environ, {"PARSEC_CUPY_SECTOR_MEMORY_REFUSAL": "maybe"}):
+            with self.assertRaises(ValueError):
+                dense_refusal_setting()
+
+    def test_the_matrices_counted_per_rank_kind(self):
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import _CUSOLVER_SYEVD_MATRICES
+
+        with patch.dict(os.environ, {"PARSEC_MPI_SHARED_RITZ": "block"}):
+            counted = [self.group(rank)._dense_stage_matrices() for rank in range(self.size)]
+        # The root: the pair, the factor and the eigenvectors; its two helpers: the pair and cuSOLVER's work
+        # array; every other rank: the pair alone.
+        self.assertEqual(counted, [4.0, 2.0 + _CUSOLVER_SYEVD_MATRICES, 2.0 + _CUSOLVER_SYEVD_MATRICES, 2.0])
+        with patch.dict(os.environ, {"PARSEC_MPI_SHARED_RITZ": "block",
+                                     "PARSEC_MPI_SHARED_EIGH_HELPER": "off",
+                                     "PARSEC_CUPY_RITZ_CONDITION_HELPER": "off"}):
+            self.assertEqual([self.group(rank)._dense_stage_matrices() for rank in range(self.size)],
+                             [4.0, 2.0, 2.0, 2.0])
+
+    def refuse(self, rank, free_bytes, total_bytes, cached_bytes=0):
+        """Run the check with the driver's figures and the pool's cached bytes given, not read.
+
+        The check adds what CuPy's pool still holds to the free bytes, and a process that has run
+        other tests before this one has a pool full of cached blocks (on an A100 enough to make any
+        of these cases fit), so the pool is given here as well.
+        """
+
+        import cupy as cp
+
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import _RowExchange
+
+        group = self.group(rank)
+        layout = group.column_layout(uniform_filter_blocks(self.states, 6, 10))
+        plan = _RowExchange(group, layout, self.rows, group._round_width(self.rows))
+        columns = cp.zeros((self.rows, layout.widths[rank]), dtype=cp.float64, order="F")
+        pool = SimpleNamespace(free_bytes=lambda: int(cached_bytes))
+        with patch.object(cp.cuda.runtime, "memGetInfo", lambda: (free_bytes, total_bytes)), \
+                patch.object(cp, "get_default_memory_pool", lambda: pool):
+            group._refuse_dense_stage_that_cannot_fit(cp, plan, self.states, columns)
+
+    def test_a_step_that_fits_is_not_refused(self):
+        import contextlib
+        import io
+
+        with patch.dict(os.environ, {"PARSEC_MPI_SHARED_RITZ": "block"}):
+            for rank in range(self.size):
+                printed = io.StringIO()
+                with contextlib.redirect_stderr(printed):
+                    self.refuse(rank, 16 << 30, 32 << 30)
+                # The numbers are a NOTE of every rank whether or not the step fits (a run killed inside
+                # its first solve leaves nothing else behind).
+                note = printed.getvalue()
+                self.assertIn("dense stage of the shared basis", note)
+                self.assertIn("97 states", note)
+                self.assertIn("round buffers against", note)
+            # The cached bytes of the pool count as available: a step that the driver's free bytes
+            # alone would refuse is not refused where the pool holds enough for it (which is why the
+            # run of these tests on an A100, in a process whose pool was full, refused nothing).
+            for rank in range(self.size):
+                self.refuse(rank, 1 << 20, 24 << 30, cached_bytes=16 << 30)
+
+    def test_a_step_that_cannot_fit_is_refused_with_the_numbers(self):
+        with patch.dict(os.environ, {"PARSEC_MPI_SHARED_RITZ": "block"}):
+            # Free memory below the round buffers of this plan: every rank refuses.
+            for rank in range(self.size):
+                with self.subTest(rank=rank):
+                    with self.assertRaises(MemoryError) as caught:
+                        self.refuse(rank, 1 << 20, 24 << 30)
+                    message = str(caught.exception)
+                    self.assertIn("97 x 97 matrices", message)
+                    self.assertIn("round buffers", message)
+                    self.assertIn("ranks share the sector", message)
+                    self.assertIn("PARSEC_CUPY_SECTOR_MEMORY_REFUSAL=off", message)
+            # A device whose matrices alone would not fit at any rank count says so.
+            with self.assertRaises(MemoryError) as caught:
+                self.refuse(0, 1 << 20, (1 << 20) + (1 << 10))
+            self.assertIn("no rank count", str(caught.exception))
+            # The switch off keeps the former out-of-memory.
+            with patch.dict(os.environ, {"PARSEC_CUPY_SECTOR_MEMORY_REFUSAL": "off"}):
+                self.refuse(0, 1 << 20, 24 << 30)
+
+
+class OneMemoryRefusalSwitchTests(unittest.TestCase):
+    """``PARSEC_CUPY_SECTOR_MEMORY_REFUSAL`` is one switch with one reader, and it governs both refusals.
+
+    The refusal before a growth of the spectral bracket (``symmetry``, the resident state vectors) and the refusal
+    before the first Rayleigh-Ritz step of a shared basis (this module, the ``m x m`` matrices and round buffers)
+    were written on two branches with the same variable name and a reader each.  At the integration of 7 December
+    2026 the second was made to call the first, so that a user who turns the switch off turns both off and a value
+    the switch does not know is refused once, in one place.
+    """
+
+    def readers(self):
+        from parsec_python.acceleration.Eigensolvers.mpi_shared_basis import dense_refusal_setting
+        from parsec_python.acceleration.Eigensolvers.symmetry import sector_memory_refusal_setting
+
+        return sector_memory_refusal_setting, dense_refusal_setting
+
+    def test_both_refusals_read_the_same_value(self):
+        states, dense = self.readers()
+        for value, expected in ((None, "auto"), ("auto", "auto"), ("off", "off"), ("OFF", "off"), ("", "auto")):
+            environment = {} if value is None else {"PARSEC_CUPY_SECTOR_MEMORY_REFUSAL": value}
+            with patch.dict(os.environ, environment, clear=value is None):
+                self.assertEqual(states(), expected)
+                self.assertEqual(dense(), expected)
+
+    def test_both_refuse_a_value_the_switch_does_not_know(self):
+        states, dense = self.readers()
+        with patch.dict(os.environ, {"PARSEC_CUPY_SECTOR_MEMORY_REFUSAL": "maybe"}):
+            for reader in (states, dense):
+                with self.assertRaises(ValueError) as raised:
+                    reader()
+                # The one message, from the one reader, naming the variable the user set.
+                self.assertIn("PARSEC_CUPY_SECTOR_MEMORY_REFUSAL", str(raised.exception))
+
+    def test_the_dense_reader_is_the_state_reader(self):
+        """Not two readers that agree: the second delegates, so a change of contract cannot part them."""
+
+        states, dense = self.readers()
+        import parsec_python.acceleration.Eigensolvers.symmetry as symmetry_module
+
+        with patch.object(symmetry_module, "sector_memory_refusal_setting", lambda: "sentinel"):
+            self.assertEqual(dense(), "sentinel")
+
+    def test_the_variable_name_lives_in_one_place(self):
+        from parsec_python.acceleration.Eigensolvers import mpi_shared_basis
+        from parsec_python.acceleration.Eigensolvers.symmetry import SECTOR_MEMORY_REFUSAL_ENV
+
+        self.assertEqual(SECTOR_MEMORY_REFUSAL_ENV, "PARSEC_CUPY_SECTOR_MEMORY_REFUSAL")
+        source = Path(mpi_shared_basis.__file__).read_text(encoding="utf-8")
+        # The name may be named in prose (the docstring of dense_refusal_setting says which switch it reads),
+        # but this module must not read the environment for it any more.
+        self.assertNotIn('os.environ.get("PARSEC_CUPY_SECTOR_MEMORY_REFUSAL"', source)
+        self.assertNotIn("os.environ.get('PARSEC_CUPY_SECTOR_MEMORY_REFUSAL'", source)
 
 
 class ShiftedCholeskyTests(unittest.TestCase):
@@ -714,8 +1488,68 @@ class ShiftedCholeskyTests(unittest.TestCase):
                 np.testing.assert_array_equal(cp.asnumpy(left), cp.asnumpy(right))
             # The whitened matrix is left as it was handed over.
             np.testing.assert_array_equal(handed[0], cp.asnumpy(beside[2]))
-            # The given arrays now hold the symmetric matrices.
-            np.testing.assert_array_equal(cp.asnumpy(given[0]), cp.asnumpy(cp.tril(pair[0]) + cp.tril(pair[0], -1).T))
+            # The given arrays now hold the symmetric matrices.  (With the lean scratch, the default of
+            # this solve since 2026-12-07, the first of them holds the audit product instead, since the
+            # audit is formed in its memory: test_the_lean_dense_scratch_changes_no_bit, which also shows
+            # that the values, the coefficients and the whitened matrix are those of this one bit for bit.)
+            with patch.dict(os.environ, {"PARSEC_CUPY_RITZ_DENSE_SCRATCH": "full"}):
+                full = cp.ascontiguousarray(pair.copy())
+                solve_whitened_ritz_on_device(full[0], full[1], overwrite_grams=True)
+            np.testing.assert_array_equal(cp.asnumpy(full[0]), cp.asnumpy(cp.tril(pair[0]) + cp.tril(pair[0], -1).T))
+
+    def test_the_lean_dense_scratch_changes_no_bit(self):
+        """The factor read Fortran-ordered, the back solve with its transpose and the audit in tiles."""
+
+        from parsec_python.acceleration.backends.cupy import cupy_available
+
+        if not cupy_available():
+            self.skipTest("CuPy and a CUDA device are required")
+        import cupy as cp
+        import numpy as np
+
+        from parsec_python.acceleration.Eigensolvers.rayleigh_ritz import (
+            GeneralizedRitzStabilityError,
+            dense_scratch_lean,
+            solve_whitened_ritz_on_device,
+        )
+
+        generator = np.random.default_rng(17)
+        states = 61
+        matrix = cp.asarray(self.basis(700, states, 1.0e4))
+        hamiltonian = cp.asarray(np.diag(generator.uniform(-3.0, 5.0, 700)))
+        pair = cp.ascontiguousarray(
+            cp.stack((cp.tril(matrix.T @ matrix), cp.tril(matrix.T @ (hamiltonian @ matrix))))
+        )
+        results = {}
+        for scratch in ("full", "lean"):
+            with patch.dict(os.environ, {"PARSEC_CUPY_RITZ_DENSE_SCRATCH": scratch}):
+                self.assertEqual(dense_scratch_lean(), scratch == "lean")
+                given = cp.ascontiguousarray(pair.copy())
+                values, coefficients, whitened = solve_whitened_ritz_on_device(
+                    given[0], given[1], overwrite_grams=True)
+                # The whitened matrix is the second given array with either scratch.
+                self.assertEqual(whitened.data.ptr, given[1].data.ptr)
+                results[scratch] = (cp.asnumpy(values), cp.asnumpy(coefficients), cp.asnumpy(whitened),
+                                    cp.asnumpy(given[0]))
+        # The values, the coefficients and the whitened matrix: bit for bit those of the full scratch.
+        for ours, theirs in zip(results["lean"][:3], results["full"][:3]):
+            np.testing.assert_array_equal(ours, theirs)
+        # The first given array holds |C.T S C - I| of that solve, where the full scratch left the
+        # symmetric overlap: every entry inside the audit's limit, against an overlap of order one.
+        self.assertLess(np.abs(results["lean"][3]).max(), 5.0e-10)
+        np.testing.assert_array_equal(results["full"][3], results["full"][3].T)
+        self.assertGreater(np.abs(results["full"][3]).max(), 1.0e-3)
+        # An overlap beyond the condition limit is refused with either scratch.
+        ill = cp.asarray(self.basis(600, 40, 1.0e5))
+        for scratch in ("full", "lean"):
+            with patch.dict(os.environ, {"PARSEC_CUPY_RITZ_DENSE_SCRATCH": scratch}):
+                with self.assertRaises(GeneralizedRitzStabilityError):
+                    solve_whitened_ritz_on_device(
+                        cp.ascontiguousarray(ill.T @ ill), cp.ascontiguousarray(ill.T @ ill),
+                        overwrite_grams=True)
+        with patch.dict(os.environ, {"PARSEC_CUPY_RITZ_DENSE_SCRATCH": "neither"}):
+            with self.assertRaises(ValueError):
+                dense_scratch_lean()
 
     def test_the_eigensolve_and_the_transposition_in_place_change_no_bit(self):
         from parsec_python.acceleration.backends.cupy import cupy_available

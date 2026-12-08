@@ -419,8 +419,14 @@ class UnitSCFTests(unittest.TestCase):
             self.assert_same(_run(coarse, {"PARSEC_ORBITAL_IRREPS": "once", "PARSEC_ORBITAL_IRREP_ROWS": "sector"}),
                              _run(coarse, {"PARSEC_ORBITAL_IRREPS": "off"}), "Ge5 coarse chebdav once",
                              energy=1.0e-7, level=1.0e-7, force=1.0e-6)
-        # ARPACK filters nothing: refused before the SCF
-        arpack = replace(self.ge5, eigensolver=replace(self.ge5.eigensolver, method="arpack"))
+        # ARPACK filters nothing: refused before the SCF.  The automatic Chebyshev degree goes with the method, as
+        # the input reader does it (Input/parsec_input.py, "if not filtering"): since the automatic degree rule of 2026-12-07
+        # a fixture that names no Chebyshev_Degree carries automatic_filter_degree, and EigvalSettings refuses that
+        # beside an eigensolver that runs no later-SCF filter, so replacing the method alone raised in the dataclass
+        # before this test could reach the refusal it is about.  A shipped input is unaffected; it is replace() here
+        # that bypasses the reader.
+        arpack = replace(self.ge5, eigensolver=replace(self.ge5.eigensolver, method="arpack",
+                                                       automatic_filter_degree=False))
         with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_IRREPS": "once"}), warnings.catch_warnings():
             warnings.simplefilter("ignore")
             with self.assertRaisesRegex(ValueError, "Eigensolver: chebff or chebdav"):

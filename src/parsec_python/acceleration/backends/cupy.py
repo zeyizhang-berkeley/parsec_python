@@ -210,6 +210,13 @@ class CuPyTimingStats:
     atomic_start_growth_random: int = 0
     # the first solves whose start filled only the leading columns of the basis (random columns for the rest)
     atomic_start_partial: int = 0
+    # the columns of those bases that stayed random vectors (wanted - the columns of the start)
+    atomic_start_random_columns: int = 0
+    # the first solves whose start the device had no room for beside their basis (the random start instead)
+    atomic_start_no_room: int = 0
+    # the first solves whose structure holds too few pseudo-atomic functions for their basis (a table without
+    # PP_CHI, or fewer than PARTIAL_SHARE of the columns): the random start, said in the report
+    atomic_start_too_few: int = 0
     # the CHEBDAV first solves probed for members of degenerate levels and the levels they added
     # (PARSEC_CHEBDAV_COMPLETION, parsec_python.Eigensolvers.chebdav_completion)
     chebdav_completion_probes: int = 0

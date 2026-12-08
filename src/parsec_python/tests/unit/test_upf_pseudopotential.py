@@ -81,9 +81,12 @@ def write_upf(
     cutoffs: dict[int, float] | None = None,
     local_only: bool = False,
     prefix: str = "",
+    semicore: bool = False,
 ) -> None:
     """A UPF v2 file of the analytic tables (``_FULL`` or ``_SCALAR``) at ``path``; ``cutoffs`` gives projector ``i``
-    another cutoff radius than ``_RC``, ``local_only`` writes no projectors, ``prefix`` goes before ``<UPF``."""
+    another cutoff radius than ``_RC``, ``local_only`` writes no projectors, ``prefix`` goes before ``<UPF``,
+    ``semicore`` adds a second (tighter) s shell ``3S`` beside ``4S``, as the tables of a species with a semicore
+    shell hold them (Mg 2s and 3s, Cu 3s and 4s)."""
 
     r = _radii()
     projectors = () if local_only else (_FULL if fully_relativistic else _SCALAR)
@@ -105,7 +108,8 @@ def write_upf(
         f'relativistic="{"full" if fully_relativistic else "scalar"}" is_ultrasoft="F" is_paw="F" is_coulomb="F" '
         f'has_so="{"T" if fully_relativistic else "F"}" has_wfc="F" has_gipaw="F" core_correction="T" '
         f'functional="{functional}" z_valence="{_Z:.2f}" total_psenergy="0.0" rho_cutoff="8.0" l_max="2" '
-        f'l_local="-1" mesh_size="{_POINTS}" number_of_wfc="3" number_of_proj="{count}"/>\n'
+        f'l_local="-1" mesh_size="{_POINTS}" number_of_wfc="{4 if semicore else 3}" '
+        f'number_of_proj="{count}"/>\n'
     )
     text.append("<PP_MESH>\n" + _block("PP_R", r) + _block("PP_RAB", np.full(_POINTS, _STEP)) + "</PP_MESH>\n")
     text.append(_block("PP_LOCAL", local))
@@ -120,8 +124,12 @@ def write_upf(
     if count:
         text.append(_block("PP_DIJ", dij.reshape(-1)))
     text.append("</PP_NONLOCAL>\n<PP_PSWFC>\n")
-    for index, (l, label) in enumerate(((0, "4S"), (1, "4P"), (2, "3D"))):
-        u = r ** (l + 1) * np.exp(-1.2 * r)
+    shells = [(0, "4S", 1.2), (1, "4P", 1.2), (2, "3D", 1.2)]
+    if semicore:
+        # a tighter s shell of a lower principal number, as a semicore valence set holds one
+        shells.append((0, "3S", 2.4))
+    for index, (l, label, decay) in enumerate(shells):
+        u = r ** (l + 1) * np.exp(-decay * r)
         u /= np.sqrt(np.trapezoid(u * u, r))
         text.append(_block(f"PP_CHI.{index + 1}", u, f' index="{index + 1}" label="{label}" l="{l}" occupation="2.0"'))
     text.append("</PP_PSWFC>\n" + _block("PP_NLCC", nlcc) + _block("PP_RHOATOM", rho_atom))
@@ -451,6 +459,74 @@ class UpfForceTests(unittest.TestCase):
                 if spin_orbit:
                     slope = -(plus[1] - minus[1]) / (2.0 * step)
                     self.assertLess(abs(orbit_force[axis] - slope), 1.0e-6 * max(1.0, abs(slope)))
+
+
+class UpfShellTests(unittest.TestCase):
+    """The two views of the pseudo-atomic wavefunctions of a file with a semicore shell: one function per channel
+    for every consumer of a PARSEC table, every shell for the pseudo-atomic start."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.folder = tempfile.TemporaryDirectory()
+        root = Path(cls.folder.name)
+        cls.plain, cls.semicore = root / "plain" / "Fe.upf", root / "semicore" / "Fe.upf"
+        for path, semicore in ((cls.plain, False), (cls.semicore, True)):
+            path.parent.mkdir()
+            write_upf(path, fully_relativistic=False, semicore=semicore)
+        cls.plain_table = read_upf_pseudopotential(cls.plain)
+        cls.table = read_upf_pseudopotential(cls.semicore)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.folder.cleanup()
+
+    def test_the_channel_functions_are_those_of_the_file_without_the_semicore_shell(self) -> None:
+        """``radial_wavefunctions`` and ``channel_occupations`` - the d orbitals of LDA+U
+        (``Hamiltonian.hubbard``), the radial integrals of the filters, forces and densities - keep the shell of the
+        highest principal number of each angular momentum, so the semicore shell changes nothing for them."""
+
+        self.assertEqual(sorted(self.table.radial_wavefunctions), [0, 1, 2])
+        self.assertEqual(self.table.channel_occupations, self.plain_table.channel_occupations)
+        for angular_momentum in (0, 1, 2):
+            np.testing.assert_array_equal(
+                self.table.radial_wavefunctions[angular_momentum],
+                self.plain_table.radial_wavefunctions[angular_momentum],
+            )
+
+    def test_every_shell_of_the_file_for_the_start(self) -> None:
+        """``atomic_shells`` holds both s shells, ordered by ``(l, n)``, each normalized, with its occupation; the
+        shell of the highest principal number is the channel function."""
+
+        shells = self.table.atomic_shells
+        self.assertEqual([(shell.angular_momentum, shell.principal) for shell in shells],
+                         [(0, 3), (0, 4), (1, 4), (2, 3)])
+        self.assertEqual([shell.occupation for shell in shells], [2.0, 2.0, 2.0, 2.0])
+        radii = self.table.radii
+        for shell in shells:
+            self.assertAlmostEqual(float(np.trapezoid(shell.reduced * shell.reduced, radii)), 1.0, places=10)
+        np.testing.assert_array_equal(shells[1].reduced, self.table.radial_wavefunctions[0])
+        np.testing.assert_array_equal(shells[3].reduced, self.table.radial_wavefunctions[2])
+        # the tighter 3s is a function of its own, not the 4s
+        self.assertGreater(float(np.max(np.abs(shells[0].reduced - shells[1].reduced))), 1.0e-2)
+        # a file without a semicore shell gives one shell per channel, in the same order
+        self.assertEqual([(shell.angular_momentum, shell.principal) for shell in self.plain_table.atomic_shells],
+                         [(0, 4), (1, 4), (2, 3)])
+
+    def test_the_start_takes_the_semicore_shell(self) -> None:
+        """The functions of the start (:func:`Eigensolvers.atomic_start.species_channels`) count the semicore shell:
+        a species whose valence set holds it has more occupied orbitals than channels."""
+
+        from parsec_python.Eigensolvers.atomic_start import species_channels, species_shells
+
+        self.assertEqual(len(species_shells(self.table)), 4)
+        plain = species_channels(self.plain_table, unoccupied=False)
+        semicore = species_channels(self.table, unoccupied=False)
+        self.assertEqual(sum(2 * channel.angular_momentum + 1 for channel in plain), 9)
+        self.assertEqual(sum(2 * channel.angular_momentum + 1 for channel in semicore), 10)
+        # a PARSEC table has one function per channel: the start reads radial_wavefunctions, as before
+        parsec = read_parsec_pseudopotential(_AU_POTRE)
+        self.assertEqual(parsec.atomic_shells, ())
+        self.assertEqual([shell[0] for shell in species_shells(parsec)], sorted(parsec.radial_wavefunctions))
 
 
 class UpfRobustnessTests(unittest.TestCase):

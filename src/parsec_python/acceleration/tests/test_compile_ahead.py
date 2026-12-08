@@ -160,9 +160,21 @@ class CompileAheadTests(unittest.TestCase):
         self.assertEqual(keys(spin), first)
         with mock.patch.dict(os.environ, {"PARSEC_ATOMIC_START": "on"}):
             self.assertEqual(keys(spin), every)
-        # CHEBDAV: no atomic start; ARPACK: none
+        # CHEBDAV: no atomic start; ARPACK: none.
+        # The automatic Chebyshev degree goes with the method here, as the input reader does it: since the degree
+        # rule of 7 December 2026 an input that names no Chebyshev_Degree carries automatic_filter_degree, and
+        # EigvalSettings refuses that beside an eigensolver that runs no later-SCF filter (models.py, "the
+        # automatic Chebyshev degree belongs to the later-SCF subspace filter").  The reader already clears the
+        # flag for such a method (Input/parsec_input.py, "if not filtering"), so a shipped input is unaffected --
+        # checked over all 59 inputs naming arpack or chebdav, none of which trips the guard; it is this test that
+        # bypasses the reader with dataclasses.replace, so it does the clearing itself.
         for method, expected in (("chebdav", first), ("arpack", [])):
-            changed = dataclasses.replace(benzene, eigensolver=dataclasses.replace(benzene.eigensolver, method=method))
+            filtering = method in {"chebff", "chebdav"}
+            solver = dataclasses.replace(
+                benzene.eigensolver, method=method,
+                **({} if filtering else {"automatic_filter_degree": False}),
+            )
+            changed = dataclasses.replace(benzene, eigensolver=solver)
             self.assertEqual(keys(changed), expected, method)
         # a mesh: none (the k-point solver, or the supercell once the command line has taken that route); the Gamma
         # point alone as a mesh of one unshifted point or a list of the zero vector: planned

@@ -43,6 +43,7 @@ def _settings():
     from parsec_python.Pseudopotential.potre import projector_tail_setting, spline_coulomb_tail_setting
     from parsec_python.Pseudopotential.radial_derivatives import spline_force_center_setting
     from parsec_python.Pseudopotential.radial_quadrature import kb_quadrature_setting
+    from parsec_python.Eigensolvers.filter_plan import filter_degree_auto_setting
     from parsec_python.SCF.filter_degree import approach_criterion_setting, filter_degree_stall_setting
     from parsec_python.SCF.spin_residual import spin_sre_test_setting
     from parsec_python.SCF.bands import band_buffer_setting, band_convergence_setting
@@ -74,6 +75,10 @@ def _settings():
         "PARSEC_FERMI_GAP_ROOT": (fermi_gap_root_setting, "on"),
         "PARSEC_FHI_ORIGIN": (fhi_origin_setting, "auto"),
         "PARSEC_FILTER_DEGREE_STALL": (filter_degree_stall_setting, "off"),
+        # The later-SCF degree from the spectrum (since 2026-12-07): the umbrella gives PARSEC 1.5's fixed
+        # degree.  Listed here so that this test exercises it as it does the others -- the wiring was
+        # already right (the reader goes through switch_value), only the enumeration lacked it.
+        "PARSEC_FILTER_DEGREE_AUTO": (filter_degree_auto_setting, "auto"),
         "PARSEC_APPROACH_CRITERION": (approach_criterion_setting, "off"),
         "PARSEC_SPLINE_COULOMB_TAIL": (spline_coulomb_tail_setting, "auto"),
         "PARSEC_LOCAL_FILTER": (local_filter_setting, "all"),

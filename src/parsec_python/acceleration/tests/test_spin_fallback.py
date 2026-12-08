@@ -470,5 +470,92 @@ class SharedFallbackRunTests(unittest.TestCase):
         self.assertIn("on the full grid of one device", "\n".join(spin_sector_fallback_lines(fallback[0])))
 
 
+# Three O atoms at general places of the 9.9 bohr cube of test_kpoint_sector_guard: no group of more than one
+# operation, about the origin or off it.
+_C1_COORDINATES = (
+    "   0.000000   0.000000   0.000000\n   2.310000   0.770000   0.330000\n   0.440000   3.190000   1.650000\n"
+)
+
+
+def _c1_oxygen():
+    from parsec_python.Input import parse_parsec_input
+    from parsec_python.acceleration.tests.test_kpoint_sector_guard import _OXYGEN_INPUT
+    from parsec_python.tests.spin_reference import pseudopotential_file
+
+    directory = Path(tempfile.mkdtemp(prefix="parsec_spin_c1_"))
+    (directory / "parsec.in").write_text(
+        _OXYGEN_INPUT.format(temperature="80", coordinates=_C1_COORDINATES, criterion="1.0e-7", max_iter=60)
+    )
+    shutil.copyfile(pseudopotential_file("tests/data/spin_ca_O_POTRE.DAT"), directory / "O_POTRE.DAT")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        problem = parse_parsec_input(directory / "parsec.in").problem
+    return directory, problem
+
+
+@unittest.skipUnless(cupy_available() and native_available(), "CuPy and the native extension are needed")
+class IdentityWithoutGroupTests(unittest.TestCase):
+    """``spin_identity_without_group`` (``PARSEC_SPIN_IDENTITY_SECTOR=auto`` of the full-SCF runner, since
+    2026-12-07): a spin-polarized cell that the ranks prepare without a group takes both channels as one sector of
+    the identity whose basis the ranks share, where the driver refused it before; a cell with a group keeps its
+    sectors and guard.  Prepared with a one-rank context (the runner's ranks run it on A100)."""
+
+    def _prepare(self, problem, **options):
+        from parsec_python.acceleration import driver
+        from parsec_python.acceleration.experimental.mpi_scf import MPISectorContext
+        from parsec_python.acceleration.tests.test_mpi_domain import _Comm, _World
+
+        context = MPISectorContext(_Comm(_World(1), 0))
+        context.divided_bases = True
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return driver.prepare_single_point(problem, backend="auto", mpi_context=context, **options)
+
+    def test_a_cell_whose_detection_finds_no_group(self) -> None:
+        directory, problem = _c1_oxygen()
+        self.addCleanup(shutil.rmtree, directory, True)
+        # before (and without the runner's request): refused after the detection
+        with self.assertRaisesRegex(ValueError, "it keeps no group of more than one operation here"):
+            self._prepare(problem, symmetry="auto")
+        system = self._prepare(problem, symmetry="auto", spin_identity_without_group=True)
+        solver = system.backend.symmetry_eigensolver
+        self.assertEqual(solver.decomposition.representation_count, 1)
+        detection = dict(system.backend_info.details)["symmetry_detection"]
+        self.assertIn("for both spin channels", detection)
+        self.assertIn("PARSEC_SPIN_IDENTITY_SECTOR=auto", detection)
+        self.assertIn("one sector of the identity", dict(system.backend_info.details)["spin_symmetry_sectors"])
+        # no guard and no fallback: no symmetry to break
+        self.assertIsNone(system.spin_sector_fallback)
+
+    def test_a_cell_prepared_without_symmetry(self) -> None:
+        from parsec_python.acceleration.tests.test_kpoint_sector_guard import _oxygen
+
+        directory, problem = _oxygen("80", criterion="1.0e-8")
+        self.addCleanup(shutil.rmtree, directory, True)
+        for options, environment in (
+            (dict(symmetry="off"), {}),
+            (dict(symmetry="auto"), {"PARSEC_PERIODIC_SYMMETRY": "off"}),
+        ):
+            with self.subTest(options=options, environment=environment):
+                with mock.patch.dict(os.environ, environment):
+                    # without the request the refusal before the preparation, as before
+                    with self.assertRaisesRegex(ValueError, "prepared without symmetry|PARSEC_PERIODIC_SYMMETRY=off"):
+                        self._prepare(problem, **options)
+                    system = self._prepare(problem, spin_identity_without_group=True, **options)
+                self.assertEqual(system.backend.symmetry_eigensolver.decomposition.representation_count, 1)
+                self.assertIn("PARSEC_SPIN_IDENTITY_SECTOR=auto",
+                              dict(system.backend_info.details)["symmetry_detection"])
+
+    def test_a_cell_with_a_group_keeps_its_sectors(self) -> None:
+        from parsec_python.acceleration.tests.test_kpoint_sector_guard import _oxygen
+
+        directory, problem = _oxygen("80", criterion="1.0e-8")
+        self.addCleanup(shutil.rmtree, directory, True)
+        system = self._prepare(problem, symmetry="auto", spin_identity_without_group=True)
+        self.assertGreater(system.backend.symmetry_eigensolver.decomposition.representation_count, 1)
+        self.assertNotIn("PARSEC_SPIN_IDENTITY_SECTOR", dict(system.backend_info.details)["symmetry_detection"])
+        self.assertIsNotNone(system.spin_sector_fallback)
+
+
 if __name__ == "__main__":
     unittest.main()

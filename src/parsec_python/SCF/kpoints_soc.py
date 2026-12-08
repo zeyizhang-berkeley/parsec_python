@@ -104,6 +104,7 @@ def _eigval_settings(
     tolerance: float | None = None,
     *,
     occupied_level: float | None = None,
+    occupied_movement: float | None = None,
 ) -> EigvalSettings:
     """First-solver and later-filter policy for the complex (k-point) drivers.
 
@@ -128,7 +129,7 @@ def _eigval_settings(
     if tolerance is None:
         tolerance = eigensolver_settings.tolerance
     chebff_options, chebdav_options, subspace_options = solver_option_fields(
-        eigensolver_settings, tolerance, filter_degree, occupied_level
+        eigensolver_settings, tolerance, filter_degree, occupied_level, occupied_movement
     )
     return EigvalSettings(
         **iterative_solver_fields(
@@ -548,7 +549,11 @@ def _spinor_solver(
             number_of_states,
             # Dynamic_Diag_Tol hands the tolerance of the iteration as well.
             lambda degree, tolerance=None: _eigval_settings(
-                system, degree, tolerance, occupied_level=None if levels is None else levels.occupied_level
+                system,
+                degree,
+                tolerance,
+                occupied_level=None if levels is None else levels.occupied_level,
+                occupied_movement=None if levels is None else levels.occupied_movement,
             ),
             make_hamiltonian,
             accumulate,

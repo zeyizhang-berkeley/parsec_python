@@ -732,6 +732,36 @@ def ldos_target(mixer):
     return preconditioner, mixer.adapter
 
 
+def hold_orbitals_for_ldos(mixer, builder, eigenvalues, fermi_level: float, count_weights=None) -> bool:
+    """Tell ``builder`` to keep the orbitals of this solve where the preconditioner of ``mixer`` will ask for an
+    LDOS of these levels (``True`` where it was told).
+
+    Only a density builder that releases the orbitals of the solve with the density it builds and can keep them
+    (``holds_orbitals_for_ldos``: the MPI full-SCF runner's
+    :class:`parsec_python.acceleration.experimental.mpi_scf.MPISymmetryDensityBuilder`) is told; for every other
+    builder, and for a mixer without such a preconditioner, this does nothing.  The loop calls it before the
+    density of the iteration and :func:`release_held_orbitals` after :func:`refresh_ldos`.
+    """
+
+    if not getattr(builder, "holds_orbitals_for_ldos", False):
+        return False
+    target = ldos_target(mixer)
+    wanted = None if target is None else getattr(target[0], "wants_ldos", None)
+    # A preconditioner that reads an LDOS at every iteration (LdosPreconditioner) has no such method and is
+    # refused with such a builder (Mixer/preconditioner.py); the class rule of a bulk metal asks at its checks.
+    held = bool(wanted(eigenvalues, fermi_level, count_weights)) if callable(wanted) else False
+    builder.keep_orbitals = held
+    return held
+
+
+def release_held_orbitals(builder) -> None:
+    """Release orbitals a builder kept for an LDOS that was not asked for (:func:`hold_orbitals_for_ldos`)."""
+
+    release = getattr(builder, "release_held_orbitals", None)
+    if callable(release):
+        release()
+
+
 def refresh_ldos(mixer, fields_of, densities=None) -> None:
     """Hand the LDOS of a loop's states to the preconditioner of ``mixer`` (nothing for other mixers).
 
@@ -765,10 +795,12 @@ __all__ = [
     "RECORD",
     "box_filter",
     "box_preconditioner",
+    "hold_orbitals_for_ldos",
     "ldos_device_setting",
     "ldos_state_weights",
     "ldos_target",
     "ldos_temperature_setting",
     "ldos_width",
     "refresh_ldos",
+    "release_held_orbitals",
 ]

@@ -610,6 +610,26 @@ class NestedBasis(SharedBasis):
         return total
 
 
+class NestedAtomicStart:
+    """The pseudo-atomic start of a nested group: the Ritz values of its start and the trial basis that the device
+    threads of the rank formed from it (:meth:`NestedShardGroup.atomic_trial_basis`).
+
+    It stands in for a :class:`.atomic_start.DeviceAtomicStart` in
+    :func:`.distributed_state.run_distributed_chebff`, which reads ``values``, ``count`` and ``partial`` and takes
+    ``prepared_basis`` in place of forming one; the arrays of the start itself are released on the device threads
+    that formed them, so :meth:`release` has nothing to do.
+    """
+
+    def __init__(self, values, count: int, partial: bool, prepared_basis) -> None:
+        self.values = np.asarray(values, dtype=np.float64)
+        self.count = int(count)
+        self.partial = bool(partial)
+        self.prepared_basis = prepared_basis
+
+    def release(self) -> None:
+        self.prepared_basis = None
+
+
 class NestedShardGroup:
     """The ranks of ``comm`` sharing the basis of one sector, each over the devices ``devices`` of its node.
 
@@ -765,6 +785,76 @@ class NestedShardGroup:
         return NestedBasis(self, [value for _ok, value in outcomes], layout)
 
     @_ends_the_job_on_failure
+    def atomic_trial_basis(self, operator, wanted: int, layout, rows: int, generator, seed: int):
+        """The pseudo-atomic start of this sector and the trial basis its device threads form from it
+        (``PARSEC_ATOMIC_START``), or ``None`` where the start is not taken (the caller then draws random vectors).
+
+        Every device thread forms its share of the Ritz step of the start on the hub's virtual communicator
+        (:func:`.atomic_start.shared_atomic_start`, as a rank of :class:`mpi_shared_basis.MPIShardGroup` does), so
+        that every virtual rank holds the same Ritz values and coefficients, writes the columns of its virtual rank
+        from them (:func:`.atomic_start.atomic_basis`) and gives the start's arrays back to its device before the
+        filter allocates.  Where the functions fill only part of the basis, the thread draws its random columns of
+        PARSEC's stream first (as :meth:`random_basis`) and writes the start's leading columns over them.  The
+        values of the start come back in a :class:`NestedAtomicStart`, which carries the basis to the solve.
+        """
+
+        layout = _as_layout(layout)
+        rows = int(rows)
+        start_seed = generator.seed
+        # the replicas of the other devices of this rank are made by the filter and carry neither a source of their
+        # own nor the potential of the step (the filter uploads it per call): every device builds the block of the
+        # sector from the rank's source (thread-safe) and applies its own operator with the owner's potential, as
+        # the devices of a group do (atomic_start._group_ritz)
+        cp, _ = require_cupy()
+        source = getattr(operator, "atomic_start", None)
+        blocked = bool(getattr(operator, "atomic_start_blocked", False))
+        regrow = bool(getattr(operator, "atomic_start_regrow", False))
+        with cp.cuda.Device(self.device):
+            cp.cuda.get_current_stream().synchronize()
+            potential = cp.asnumpy(operator.effective_potential)
+
+        def form(index, group):
+            from .atomic_start import atomic_basis, shared_atomic_start
+            from .group_start import write_partial_start
+
+            own = group._operator()
+            if own is not operator:
+                own.effective_potential.set(potential)
+                own.atomic_start = source
+                own.atomic_start_blocked = blocked
+                own.atomic_start_regrow = regrow
+                cp.cuda.get_current_stream().synchronize()
+            start = shared_atomic_start(group, own, int(wanted))
+            if start is None:
+                return None
+            record = (np.asarray(start.values, dtype=np.float64), int(start.count), bool(start.partial))
+            if start.partial:
+                basis = group.random_basis(copy.copy(generator), rows, layout)
+                write_partial_start(basis, start, int(seed))
+            else:
+                basis = atomic_basis(group, layout, rows, start, int(seed))
+            start.release()
+            return (basis.take()[group.rank], record)
+
+        outcomes = self.hub.run(self._device_jobs(form))
+        self._raise_first(outcomes)
+        formed = [value for _ok, value in outcomes]
+        if any(value is None for value in formed):
+            # (shared_atomic_start agrees over all the virtual ranks: either every thread has a start or none has)
+            if any(value is not None for value in formed):
+                raise RuntimeError("the devices of a rank disagree on the pseudo-atomic start")
+            return None
+        values, count, partial = formed[0][1]
+        if partial:
+            generator.seed = _skip(start_seed, rows * layout.columns)
+        return NestedAtomicStart(
+            values=values,
+            count=int(count),
+            partial=bool(partial),
+            prepared_basis=NestedBasis(self, [value[0] for value in formed], layout),
+        )
+
+    @_ends_the_job_on_failure
     def fill_leading(self, basis: NestedBasis, saved) -> None:
         """Write saved columns into the leading columns on every device of this rank (:mod:`sector_growth`)."""
 
@@ -888,4 +978,4 @@ def attach_nested_group(operator, comm, devices, *, ritz_route: str = "rows", ro
     return group
 
 
-__all__ = ["NestedBasis", "NestedShardGroup", "attach_nested_group"]
+__all__ = ["NestedAtomicStart", "NestedBasis", "NestedShardGroup", "attach_nested_group"]

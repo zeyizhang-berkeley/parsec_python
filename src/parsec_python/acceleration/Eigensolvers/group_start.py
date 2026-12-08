@@ -108,13 +108,19 @@ def write_partial_start(basis: Any, start: Any, seed: int) -> None:
     """Write the ``start.count`` columns of a partial start into the leading columns of ``basis`` (a
     :class:`.distributed_state.DistributedBasis` of random columns), as :func:`.chebff.run_chebff` writes them into the
     leading columns of a basis on one GPU (``DeviceAtomicStart.write_into``: from the copy of the start on the GPU of
-    a block where it has one, else formed on the GPU of the start and copied)."""
+    a block where it has one, else formed on the GPU of the start and copied).
+
+    A basis that MPI ranks share (:class:`.mpi_shared_basis.SharedBasis`, :class:`.mpi_nested_basis.NestedBasis`)
+    holds this rank's (or this device's) block and ``None`` at the other ranks' places: every rank writes the
+    columns of its own block, and the ranks hold the same start."""
 
     from ..backends.cupy import require_cupy
 
     cp, _ = require_cupy()
     count = int(start.count)
     for index, block in enumerate(basis.blocks):
+        if block is None:
+            continue
         for column, offset, width in basis.layout.spans(index):
             held = max(0, min(column + width, count) - column)
             if held:

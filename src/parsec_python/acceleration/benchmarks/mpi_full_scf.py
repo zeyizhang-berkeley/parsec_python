@@ -11,6 +11,10 @@ interpreter lock; PARSEC_CUDA_CONTEXT_CREATION=runtime leaves them to CuPy's
 first calls on each device, which hold the lock, as before.
 No symmetry cache is read or written unless --symmetry-cache names a directory:
 a run with default flags is the first calculation of its structure.
+--no-archive leaves the arrays of the result unwritten (the grid several times
+over at the record sizes: 4-12 s on a local disk and 12-31 s on a parallel
+file system, outside the reported program time); parsec.out, timing.json and
+the files of a relaxation or a dynamics run are written as always.
 Restart_Run starts the first SCF loop from the potential of parsec.dat beside
 the input, as main.py does: the root loads it once the system is prepared
 (PARSEC error 371 without the file); Restart_From_Wfndat is refused, and so is
@@ -37,7 +41,9 @@ its sectors; its molecular dynamics, manual movements and relaxations with fixed
 atoms on one sector of the identity, which one rank, the ranks of
 --rank-per-gpu or (nested sharing) one rank per node share, as all its forces and moves under
 PARSEC_PERIODIC_SECTOR_FORCES=off (the rule of main.py); those of a spin-polarized cell or cluster on that
-sector with both channels (since 2026-11-21, _spin_moves_without_group). The other periodic
+sector with both channels (since 2026-11-21, _spin_moves_without_group), and since 2026-12-07 its single point
+without a group and every spin run whose detection finds no group (PARSEC_SPIN_IDENTITY_SECTOR=auto,
+_spin_single_point_without_group, _spin_identity_without_group). The other periodic
 calculations are refused by name (_refuse_unsupported_periodic).
 LDA+U (J = 0) of a cluster and of a bulk orthorhombic cell at the Gamma point runs in the sectors of the ranks
 since 2026-11-29 (PARSEC_MPI_LDAU=auto, SCF/hubbard_mpi.py: the potential matrices written into the sector operators
@@ -961,9 +967,12 @@ def _refuse_unsupported_periodic(translation, *, supercell: bool = False) -> Non
     (driver._mpi_periodic_hybrid, SCF/hybrid_mpi.py, since 2026-11-22);
     its forces and moves stay with main.py. A spin cell
     (PARSEC_GAMMA_SPIN_SECTORS=auto, since 2026-11-19) solves both channels
-    in the abelian sectors of the cell; one that has no such group is
-    refused (driver.spin_cell_group_refusal: before the preparation where
-    no group is looked for, after the detection otherwise); its forces and
+    in the abelian sectors of the cell; one that has no such group takes both
+    channels as one sector of the identity whose basis the ranks share
+    (PARSEC_SPIN_IDENTITY_SECTOR=auto, since 2026-12-07:
+    :func:`_spin_single_point_without_group`, :func:`_spin_identity_without_group`),
+    and under off is refused (driver.spin_cell_group_refusal: before the
+    preparation where no group is looked for, after the detection otherwise); its forces and
     relaxations by an optimizer run in those sectors too where they keep
     them, and its molecular dynamics, manual movements and relaxations with
     fixed atoms as one sector of the identity of both channels that the ranks
@@ -1461,6 +1470,58 @@ def _spin_moves_without_group(translation, *, supercell: bool = False) -> bool:
     return _full_grid_moves(translation) or _periodic_sector_forces_refusal(translation, supercell=supercell) is None
 
 
+def _spin_single_point_without_group(translation) -> bool:
+    """Whether the single point of a spin-polarized run that the ranks prepare without a point group is solved as one
+    sector of the identity of both channels.
+
+    Under ``PARSEC_SPIN_IDENTITY_SECTOR=auto`` (since 2026-12-07, :func:`..SCF.gamma_spin.spin_identity_sector_setting`):
+    a collinear spin-polarized single point (no forces, relaxation or dynamics) with a native or libxc LDA or GGA, a
+    cluster or a cell that this runner takes, solved without a group (``--symmetry off``, ``PARSEC_PERIODIC_SYMMETRY=off``,
+    or a detection that finds none, :func:`_spin_identity_without_group`) in the layout of its forces without a group
+    (:func:`_spin_moves_without_group`, ``prepare_single_point`` with ``spin_identity_sector``), where before the
+    runner refused it (``driver.spin_cell_group_refusal``; a cluster stopped in the driver: a spin-polarized
+    calculation on the full grid cannot run as an MPI SCF).  A hybrid functional and a meta-GGA keep one device per
+    basis in that layout (``driver.SpinFallbackPlan.shareable``) and stay refused.  ``False`` for a run with forces or
+    moves (:func:`_spin_moves_without_group` decides those) and under ``off``.  The input alone decides, alike on every
+    rank.
+    """
+    problem = translation.problem
+    scf = getattr(problem, 'scf', None)
+    if not getattr(scf, 'spin_polarized', False):
+        return False
+    if (getattr(translation, 'compute_forces', False) or getattr(translation, 'relaxation', None) is not None
+            or getattr(translation, 'molecular_dynamics', None) is not None):
+        return False
+    if getattr(scf, 'is_hybrid', False) or getattr(scf, 'is_meta_gga', False):
+        return False
+    from parsec_python.acceleration.SCF.gamma_spin import spin_identity_sector_setting
+
+    return spin_identity_sector_setting() == 'auto'
+
+
+def _spin_identity_without_group(translation, *, supercell: bool = False) -> bool:
+    """Whether a spin-polarized run prepared with a point-group detection takes one sector of the identity of both
+    channels where that detection finds no group of more than one operation.
+
+    Under ``PARSEC_SPIN_IDENTITY_SECTOR=auto`` (since 2026-12-07): a structure without a point group (a defect cell or
+    a cluster whose atoms were displaced, a later structure of no symmetry), or a cell under
+    ``PARSEC_PERIODIC_SYMMETRY=off``, is prepared with ``spin_identity_without_group`` (``driver.prepare_single_point``):
+    its single point (:func:`_spin_single_point_without_group`) and its forces and relaxations where their rule takes
+    one sector of the identity (:func:`_spin_moves_without_group`), alike.  Before, the driver refused it after the
+    detection (a cell: ``spin_cell_group_refusal``, "it keeps no group of more than one operation here"; a cluster: a
+    spin-polarized calculation on the full grid cannot run as an MPI SCF).  A group that is found keeps its sectors
+    and guard, as before.  ``False`` under ``off``.
+    """
+    if not getattr(getattr(translation.problem, 'scf', None), 'spin_polarized', False):
+        return False
+    from parsec_python.acceleration.SCF.gamma_spin import spin_identity_sector_setting
+
+    if spin_identity_sector_setting() == 'off':
+        return False
+    return (_spin_single_point_without_group(translation)
+            or _spin_moves_without_group(translation, supercell=supercell))
+
+
 def _refuse_spin_ionic_steps(translation, size: int, *, supercell: bool = False) -> None:
     """Refuse the forces, relaxations and molecular dynamics of a spin-polarized calculation that several ranks
     cannot run.
@@ -1669,12 +1730,10 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
                   'density builder gives one density per solve); run it in one process, or with k-points under '
                   '--mpi of the command line', file=sys.stderr, flush=True)
         return 2
-    if getattr(translation.problem.mixing, 'class_rule', 'none') != 'none':
-        # The class rule of a bulk cell (Mixer/metal_class.py) builds the LDOS of its checks, which the density command
-        # of this runner does not give: the plain mixer here, as before the rule, and no line of the rule in the output.
-        from dataclasses import replace as _replace
-        _problem = translation.problem
-        translation = _replace(translation, problem=_replace(_problem, mixing=_replace(_problem.mixing, class_rule='none')))
+    # The class rule of a bulk cell (Mixer/metal_class.py) acts on this runner too since 2026-12-07: its checks
+    # need a second density of the states (their LDOS), for which the ranks keep the orbitals of the solve past
+    # the density of such an iteration (MPISymmetryDensityBuilder.keep_orbitals, announced by the SCF loop).
+    # A spin-polarized loop, which builds one density per channel, keeps the plain mixer (bulk_metal_mixer).
     if args.mlff is not None:
         from parsec_python.MLFF import apply_mlff_option
         translation = apply_mlff_option(translation, args.mlff)
@@ -1735,8 +1794,12 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
     from parsec_python.acceleration.Forces.periodic_local import validate_local_force_settings
 
     validate_local_force_settings()
-    # (and PARSEC_SPIN_SECTOR_FORCES: _refuse_spin_ionic_steps)
+    # (and PARSEC_SPIN_SECTOR_FORCES: _refuse_spin_ionic_steps; PARSEC_SPIN_IDENTITY_SECTOR: the spin runs without a
+    # group, _spin_single_point_without_group and _spin_identity_without_group)
     spin_sector_forces_setting()
+    from parsec_python.acceleration.SCF.gamma_spin import spin_identity_sector_setting
+
+    spin_identity_sector_setting()
     # PARSEC_MPI_NESTED_SHARING (experimental/mpi_scf.py), read in every run so that a value it does not know is
     # refused before anything is prepared.
     from parsec_python.acceleration.experimental.mpi_scf import nested_sharing_setting
@@ -1870,11 +1933,14 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
     validate_mixer_switches()
     # PARSEC_FILTER_DEGREE_PLAN (Eigensolvers/filter_plan.py) likewise: every rank plans the filter degrees alike.
     from parsec_python.Eigensolvers.filter_plan import (
+        filter_degree_auto_setting,
         filter_degree_plan_setting,
         first_solve_locking_setting,
         kpoint_filter_merge_setting,
     )
 
+    # PARSEC_FILTER_DEGREE_AUTO: the later degree of each step from its spectral interval; every rank alike.
+    filter_degree_auto_setting()
     filter_degree_plan_setting()
     first_solve_locking_setting()
     kpoint_filter_merge_setting()
@@ -1960,14 +2026,26 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
     # group, Ignore_Symmetry, --symmetry off): both channels as one sector of the identity whose basis the ranks share
     # (prepare_single_point's spin_identity_sector, the layout of the shared spin fallback), where main.py takes the
     # full grid; under PARSEC_SPIN_SECTOR_FORCES=off refused on several ranks and by the driver, as before 2026-11-21.
-    spin_identity = bool(not args.serial_control and symmetry == 'off'
-                         and _spin_moves_without_group(translation, supercell=_found_supercell is not None))
+    spin_moves_identity = bool(not args.serial_control and symmetry == 'off'
+                               and _spin_moves_without_group(translation, supercell=_found_supercell is not None))
+    # The single point of such a run (PARSEC_SPIN_IDENTITY_SECTOR=auto, since 2026-12-07): the same sector of the
+    # identity of both channels, where the runner refused it before.
+    spin_point_identity = bool(not args.serial_control and symmetry == 'off'
+                               and _spin_single_point_without_group(translation))
+    spin_identity = spin_moves_identity or spin_point_identity
     if spin_identity:
         restart_notes = [*restart_notes, (
-            f'NOTE: {_periodic_run_name(translation)} of this spin-polarized run uses no point group: both channels '
-            'are solved as one sector of the identity whose basis '
-            + ('the MPI ranks share' if size > 1 else 'the GPUs of the rank share')
-            + ' (PARSEC_SPIN_SECTOR_FORCES=auto; main.py solves them on the full grid)')]
+            f'NOTE: {"this single point" if spin_point_identity else _periodic_run_name(translation)} of this '
+            'spin-polarized run uses no point group: both channels are solved as one sector of the identity whose '
+            'basis ' + ('the MPI ranks share' if size > 1 else 'the GPUs of the rank share')
+            + (' (PARSEC_SPIN_IDENTITY_SECTOR=auto' if spin_point_identity else ' (PARSEC_SPIN_SECTOR_FORCES=auto')
+            + '; main.py solves them on the full grid)')]
+    # A spin-polarized run prepared with a detection (PARSEC_SPIN_IDENTITY_SECTOR=auto, since 2026-12-07): where the
+    # detection finds no group, or a cell under PARSEC_PERIODIC_SYMMETRY=off, both channels as that sector of the
+    # identity (driver.prepare_single_point's spin_identity_without_group); a group that is found keeps its sectors.
+    spin_identity_found = bool(not args.serial_control and symmetry != 'off' and not spin_identity
+                               and _spin_identity_without_group(translation,
+                                                                supercell=_found_supercell is not None))
     if periodic and translation.problem.scf.spin_polarized and not args.serial_control and not spin_identity:
         # Both channels of a spin cell take the abelian sectors of its group on the ranks, never the shared sector of
         # the identity: a cell that is prepared without a detection has none. Refused here, before any preparation;
@@ -1980,7 +2058,7 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
             raise ValueError(spin_cell_group_refusal(
                 'it is prepared without symmetry' + (f' ({symmetry_note or reason})' if symmetry_note or reason
                                                      else '')))
-        if periodic_symmetry_setting() == 'off':
+        if periodic_symmetry_setting() == 'off' and not spin_identity_found:
             raise ValueError(spin_cell_group_refusal('PARSEC_PERIODIC_SYMMETRY=off'))
     from parsec_python.acceleration.experimental.mpi_scf import (single_sector_layout_refusal,
                                                                  single_sector_node_layout_setting)
@@ -2108,6 +2186,10 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
             # other way out.
             leaving.callback(reporter.close)
             reporter.header()
+            # The report blocks that read the atoms alone (the symmetry block, the ion-ion force table) on a
+            # thread beside the preparation below; the set-up takes them there
+            # (PARSEC_OVERLAP_SETUP_REPORTS, Output/parsec_output.start_setup_reports).
+            reporter.start_setup_reports()
             for warning in kept_group_warnings(translation.warnings, kept_reasons):
                 log.write(f'WARNING: {warning}')
             if symmetry_note is not None:
@@ -2158,6 +2240,8 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
             options['sector_forces'] = True
         if spin_identity:
             options['spin_identity_sector'] = True
+        elif spin_identity_found:
+            options['spin_identity_without_group'] = True
         fixed_atoms = symmetry_fixed_atoms(translation)
         if moving_plan is not None:
             # PARSEC_MOVING_SECTORS: the pseudo-atoms of the state or of the structures of a cluster, the operations
@@ -2426,15 +2510,27 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
                     step_timings=outcome.timings,
                     final_positions_bohr=(outcome.positions if orientation is None
                                           else orientation.to_reference(outcome.positions)).tolist())
-            archive_started = time.perf_counter()
-            # PARSEC_KPOINT_SUPERCELL=auto: the archive of the cell of the input (acceleration.cli does the same)
-            save_result_archive(archive_path, _cell_result_view(result, _mesh_problem, _found_supercell[1])
-                                if _found_supercell is not None and _trim_route.cell_files else result,
-                                include_wavefunctions=False, forces=forces, relaxation=outcome, dynamics=dynamics)
-            root_report['archive_write_seconds_excluded_from_reported'] = time.perf_counter()-archive_started
-            root_report['archive_sha256'] = _digest(archive_path)
-            log.write(f'Result archive: {archive_path}')
-            log.write(f'Text log: {log_path}')
+            if args.no_archive:
+                # The arrays of the result are not written (--no-archive, as the command line of main.py has it):
+                # at the record sizes the file is the grid several times over and takes 4-12 s on the local disk
+                # and 12-31 s on a parallel file system, outside the reported program time (prod.md of the paper's
+                # measurements). parsec.out, timing.json and the data files of a relaxation or a dynamics run are
+                # written as always.
+                root_report['archive_write_seconds_excluded_from_reported'] = 0.0
+                root_report['archive_sha256'] = None
+                log.write('Result archive: not written (--no-archive)')
+                log.write(f'Text log: {log_path}')
+            else:
+                archive_started = time.perf_counter()
+                # PARSEC_KPOINT_SUPERCELL=auto: the archive of the cell of the input (acceleration.cli does the same)
+                save_result_archive(archive_path, _cell_result_view(result, _mesh_problem, _found_supercell[1])
+                                    if _found_supercell is not None and _trim_route.cell_files else result,
+                                    include_wavefunctions=False, forces=forces, relaxation=outcome,
+                                    dynamics=dynamics)
+                root_report['archive_write_seconds_excluded_from_reported'] = time.perf_counter()-archive_started
+                root_report['archive_sha256'] = _digest(archive_path)
+                log.write(f'Result archive: {archive_path}')
+                log.write(f'Text log: {log_path}')
 
     # Wall time of each stage of the multi-device sector route, when it ran, and of the seconds of its Gram
     # stage those that the overlap took: the rest of that stage is the projection, whose products are as wide
@@ -2505,6 +2601,10 @@ def execute(args, cp, comm, MPI, initialization_seconds, initial_affinity=None):
                                      transport=group.transport, ritz_passes=group.passes,
                                      ritz_route=shared_ritz_route(group.ritz_route),
                                      separate_row_blocks=int(getattr(group, 'separate_row_blocks', 0)),
+                                     # Bases of this sector that took the allocation of the one they replaced
+                                     # instead of asking the device for a new block
+                                     # (PARSEC_CUPY_SECTOR_BASIS_REUSE, M2 of the backlog).
+                                     reused_allocations=int(getattr(group, 'reused_allocations', 0)),
                                      seconds=dict(group.seconds), exchanged_bytes=group.exchanged_bytes))
             if getattr(group, 'local_devices', None) is not None and len(group.local_devices) > 1:
                 # A share spread over the GPUs of this rank (Eigensolvers/mpi_nested_basis.py): ranks counts the
@@ -2651,6 +2751,11 @@ def _build_parser():
                        help='read and write the symmetry cache in DIRECTORY; it pays only for repeated calculations of '
                             'the same structure and grid, and every rank then loads or builds all sectors')
     cache.add_argument('--no-symmetry-cache', action='store_true', help='use no symmetry cache (the default)')
+    parser.add_argument('--no-archive', action='store_true',
+                        help='do not write parsec_python_results.npz (the arrays of the result, the grid several '
+                             'times over at the record sizes: 4-12 s on a local disk and 12-31 s on a parallel '
+                             'file system, outside the reported program time); parsec.out, timing.json and the '
+                             'files of a relaxation or a dynamics run are written as always')
     parser.add_argument('--mlff', nargs='?', const='', default=None, metavar='MODEL',
                         help='relax the input structure with a machine-learned force field first '
                              '(Initial_Structure: mlff), on the root rank; MODEL as MLFF_Model')

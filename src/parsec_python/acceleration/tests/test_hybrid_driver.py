@@ -3767,6 +3767,21 @@ class PreparationStageTests(unittest.TestCase):
                     "xc_evaluator",
                     "hartree_solver",
                     "preparation",
+                    # Three stages added on 2026-12-07, each deliberate and each
+                    # attributed so its cost cannot fall into the remainder of
+                    # the preparation.  The set is closed on purpose: a name
+                    # here that nobody intended is what this test is for.
+                    # The set-up's notes, built on a thread and joined
+                    # (driver.py:566 and :578 - the pair that turns a 5.176 s
+                    # serial report gap into 0.078 s), and the atomic start's
+                    # own host stage (driver.py:7768, radial tables and switch
+                    # reads; its device block is built at the first solve and
+                    # counted there).  All three are recorded on every rank,
+                    # workers included, so they belong in this set and not in
+                    # the root-only block below.
+                    "detection_notes",
+                    "detection_notes_wait",
+                    "atomic_start_source",
                 }
                 if not worker:
                     expected |= {
@@ -3787,7 +3802,17 @@ class PreparationStageTests(unittest.TestCase):
                     record["stage"]
                     for record in records
                     if record["thread"] == threading.current_thread().name
-                    and record["stage"] not in {"preparation", "poisson_solver", "hartree_boundary_setup_wait"}
+                    # ``detection_notes_wait`` joins a thread, like
+                    # ``hartree_boundary_setup_wait``: where it falls depends on
+                    # when the notes are read, so it is left out of the order
+                    # for the same reason as the other two.
+                    and record["stage"]
+                    not in {
+                        "preparation",
+                        "poisson_solver",
+                        "hartree_boundary_setup_wait",
+                        "detection_notes_wait",
+                    }
                 ]
                 self.assertEqual(
                     main,
@@ -3798,6 +3823,10 @@ class PreparationStageTests(unittest.TestCase):
                         "symmetry_decomposition",
                         "backend_build",
                         "sector_eigensolver",
+                        # Work of the calling thread, between the sector
+                        # eigensolver that owns the start and the evaluator:
+                        # the radial tables of the species on the host.
+                        "atomic_start_source",
                         "xc_evaluator",
                         "hartree_solver",
                     ],
@@ -4141,7 +4170,21 @@ class HartreeDevicePlacementTests(unittest.TestCase):
         for request in ({}, {"PARSEC_HARTREE_DEVICE": "auto"}):
             with self.subTest(environment=request):
                 prepared = self.prepare(rank_of_four, environment=request)
-                prepared.require_cupy.assert_not_called()
+                # Nothing of the Hartree solver is placed: no GPU boundary
+                # builder is constructed and no device is handed to the CG
+                # factory.  This assertion used to be
+                # ``require_cupy.assert_not_called()``, which also caught the
+                # preparation's own backend probe
+                # (``_prepare_single_point`` -> ``resolve_backend`` ->
+                # ``_cupy_status`` -> ``require_cupy``).  That probe places
+                # nothing: ``require_cupy`` is memoized and ``_cupy_status``
+                # catches ``CuPyUnavailableError`` and turns it into
+                # ``selected != "cupy"``, which is how a host-only run is
+                # recognized in the first place.  So the test asks about
+                # placement, which is what its subject is.
+                prepared.gpu_boundary_type.assert_not_called()
+                factory = prepared.poisson_solver_type.call_args.kwargs.get("solver_factory")
+                self.assertNotIn("device_id", dict(getattr(factory, "keywords", {}) or {}))
                 prepared.boundary_builder_type.assert_called_once()
         # Either of them on a GPU is placed.
         prepared = self.prepare(rank_of_four, linear_backend="cupy")

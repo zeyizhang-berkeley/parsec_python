@@ -44,8 +44,9 @@ and the plan of the group does (``PARSEC_ORBITAL_GROUP``,
   of the cell with their translations (the coset representatives move the rows with ``t`` and turn the vector fields
   with ``R`` alone), the forces and the moves of a relaxation averaged over ``G`` as for the other weighted sectors of
   a cell (``Forces/sector_symmetry.py``).  ``off`` keeps the abelian sectors of the cell, as before.
-* ``PARSEC_ORBITAL_GROUP_HYBRID`` -- the self-consistent hybrid of a cluster in one process (not on several MPI
-  ranks, not a meta-GGA hybrid nor with ``PARSEC_ORBITAL_IRREPS``, which keep the abelian group): the exchange
+* ``PARSEC_ORBITAL_GROUP_HYBRID`` -- the self-consistent hybrid of a cluster (in one process, and on several MPI
+  ranks since 2026-12-08 under ``PARSEC_ORBITAL_GROUP_HYBRID_MPI``; not a meta-GGA hybrid nor with
+  ``PARSEC_ORBITAL_IRREPS``, which keep the abelian group): the exchange
   operator takes the density matrix of the weighted, ``G``-averaged density, the coset images of the states of the
   sectors that hold one partner of a level and the solved states of the others
   (``Hamiltonian/exchange_device.py``, :class:`WeightedExchange`; ``Symmetry/exchange_partners.py``).  An unpolarized
@@ -68,6 +69,9 @@ prepared again.
 Three switches since 2026-11-21 decide where the weighted sectors of spin and ``occup.in`` serve (also read and
 checked in every preparation):
 
+* ``PARSEC_ORBITAL_GROUP_HYBRID_MPI`` (:func:`mpi_hybrid_setting`) -- ``auto`` (the default since 2026-12-08): the
+  hybrid of a cluster takes the weighted sectors on several MPI ranks as well, as it does in one process;
+  ``off`` keeps the abelian group there, as before, with a NOTE.  See that function.
 * ``PARSEC_ORBITAL_GROUP_MPI`` (:func:`mpi_weighted_setting`) -- ``auto``: spin polarization and ``occup.in`` take
   the weighted sectors on several MPI ranks too (the full-SCF runner), as in one process.  Every rank prepares the
   same plan; a run that leaves them is prepared again in the abelian sectors on every rank
@@ -144,12 +148,15 @@ def weighted_route_settings() -> tuple[str, str, int]:
     """The three switches of the module's end read and checked: ``PARSEC_ORBITAL_GROUP_MPI``,
     ``PARSEC_WEIGHTED_GUARD_SHORTCUT`` and ``PARSEC_ORBITAL_GROUP_SPIN_FLOOR``."""
 
-    # (and PARSEC_WEIGHTED_GUARD_SHORTCUT_TRANSLATIONS, which the guard reads where it stops)
+    # (and PARSEC_WEIGHTED_GUARD_SHORTCUT_TRANSLATIONS, which the guard reads where it stops, and
+    # PARSEC_ORBITAL_GROUP_HYBRID_MPI, which the hybrid of several ranks reads)
     guard_shortcut_translations_setting()
+    mpi_hybrid_setting()
     return mpi_weighted_setting(), guard_shortcut_setting(), spin_floor_setting()
 
 
 MPI_SWITCH = "PARSEC_ORBITAL_GROUP_MPI"
+MPI_HYBRID_SWITCH = "PARSEC_ORBITAL_GROUP_HYBRID_MPI"
 GUARD_SHORTCUT_SWITCH = "PARSEC_WEIGHTED_GUARD_SHORTCUT"
 GUARD_SHORTCUT_TRANSLATIONS_SWITCH = "PARSEC_WEIGHTED_GUARD_SHORTCUT_TRANSLATIONS"
 SPIN_FLOOR_SWITCH = "PARSEC_ORBITAL_GROUP_SPIN_FLOOR"
@@ -170,6 +177,43 @@ def mpi_weighted_setting() -> str:
     ``off`` (the abelian group there, as before)."""
 
     return _auto_or_off(MPI_SWITCH)
+
+
+#: The default of ``PARSEC_ORBITAL_GROUP_HYBRID_MPI`` (see :func:`mpi_hybrid_setting`): ``auto`` since 2026-12-08,
+#: measured on 4 and 16 A100 against the abelian route at the same commit (the nanodiamonds k04 to k08 with PBE0:
+#: 1.48-1.68 times faster, 1.27-2.62 times less memory, the same outer and build counts and 0.749 of the pair
+#: solves; ``off`` was the default while that was measured).
+MPI_HYBRID_DEFAULT = "auto"
+
+
+def mpi_hybrid_setting() -> str:
+    """``PARSEC_ORBITAL_GROUP_HYBRID_MPI``: whether the hybrid of a cluster takes the weighted sectors on several
+    MPI ranks (the full-SCF runner), as it does in one process under ``PARSEC_ORBITAL_GROUP_HYBRID=auto``.
+
+    ``auto``: the exchange service of the ranks (``SCF/hybrid_mpi.py``) builds the weighted channels of
+    :class:`..Hamiltonian.exchange_device.WeightedExchange`, every rank with the same weights and the same plan (the
+    weights are a pure function of the reduction, which every rank holds); a run whose guard fires is prepared again
+    in the abelian sectors on every rank (``MPISectorContext.reprepare``, as for spin and ``occup.in``).  A periodic
+    cell, a meta-GGA hybrid and the units of ``PARSEC_ORBITAL_IRREPS`` keep the abelian group there whatever this
+    switch says.  ``off``: the abelian group on several ranks, as before, with a NOTE at every output level.
+
+    ``auto`` is the default since 2026-12-08 (:data:`MPI_HYBRID_DEFAULT`), measured against the abelian route at
+    the same commit on the nanodiamonds with PBE0 (``acceleration/README.md``, this switch's row): 1.48 to 1.68
+    times faster and 1.27 to 2.62 times less memory from k04 to k08, the memory gain growing with size because the
+    exchange's ``W`` and the replicas, which dominate the peak of the large cells, are a quarter.  The two routes
+    run the same calculation to the criterion: the same number of outer iterations and of exchange builds, 0.749 of
+    the pair solves (the ``T_d``-over-8 factor, per build), and total energies 1.7 to 3.1e-7 Ry apart, at or below
+    the estimated exchange error each loop reports when it stops.  The count of *inner* SCF iterations can differ
+    by a step or three either way, because an inner loop stops at a residual threshold and the two routes' mixer
+    transients fall either side of it -- the same threshold effect the semilocal route shows
+    (``PARSEC_ORBITAL_GROUP``, up to ten steps either way at identical energies).
+    """
+
+    default = MPI_HYBRID_DEFAULT
+    value = os.environ.get(MPI_HYBRID_SWITCH, default).strip().lower() or default
+    if value not in _VALUES:
+        raise ValueError(f"{MPI_HYBRID_SWITCH} must be auto or off, not {value!r}")
+    return value
 
 
 def guard_shortcut_setting() -> str:
@@ -225,6 +269,8 @@ def abelian_orbitals(reason: str):
 
 __all__ = [
     "GUARD_SHORTCUT_SWITCH",
+    "MPI_HYBRID_DEFAULT",
+    "MPI_HYBRID_SWITCH",
     "MPI_SWITCH",
     "SPIN_FLOOR_ENTRIES",
     "SPIN_FLOOR_SWITCH",
@@ -232,6 +278,7 @@ __all__ = [
     "abelian_orbitals",
     "forced_abelian_reason",
     "guard_shortcut_setting",
+    "mpi_hybrid_setting",
     "mpi_weighted_setting",
     "spin_floor_setting",
     "weighted_input_setting",

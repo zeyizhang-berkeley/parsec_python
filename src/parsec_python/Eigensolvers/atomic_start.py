@@ -6,19 +6,27 @@ noise, a large part of a first calculation.  Octopus (``LCAOStart = lcao_states`
 (``startingwfc = 'atomic+random'``) start instead from the pseudo-atomic orbitals of the pseudopotential tables.
 Under ``PARSEC_ATOMIC_START=auto`` (the default) the first CHEBFF solve of the accelerated driver does the same where
 the basis of a sector (or of a unit of irreducible representations) lies on one device, whether its cycles
-orthonormalize by QR or take the generalized Ritz solve, under ``on`` also where several devices or MPI ranks hold
-the basis.  ``auto`` keeps the random start of spin-polarized runs, of the MPI runner, of a basis below
+orthonormalize by QR or take the generalized Ritz solve, and where the GPUs of a process or the MPI ranks of the
+runner share the basis of **one sector of the identity** - a structure without a point group, whose one sector holds
+every level of the run; under ``on`` also where several devices or MPI ranks hold the basis of a sector of a point
+group.  ``auto`` keeps the random start of spin-polarized runs, of the sectors of a point group in the MPI runner
+(whose ranks solve them apart, so that the levels of all of them are not checked together), of a basis below
 :func:`atomic_start_min_size`, and of a run whose start leaves a group of degenerate levels at the Fermi level partly
 filled (:func:`open_shell`, over the levels of all the sectors and units): a start that keeps the symmetry of the
-structure reaches the symmetric state of an open shell, which random vectors leave for a lower one.
+structure reaches the symmetric state of an open shell, which random vectors leave for a lower one.  That guard is
+for a structure with a point group: the one sector of a structure without one keeps no symmetry that random vectors
+would break, and the degenerate groups of a smeared metal are its continuum.
 
-The orbitals.  Every table holds the reduced radial pseudo-wavefunctions ``u_l(r)`` of its channels (the functions
+The orbitals.  Every table holds the reduced radial pseudo-wavefunctions ``u_nl(r)`` of its shells (the functions
 whose squares, weighted by the occupations of the reference configuration, give the atomic valence density of the
-superposed start density).  Atom ``a`` at ``R_a`` contributes the functions
+superposed start density): the channels of a PARSEC format, one function per angular momentum, and every ``PP_CHI``
+of a UPF file, whose semicore shells share an angular momentum with a valence one (:func:`species_shells`; without
+them a semicore species has fewer functions than occupied states - Mg carries 10 electrons in five orbitals, of
+which its channels give four).  Atom ``a`` at ``R_a`` contributes the functions
 
-``phi_alm(r) = u_l(|r - R_a|) / |r - R_a| * Y_lm(r - R_a)``
+``phi_anlm(r) = u_nl(|r - R_a|) / |r - R_a| * Y_lm(r - R_a)``
 
-for the channels its table occupies (all its channels where the occupied ones give fewer functions than the states
+for the shells its table occupies (all its shells where the occupied ones give fewer functions than the states
 asked for), with the real harmonics of the projectors (``V_ion.ionic_potential.real_spherical_harmonics``), cut at
 the radius beyond which a share :data:`TAIL_NORM` of ``integral u_l^2 dr`` lies.  A grid vector is
 ``sqrt(dV) phi(r_i)``, normalized like a wavefunction; a periodic cell sums the images that reach the grid.  A
@@ -75,15 +83,93 @@ RANDOM_SHARE = 0.05
 VANISHING_NORM = 1.0e-4
 #: Directions of the overlap of the atomic functions below this share of its largest eigenvalue are dropped.
 OVERLAP_CUTOFF = 1.0e-7
+#: A first solve whose atomic functions fill at least this share of its basis takes them for its leading columns and
+#: PARSEC's random vectors behind them (``'atomic+random'`` of Quantum ESPRESSO, which pads with random vectors where
+#: the atomic functions are fewer than the bands); below it the whole basis is random, as before.  A metal asks for
+#: more states than it has electron pairs (fcc Cu at 1,000 K: 1.10 x the pairs against 10 functions for 19 electrons,
+#: so 95 % of its basis), and a start of a small part of the basis is not worth its Ritz step.
+PARTIAL_SHARE = 0.5
+
+
+def partial_columns(wanted: int) -> int:
+    """The fewest atomic columns that still lead the random columns of a basis of ``wanted`` columns
+    (:data:`PARTIAL_SHARE`)."""
+
+    return max(1, int(np.ceil(PARTIAL_SHARE * int(wanted))))
+
+
+PARTIAL_WINDOW_SWITCH = "PARSEC_ATOMIC_START_PARTIAL_WINDOW"
+PARTIAL_WINDOW_DEFAULT = "off"
+
+
+def partial_window_setting() -> str | float | None:
+    """``PARSEC_ATOMIC_START_PARTIAL_WINDOW``: when a start of part of the basis sets the first filter window and the
+    cycles of a filled start; ``None`` under ``off``, ``"occupied"`` under ``auto``, a share for an experiment.
+
+    ``off`` (the default): a start of part of the basis leads the random columns and the solve runs the input's
+    ``FF_MaxIter`` cycles from the window of the Lanczos bound, as on one device and as before.  ``auto``: where the
+    atomic columns span every **occupied** state of the run (:func:`partial_window`), which is the condition the
+    window needs and carries no parameter.  A share from 0.5 to 1.0 (``0.9``) sets the window wherever that share of
+    the basis is atomic, whatever the occupied count: an experiment, not a rule.  An unknown value is an error.
+    """
+
+    import os
+
+    value = os.environ.get(PARTIAL_WINDOW_SWITCH, PARTIAL_WINDOW_DEFAULT).strip().lower() or PARTIAL_WINDOW_DEFAULT
+    if value == "off":
+        return None
+    if value == "auto":
+        return "occupied"
+    try:
+        share = float(value)
+    except ValueError:
+        share = -1.0
+    if not np.isfinite(share) or not 0.5 <= share <= 1.0:
+        raise ValueError(f"{PARTIAL_WINDOW_SWITCH} must be off, auto or a share from 0.5 to 1.0, not {value!r}")
+    return share
+
+
+def partial_window_share() -> float | None:
+    """The share of :func:`partial_window_setting` where it names one, else ``None``."""
+
+    setting = partial_window_setting()
+    return setting if isinstance(setting, float) else None
+
+
+def partial_window(count: int, wanted: int, pairs: float | None = None) -> bool:
+    """Whether a start of ``count`` of the ``wanted`` columns sets the first filter window and the cycle count of a
+    filled start, its random columns filtered along with it.
+
+    The window of a filled start puts its edge at the largest Ritz value of the start
+    (``chebff._updated_filter_bounds``), so what lies above it is damped.  That is right while the columns the start
+    does not fill are **empty** states of the buffer, and wrong as soon as occupied states lie above the edge: the
+    filter would damp the very states the random columns must reach.  Under ``auto`` the test is therefore
+    ``count >= pairs``, the electron pairs of the run (:attr:`AtomicStart.occupied_pairs`, which the source of a
+    prepared system carries): a metal asks for 1.10 times its pairs in states, so its start of 95 % of the basis
+    spans every occupied state and leaves 5 % of empty ones to the random columns (fcc Cu 256 atoms: 2,560 columns
+    against 2,432 pairs and 2,682 states; fcc Cu 500: 5,000 against 4,750 and 5,231), while a start of 60 to 85 % of
+    such a basis holds fewer columns than pairs and is refused.  A sector of a point group holds a share of the run's
+    states, so its partial start never reaches the run's pairs and keeps the leading-columns form it was measured
+    with.  A share from the switch tests the share alone (an experiment); ``off`` refuses every partial start.
+    """
+
+    setting = partial_window_setting()
+    if setting is None:
+        return False
+    if isinstance(setting, float):
+        return int(count) >= setting * int(wanted)
+    return pairs is not None and float(pairs) > 0.0 and int(count) >= float(pairs)
 
 
 def atomic_start_setting() -> str:
     """``PARSEC_ATOMIC_START``: ``auto`` (the default: the atomic start of the module text where the basis of a sector
     lies on one device, under the QR cycles and the generalized Ritz solve of ``PARSEC_CUPY_CHEBFF_GENERALIZED_RITZ``
-    alike; not for spin-polarized runs, not in the MPI runner, not for a basis below :func:`atomic_start_min_size`,
-    and not where the levels of the start leave a group of degenerate levels partly filled, :func:`open_shell`),
-    ``on`` (on one device in any case, and where the devices of a process or the MPI ranks of a run hold the basis
-    together) or ``off`` (random first vectors, PARSEC 1.5).
+    alike, and where the devices or the MPI ranks of a run share the basis of one sector of the identity - a
+    structure without a point group; not for spin-polarized runs, not for the sectors of a point group in the MPI
+    runner, not for a basis below :func:`atomic_start_min_size`, and not where the levels of the start leave a group
+    of degenerate levels partly filled, :func:`open_shell`), ``on`` (on one device in any case, and where the devices
+    of a process or the MPI ranks of a run hold the basis of any sector together) or ``off`` (random first vectors,
+    PARSEC 1.5).
 
     Read through :func:`parsec_python.fortran_numerics.switch_value`, so ``PARSEC_FORTRAN_NUMERICS=on`` gives ``off``
     unless the switch itself is set.  An unknown value is an error.
@@ -104,7 +190,9 @@ def atomic_start_requested() -> bool:
 
 
 def atomic_start_shared() -> bool:
-    """Whether a first solve of a basis that several devices or MPI ranks hold takes it too (``on``)."""
+    """Whether a first solve of a basis that several devices or MPI ranks hold takes it for any sector (``on``;
+    under ``auto`` the one sector of the identity of a structure without a point group takes it as well, which the
+    source of its operators decides, :func:`..acceleration.Eigensolvers.atomic_start.attach_atomic_start`)."""
 
     return atomic_start_setting() == "on"
 
@@ -333,7 +421,7 @@ def orbital_cutoff(radii: np.ndarray, reduced: np.ndarray, tail: float = TAIL_NO
 
 @dataclass(frozen=True)
 class OrbitalChannel:
-    """One radial function ``R_l = u_l / r`` of a species on its radial grid, cut at ``radius``."""
+    """One radial function ``R_nl = u_nl / r`` of a species on its radial grid, cut at ``radius``."""
 
     angular_momentum: int
     radii: np.ndarray
@@ -342,25 +430,50 @@ class OrbitalChannel:
     occupation: float
 
 
-def species_channels(potential: Any, *, unoccupied: bool) -> tuple[OrbitalChannel, ...]:
-    """The orbital channels of a table: those its reference configuration occupies, or all of them."""
+def species_shells(potential: Any) -> tuple[tuple[int, float, np.ndarray], ...]:
+    """``(l, occupation, u_nl)`` of every pseudo-atomic shell of a table, ordered as the start takes them.
+
+    A table that holds every shell of its file (``atomic_shells``, a UPF table: the semicore shells of one angular
+    momentum as well, ordered by ``(l, n)``) gives all of them; a table with one function per channel
+    (``radial_wavefunctions``, the PARSEC formats) gives those, by angular momentum.  A semicore species of a UPF
+    file has more shells than channels (Mg 2s and 3s, Cu 3s and 4s), and without them the functions of the structure
+    cannot span its occupied states: Mg carries 10 valence electrons in 5 orbitals per atom, which the one s function
+    of its channels and the three p functions cannot hold.
+    """
 
     radii = np.asarray(potential.radii, dtype=np.float64)
+    shells = tuple(getattr(potential, "atomic_shells", ()) or ())
+    if shells:
+        return tuple(
+            (int(shell.angular_momentum), float(shell.occupation), np.asarray(shell.reduced, dtype=np.float64))
+            for shell in shells
+        )
     occupations = dict(getattr(potential, "channel_occupations", {}) or {})
-    usable = {}
-    for angular_momentum in sorted(potential.radial_wavefunctions):
-        reduced = np.asarray(potential.radial_wavefunctions[angular_momentum], dtype=np.float64)
-        if reduced.shape == radii.shape and np.all(np.isfinite(reduced)) and np.any(reduced):
-            usable[angular_momentum] = reduced
+    return tuple(
+        (int(angular_momentum), float(occupations.get(angular_momentum, 0.0)),
+         np.asarray(potential.radial_wavefunctions[angular_momentum], dtype=np.float64))
+        for angular_momentum in sorted(potential.radial_wavefunctions)
+    )
+
+
+def species_channels(potential: Any, *, unoccupied: bool) -> tuple[OrbitalChannel, ...]:
+    """The orbital functions of a table (:func:`species_shells`): those its reference configuration occupies, or all
+    of them."""
+
+    radii = np.asarray(potential.radii, dtype=np.float64)
+    usable = [
+        (angular_momentum, occupation, reduced)
+        for angular_momentum, occupation, reduced in species_shells(potential)
+        if reduced.shape == radii.shape and np.all(np.isfinite(reduced)) and np.any(reduced)
+    ]
     occupied_radii = [
         orbital_cutoff(radii, reduced)
-        for angular_momentum, reduced in usable.items()
-        if float(occupations.get(angular_momentum, 0.0)) > 0.0
+        for _angular_momentum, occupation, reduced in usable
+        if occupation > 0.0
     ]
     cap = UNOCCUPIED_RADIUS_FACTOR * max(occupied_radii) if occupied_radii else None
     channels = []
-    for angular_momentum, reduced in usable.items():
-        occupation = float(occupations.get(angular_momentum, 0.0))
+    for angular_momentum, occupation, reduced in usable:
         if occupation <= 0.0 and not unoccupied:
             continue
         radius = orbital_cutoff(radii, reduced)
@@ -733,6 +846,7 @@ __all__ = [
     "WORSE_SPREAD_FLOOR",
     "atomic_start_worse",
     "OVERLAP_CUTOFF",
+    "PARTIAL_SHARE",
     "RANDOM_SHARE",
     "TAIL_NORM",
     "atomic_start_min_size",
@@ -746,6 +860,12 @@ __all__ = [
     "open_shell",
     "orbital_count",
     "orbital_cutoff",
+    "partial_columns",
+    "partial_window",
+    "partial_window_setting",
+    "partial_window_share",
     "sector_block",
     "sector_supported",
+    "species_channels",
+    "species_shells",
 ]

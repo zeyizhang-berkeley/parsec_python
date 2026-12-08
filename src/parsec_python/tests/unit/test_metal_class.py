@@ -24,6 +24,7 @@ from parsec_python.Mixer import AndersonMixer, make_mixer, preconditioned_mixer
 from parsec_python.Mixer import metal_class
 from parsec_python.Mixer.ldos_preconditioner import GridBox, refresh_ldos
 from parsec_python.Mixer.metal_class import (
+    BULK_METAL_DIAGNOSTIC_ENV,
     BULK_METAL_PRECONDITIONER_ENV,
     BulkMetalClass,
     BulkMetalMixer,
@@ -31,6 +32,7 @@ from parsec_python.Mixer.metal_class import (
     ScreeningNumbers,
     screening_numbers,
     smallest_wavevector,
+    spectrum_gap,
 )
 from parsec_python.Mixer.preconditioner import KerkerPreconditioner, PreconditionedMixer
 from parsec_python.Mixer.schemes import mixer_note
@@ -595,6 +597,232 @@ class BulkSCFTests(KeywordTests):
         # a gapped Si8 cell: no filter, the plain loop bit for bit
         self.assertIn("no filter", text)
         self.assertEqual(energy, plain)
+
+
+class FirstCheckPolicyTests(_ClassFixture):
+    """``PARSEC_BULK_METAL_FIRST_CHECK``: what the rule does with the levels of the atomic start.
+
+    Those levels are not self-consistent and have no gap yet, so a gapped cell can be read as metallic there and
+    keeps Kerker's filter for :data:`metal_class.RECHECK_SPACING` steps before a check drops it (the displaced
+    MgO 512 of the comparison set: 24 SCF steps against 17 with the rule off).  ``confirm`` lets the first
+    self-consistent spectrum revise that decision at once, ``defer`` makes no decision on the atomic start at all,
+    and ``atomic`` is the behaviour of before.
+    """
+
+    def _drive(self, policy: str, spectra):
+        """The filter in force after each of ``spectra`` ((levels, Fermi level) per iteration) under ``policy``."""
+
+        with mock.patch.dict(os.environ, {metal_class.BULK_METAL_FIRST_CHECK_ENV: policy}):
+            wrapped = preconditioned_mixer(make_mixer(self.settings), self.system)
+            target = wrapped.preconditioner
+            seen = []
+            for levels, level in spectra:
+                weights = target.state_weights(levels, level, None, multiply=True)
+                if weights is not None:
+                    # a homogeneous LDOS of the weights' integral, as the free electrons' states are plane waves
+                    total = 2.0 * float(np.sum(weights)) / (self.edge**3)
+                    target.set_fields([np.full(self.grid.size, total)])
+                seen.append(None if target.filter is None else target.filter.wavevector)
+            return seen, target
+
+    def _drive_without_setting(self, spectra):
+        """:meth:`_drive` with no value of the switch in the environment: the default decides."""
+
+        wrapped = preconditioned_mixer(make_mixer(self.settings), self.system)
+        target = wrapped.preconditioner
+        seen = []
+        for levels, level in spectra:
+            weights = target.state_weights(levels, level, None, multiply=True)
+            if weights is not None:
+                total = 2.0 * float(np.sum(weights)) / (self.edge**3)
+                target.set_fields([np.full(self.grid.size, total)])
+            seen.append(None if target.filter is None else target.filter.wavevector)
+        return seen, target
+
+    def _spectra(self, count: int, first_metallic: bool = True, rest_metallic: bool = False):
+        gapped = (np.concatenate([np.linspace(-1.0, -0.3, 20), np.linspace(0.3, 1.0, 20)]), 0.0)
+        metallic = (self.levels, self.level)
+        first = metallic if first_metallic else gapped
+        rest = metallic if rest_metallic else gapped
+        return [first] + [rest] * (count - 1)
+
+    def test_atomic_keeps_a_misread_filter_for_the_spacing(self) -> None:
+        """``atomic``, the behaviour before 2026-12-08 and still a named value: a misread filter stands for the
+        spacing.
+
+        The contract this test asserted as *the default* is now the contract of the named value ``atomic``: the
+        default became ``confirm`` on the measurement of eleven A100 items (the same steps as ``atomic`` on every
+        metal, bit for bit on a displaced fcc Al 2,048 cell, one step fewer on fcc Cu 108, one more on the
+        displaced MgO 512).  Nothing of the old behaviour is dropped -- it is driven here explicitly, as the next
+        test drives ``confirm`` -- and the cell whose atomic start reads metallic while its real spectrum is
+        gapped still keeps its filter for ``RECHECK_SPACING`` iterations under ``atomic``.
+        """
+
+        seen, target = self._drive("atomic", self._spectra(metal_class.RECHECK_SPACING + 1))
+        self.assertIsNotNone(seen[0])
+        for taken in seen[1:metal_class.RECHECK_SPACING]:
+            self.assertEqual(taken, seen[0])
+        self.assertIsNone(seen[metal_class.RECHECK_SPACING])
+        self.assertEqual(target.changes, 1)
+
+    def test_confirm_lets_the_first_real_spectrum_revise_it_at_once(self) -> None:
+        seen, target = self._drive("confirm", self._spectra(4))
+        # the filter is still taken at the first iteration -- a metal that needs it has it from the first step --
+        # and the first self-consistent spectrum drops it one step later instead of three
+        self.assertIsNotNone(seen[0])
+        self.assertIsNone(seen[1])
+        self.assertIsNone(seen[2])
+        self.assertEqual(target.changes, 1)
+        self.assertEqual([decision.iteration for decision in target.decisions], [1, 2])
+        # ``confirm`` is a named value again (it was the default for part of 2026-12-08), so its notes name it
+        notes = [note for note in target.take_note() if "PARSEC_BULK_METAL_FIRST_CHECK=confirm" in note]
+        self.assertEqual(len(notes), 2)
+
+    def test_a_named_policy_that_is_not_the_default_is_printed(self) -> None:
+        """The note of a check names the policy where it is not the default (``confirm`` and ``defer``)."""
+
+        for policy in ("confirm", "defer"):
+            with self.subTest(policy=policy):
+                _seen, target = self._drive(policy, self._spectra(2))
+                notes = [note for note in target.take_note()
+                         if f"PARSEC_BULK_METAL_FIRST_CHECK={policy}" in note]
+                self.assertTrue(notes)
+
+    def test_confirm_costs_a_metal_nothing(self) -> None:
+        # a metal reads the same way at every iteration: the confirming check asks for no second model, so the
+        # decisions and the filter are those of the default
+        for policy in ("atomic", "confirm"):
+            with self.subTest(policy=policy):
+                seen, target = self._drive(policy, self._spectra(4, rest_metallic=True))
+                self.assertEqual(len(set(seen)), 1)
+                self.assertIsNotNone(seen[0])
+                self.assertEqual(len(target.decisions), 1)
+                self.assertEqual(target.changes, 0)
+
+    def test_defer_judges_nothing_on_the_atomic_start(self) -> None:
+        # the gapped cell never sees a filter
+        seen, target = self._drive("defer", self._spectra(4))
+        self.assertEqual(seen, [None, None, None, None])
+        self.assertEqual([decision.iteration for decision in target.decisions], [2])
+        # a metal takes the filter one step later than it does today
+        seen, target = self._drive("defer", self._spectra(4, rest_metallic=True))
+        self.assertIsNone(seen[0])
+        self.assertIsNotNone(seen[1])
+        self.assertEqual(seen[1], seen[3])
+        self.assertEqual(target.changes, 0)
+
+    def test_the_default_is_the_first_check_of_the_atomic_start(self) -> None:
+        """The default is ``atomic``, and a run that names nothing takes it with no policy in its note.
+
+        ``confirm`` was the default for part of 2026-12-08 and was reverted on an audit of all fifty-eight class
+        decisions of eleven cells: the confirming check never fired in any of them, and where the policy does
+        anything it only moves the second decision from iteration 4 to iteration 3 -- one step dearer on the
+        displaced MgO 512, one step cheaper on fcc Cu 108.  The named values keep the tests that audit produced.
+        """
+
+        self.assertEqual(metal_class.DEFAULT_BULK_METAL_FIRST_CHECK, "atomic")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(metal_class.BULK_METAL_FIRST_CHECK_ENV, None)
+            seen, target = self._drive_without_setting(self._spectra(metal_class.RECHECK_SPACING + 1))
+        # the first decision stands for the spacing, as ``atomic`` does
+        self.assertIsNotNone(seen[0])
+        self.assertEqual(seen[1], seen[0])
+        self.assertIsNone(seen[metal_class.RECHECK_SPACING])
+        self.assertEqual([decision.iteration for decision in target.decisions],
+                         [1, metal_class.RECHECK_SPACING + 1])
+        # and the note of such a check names no policy, because it is the default
+        self.assertFalse([note for note in target.take_note() if "PARSEC_BULK_METAL_FIRST_CHECK" in note])
+
+    def test_the_setting_and_its_refusals(self) -> None:
+        # the empty value and the missing variable follow the constant, which is ``confirm`` since 2026-12-08;
+        # every name the rule has ever had is still accepted
+        for value, expected in (("", "atomic"), ("ATOMIC", "atomic"), (" confirm ", "confirm"), ("defer", "defer")):
+            with mock.patch.dict(os.environ, {metal_class.BULK_METAL_FIRST_CHECK_ENV: value}):
+                self.assertEqual(metal_class.first_check_setting(), expected)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(metal_class.BULK_METAL_FIRST_CHECK_ENV, None)
+            self.assertEqual(metal_class.first_check_setting(), metal_class.DEFAULT_BULK_METAL_FIRST_CHECK)
+        with mock.patch.dict(os.environ, {metal_class.BULK_METAL_FIRST_CHECK_ENV: "later"}):
+            with self.assertRaisesRegex(ValueError, "must be atomic, confirm, defer"):
+                metal_class.first_check_setting()
+
+
+class SpectrumDiagnosticTests(_ClassFixture):
+    """``PARSEC_BULK_METAL_DIAGNOSTIC``: what the check reads of a spectrum, printed and never acted on.
+
+    The rule reads its density of states off the levels it is handed, and the first call is handed the levels of the
+    atomic start, which are not self-consistent: a gapped cell can be read as metallic there.  These tests cover the
+    numbers that judge the criterion, not a decision.
+    """
+
+    def test_the_gap_that_brackets_the_fermi_level(self) -> None:
+        thermal = 0.0031668  # 500 K
+        # a gapped spectrum: the gap of the levels that bracket the Fermi level, and the occupations 1 and 0
+        levels = np.concatenate([np.linspace(-1.0, -0.3, 20), np.linspace(0.3, 1.0, 20)])
+        gap, top, bottom, near, occupied, empty = spectrum_gap(levels, 0.0, thermal)
+        self.assertAlmostEqual(gap, 0.6, places=12)
+        self.assertAlmostEqual(top, -0.3, places=12)
+        self.assertAlmostEqual(bottom, 0.3, places=12)
+        self.assertEqual(near, 0)
+        self.assertEqual((occupied, empty), (1.0, 0.0))
+        # a metal: the level spacing at the Fermi surface, inside the smearing, with fractional occupations
+        dense = np.linspace(-1.0, 1.0, 401)
+        gap, _top, _bottom, near, occupied, empty = spectrum_gap(dense, 0.0, thermal)
+        self.assertAlmostEqual(gap, 0.005, places=12)
+        self.assertEqual(near, 5)
+        # the level at the Fermi level itself counts as the occupied bracket: exactly a half, and the next above it
+        # below a half
+        self.assertAlmostEqual(occupied, 0.5, places=12)
+        self.assertLess(empty, 0.5)
+        # no level on one side, and no spectrum at all
+        self.assertTrue(np.isnan(spectrum_gap(np.array([-1.0, -0.5]), 0.0, thermal)[0]))
+        self.assertTrue(np.isnan(spectrum_gap(np.array([]), 0.0, thermal)[0]))
+
+    def test_off_by_default_and_silent(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        wrapped = preconditioned_mixer(make_mixer(self.settings), self.system)
+        stream = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(BULK_METAL_DIAGNOSTIC_ENV, None)
+            with redirect_stderr(stream):
+                refresh_ldos(wrapped, lambda target: target.state_weights(
+                    self.levels, self.level, None, multiply=True) is not None and [
+                        np.ones(self.grid.size)] or [None])
+        self.assertEqual(stream.getvalue(), "")
+
+    def test_on_it_prints_one_line_per_iteration_and_decides_nothing(self) -> None:
+        import io
+        from contextlib import redirect_stderr
+
+        levels = np.concatenate([np.linspace(-1.0, -0.3, 20), np.linspace(0.3, 1.0, 20)])
+        lines = {}
+        for setting in ("off", "on"):
+            wrapped = preconditioned_mixer(make_mixer(self.settings), self.system)
+            stream = io.StringIO()
+            with mock.patch.dict(os.environ, {BULK_METAL_DIAGNOSTIC_ENV: setting}):
+                with redirect_stderr(stream):
+                    for _iteration in range(3):
+                        refresh_ldos(wrapped, lambda target: target.state_weights(
+                            levels, 0.0, None, multiply=True) is None and [None] or [None])
+            lines[setting] = stream.getvalue()
+            # the decision is the same with and without the diagnostic: a gapped state takes no filter
+            self.assertIsNone(wrapped.preconditioner.filter)
+        self.assertEqual(lines["off"], "")
+        printed = [line for line in lines["on"].splitlines() if "CLASS DIAGNOSTIC" in line]
+        self.assertEqual(len(printed), 3)
+        first = printed[0]
+        self.assertIn("iteration 1:", first)
+        self.assertIn("D_T 0 D_M 0 states/Ry", first)
+        self.assertIn("(stable)", first)
+        self.assertIn("gap 0.6 Ry = 189 kT", first)
+        self.assertIn("with occupations 1 / 0", first)
+        self.assertIn("0 levels inside the smearing of 40", first)
+        self.assertIn("check DUE", first)
+        self.assertIn("filter none", first)
+        # after the first decision a stable state is not checked again, and the line says so
+        self.assertIn("check not due", printed[1])
 
 
 if __name__ == "__main__":

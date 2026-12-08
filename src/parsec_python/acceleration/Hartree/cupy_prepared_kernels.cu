@@ -122,3 +122,28 @@ extern "C" __global__ void finish(const double* partial, int count, double* stat
     double rr = sum_partials(partial, count);
     if (threadIdx.x == 0) { state[8] = sqrt(rr); state[6] += 1; }
 }
+
+// The largest absolute row sum of the operator, |A|_inf, for the round-off
+// floor of a stalled solve (the rule of Hartree/poisson._conjugate_gradient):
+// one pass over the slots of every row, block maxima into partial.  A row
+// whose neighbor is outside the domain (j < 0) contributes nothing, as in
+// matvec, so this is the norm of the operator the recurrence applies.
+extern "C" __global__ void row_abs_sum_max(int n, int width, const int* neighbors,
+    const code_t* codes, const double* palette, double* partial) {
+    __shared__ double cache[256];
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    double sum = 0.0;
+    if (i < n) {
+        for (int slot = 0; slot < width; ++slot) {
+            long long at = (long long)slot * n + i;
+            if (neighbors[at] >= 0) sum += fabs(palette[codes[at]]);
+        }
+    }
+    cache[threadIdx.x] = sum;
+    __syncthreads();
+    for (int offset = 128; offset; offset >>= 1) {
+        if (threadIdx.x < offset) cache[threadIdx.x] = fmax(cache[threadIdx.x], cache[threadIdx.x + offset]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) partial[blockIdx.x] = cache[0];
+}

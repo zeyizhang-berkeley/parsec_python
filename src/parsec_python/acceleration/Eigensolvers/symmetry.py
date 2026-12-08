@@ -19,6 +19,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
+from contextlib import contextmanager
 import math
 import os
 from pathlib import Path
@@ -516,6 +517,12 @@ _SECTOR_MARGIN_BUDGET = "0.82"
 # (PARSEC_WEIGHTED_FIRST_SHARE=orbitals, Symmetry/sector_shares.py): the shares of the nanodiamonds k02 to k14
 # predict those of their occupied levels to the third digit.
 _PREDICTED_SHARE_MARGIN = 0.03
+# The ``m x m`` arrays that the dense stage of a shared basis on the block route is counted with
+# (CuPySymmetrySCFEigensolver._state_fit_bytes): the summed pair, the work array of the small solve on the
+# root or one of its two helpers, and what CuPy's pool keeps beside them.  Until 2026-12-07 it was 11, with
+# the broadcast buffer of the coefficients and its Fortran-ordered copy, which
+# mpi_shared_basis.coefficient_buffer_policy no longer takes.
+_BLOCK_DENSE_MATRICES = 9
 
 
 def first_level_share(decomposition, representation: int, requested_states: int) -> float | None:
@@ -1181,6 +1188,60 @@ def regrown_trim_setting() -> str:
     return value
 
 
+#: ``PARSEC_CUPY_SECTOR_SNAPSHOT_RELEASE``: ``auto`` (the default since 2026-12-07) releases the sector-state
+#: aliases of the previous global result before a sector is solved again from a new basis, so that the old basis of
+#: that sector is free when the new one is allocated; ``off`` keeps them, the behaviour before, where a process with
+#: one device per rank held both (diamond 20^3 at a/24 on 16 A100: 37.1 GB asked on top of 41.9 GB in the second
+#: SCF step).  The aliases are a diagnostic snapshot that nothing reads
+#: (:meth:`CuPySymmetryEigvalState.release_sector_snapshots`), and a sector that keeps its state owns it through its
+#: own solver, so releasing them changes no value of any run.
+SECTOR_SNAPSHOT_RELEASE_ENV = "PARSEC_CUPY_SECTOR_SNAPSHOT_RELEASE"
+
+
+def sector_snapshot_release_setting() -> str:
+    """``PARSEC_CUPY_SECTOR_SNAPSHOT_RELEASE``: ``auto`` (the default) or ``off``; another value is refused."""
+
+    value = os.environ.get(SECTOR_SNAPSHOT_RELEASE_ENV, "auto").strip().lower() or "auto"
+    if value not in {"auto", "off"}:
+        raise ValueError(f"{SECTOR_SNAPSHOT_RELEASE_ENV} must be auto or off")
+    return value
+
+
+#: ``PARSEC_CUPY_SECTOR_MEMORY_REFUSAL``: ``auto`` (the default since 2026-12-07) stops a growth whose new basis
+#: can be allocated neither by the device nor in the allocation of the basis it replaces, where that growth is
+#: decided and with the numbers; ``off`` lets it run into the out-of-memory it ran into before (diamond 20^3 at
+#: a/24 on 16 A100 passed its first step in 141 s and died in the second with 36.7 GB asked on a card with
+#: 3.98 GB free, and its ranks left the others waiting in ``MPI_Abort``).  Nothing is refused that could have
+#: worked: the comparison is with the free memory of the card plus the cached bytes of its pool, which is more
+#: than one allocation can ever draw on.  What the counts of the storage rule say before the first SCF step is a
+#: note and not a refusal (:meth:`CuPySymmetrySCFEigensolver._states_fit_note`).
+SECTOR_MEMORY_REFUSAL_ENV = "PARSEC_CUPY_SECTOR_MEMORY_REFUSAL"
+
+
+def sector_memory_refusal_setting() -> str:
+    """``PARSEC_CUPY_SECTOR_MEMORY_REFUSAL``: ``auto`` (the default) or ``off``; another value is refused.
+
+    The one reader of the one switch that stands for every memory refusal of the sector routes, so that a user who
+    turns it off turns all of them off together.  Three refusals read it, each counting what the others leave out:
+
+    * before the first SCF step, and at a growth of the spectral bracket, the resident state vectors of a rank's
+      shares (:meth:`CuPySymmetrySCFEigensolver._refuse_growth_that_cannot_fit`, and the note of
+      :meth:`_states_fit_note`);
+    * before the first Rayleigh-Ritz step of a shared basis, the ``m x m`` matrices and the round buffers of that
+      step, which the state count does not include
+      (:func:`mpi_shared_basis.dense_refusal_setting`, which calls this function, and
+      :meth:`mpi_shared_basis.MPIShardGroup._refuse_dense_stage_that_cannot_fit`).
+
+    Each refusal prints what it counted, what the device has free and how many ranks or states would hold the run;
+    ``off`` runs every one of them into the out-of-memory of the step it guards, as before.
+    """
+
+    value = os.environ.get(SECTOR_MEMORY_REFUSAL_ENV, "auto").strip().lower() or "auto"
+    if value not in {"auto", "off"}:
+        raise ValueError(f"{SECTOR_MEMORY_REFUSAL_ENV} must be auto or off")
+    return value
+
+
 def identity_sector_states_setting() -> str:
     """``PARSEC_IDENTITY_SECTOR_STATES``: ``auto`` (the default) or ``off``.
 
@@ -1412,6 +1473,8 @@ class CuPySymmetrySCFEigensolver:
         self._spill_buffers: SpillBuffers | None = None
         self._spill_seconds: dict[int, list] = {}
         self._previous_memory_allocator = None
+        #: the sector solves run without the pool and the rest of the process keeps it (_sector_allocator)
+        self._scoped_allocator = False
         self._memory_allocator_evaluated = False
         self.mpi_context = mpi_context
         self._mpi_latest_results = {}
@@ -2055,6 +2118,23 @@ class CuPySymmetrySCFEigensolver:
             if neighbors_are_shared and shared_device_neighbors is not None
             else "private_per_representation"
         )
+
+    def _sector_gate_comm(self):
+        """The communicator over which the sectors of the run are divided, for the gate of the pseudo-atomic starts
+        (:func:`.atomic_start.gate_sector_starts`): ``None`` in one process, which gates its sectors alone, and the
+        MPI context's communicator where the ranks divide them
+        (``PARSEC_ATOMIC_START_MPI_SECTORS``).  A rank that owns no sector joins that collective as well."""
+
+        context = self.mpi_context
+        if context is None:
+            return None
+        from .atomic_start import _single_identity_sector, mpi_sector_gate
+
+        if not mpi_sector_gate() or _single_identity_sector(self.decomposition):
+            # (one sector of the identity has nothing to gate: it holds every level of the run and takes its start
+            # ungated, attach_atomic_start / operator_atomic_start)
+            return None
+        return getattr(context, "comm", None)
 
     def _new_sector_solver(self, representation: int) -> CuPyEigvalSolver:
         """A persistent eigensolver of one sector, on its operator (no subspace yet)."""
@@ -2914,6 +2994,32 @@ class CuPySymmetrySCFEigensolver:
         resident = self.resident_device_bytes
         states = {device_id: 0 for device_id in self.device_ids}
         buffers = dict(states)
+        # Beside the sum, the largest single sector's share on each device: what a sector that is solved again
+        # from a new basis (a growth in the spectral bracket) asks for once more while everything else is held.
+        # Kept for the growth margin of the rule (:meth:`growth_margin_bytes`); it decides nothing here.
+        largest = dict(states)
+        # Beside those: the bytes of the sectors whose basis is one array of one device, which the spill of the
+        # states moves to the host after every solve, as a sum and as the largest of them.  A basis that the
+        # devices of a group or the MPI ranks of one share stays on them whatever the storage route says
+        # (``eigval.offload_state_to_host``), so only these two numbers fall away where a run spills:
+        # :meth:`_resident_fit_bytes` is the count of what is really on a device then.
+        movable = dict(states)
+        largest_movable = dict(states)
+        # And the bytes that come from the rule of a shared basis, which is not a lower limit of what its
+        # devices hold (see the docstring: the slab workspace and the exchange chunk are counted as wide as the
+        # budget allows, and a run of 5,832 atoms that counted 101.9 GB a rank sampled 35.3 GiB).  No refusal
+        # reads a device that has any of them.
+        estimated = dict(states)
+
+        def add(device, value, moves: bool = False, estimate: bool = False):
+            states[device] += value
+            largest[device] = max(largest[device], value)
+            if moves:
+                movable[device] += value
+                largest_movable[device] = max(largest_movable[device], value)
+            if estimate:
+                estimated[device] += value
+
         for representation, count in enumerate(counts):
             if self._solvers[representation] is None:
                 continue
@@ -2925,7 +3031,8 @@ class CuPySymmetrySCFEigensolver:
                 # Only a CHEBFF first solve divides the columns among the ranks of the group (a SharedBasis); after
                 # another one (CHEBDAV, the input default) every rank of it holds and filters the whole basis
                 # (experimental/mpi_scf.py, whole_basis_sectors), counted whole here as on one device.
-                states[owner] += rows * int(count) * np.dtype(np.float64).itemsize * self.spin_channel_count
+                add(owner, rows * int(count) * np.dtype(np.float64).itemsize * self.spin_channel_count,
+                    moves=True)
                 buffers[owner] = max(buffers[owner], streaming_workspace_bytes(rows, count))
                 continue
             nested_devices = tuple(getattr(group, "local_devices", ())) if group is not None else ()
@@ -2939,10 +3046,11 @@ class CuPySymmetrySCFEigensolver:
                 share = -(-int(count) // group.size)
                 route = shared_ritz_route(group.ritz_route)
                 for device_id in nested_devices:
-                    states[device_id] += rows * share * np.dtype(np.float64).itemsize * self.spin_channel_count
+                    add(device_id, rows * share * np.dtype(np.float64).itemsize * self.spin_channel_count,
+                        estimate=True)
                     buffers[device_id] = max(
                         buffers[device_id],
-                        4 * exchange_bytes() + 11 * int(count) ** 2 * np.dtype(np.float64).itemsize
+                        4 * exchange_bytes() + _BLOCK_DENSE_MATRICES * int(count) ** 2 * np.dtype(np.float64).itemsize
                         if route == "block"
                         else 3 * rows * share * np.dtype(np.float64).itemsize + 3 * exchange_bytes()
                         + 2 * int(count) ** 2 * np.dtype(np.float64).itemsize,
@@ -2957,14 +3065,15 @@ class CuPySymmetrySCFEigensolver:
                 # once per channel, the buffers of a step once (as on one device above).  Before 2026-11-18 the
                 # columns of the second channel were left out here.
                 channel_columns = (self.spin_channel_count - 1) * rows * share * np.dtype(np.float64).itemsize
-                states[owner] += channel_columns
+                add(owner, channel_columns, estimate=True)
                 route = shared_ritz_route(group.ritz_route)
                 if route == "block":
                     # The block route (the default): this rank's columns in an allocation with the room of
                     # its row block (at most a round of padding, which is at most a buffer), the three
-                    # buffers of a round, the summed pair and the coefficients' buffer (three m x m) and
-                    # the work of the small solve on the root, the condition helper or the eigh helper
-                    # (four more), and four more that CuPy's pool keeps beside them where the work arrays
+                    # buffers of a round, the summed pair (two m x m; the coefficients are broadcast in its
+                    # second matrix, mpi_shared_basis.coefficient_buffer_policy) and the work of the small
+                    # solve on the root, the condition helper or the eigh helper (four more), and three more
+                    # that CuPy's pool keeps beside them where the work arrays
                     # find no block it has freed.  Measured on 16 A100 (bulk diamond at the Gamma point,
                     # pool): 8,000 atoms 60.5 GiB of arrays at the fullest device and 68.1 GiB sampled,
                     # 69.1 GiB counted; 5,832 atoms 38.3 sampled, 38.7 counted.  Counted as the four shares
@@ -2974,10 +3083,11 @@ class CuPySymmetrySCFEigensolver:
                     # A rank that solves several sectors of its group one after another (placed by size,
                     # experimental/mpi_scf.sector_rank_plan) keeps the columns of each and the buffers of one
                     # step, the largest: those of one sector are counted as before.
-                    states[owner] += rows * share * np.dtype(np.float64).itemsize
+                    add(owner, rows * share * np.dtype(np.float64).itemsize, estimate=True)
                     buffers[owner] = max(
                         buffers[owner],
-                        4 * exchange_bytes() + 11 * int(count) ** 2 * np.dtype(np.float64).itemsize,
+                        4 * exchange_bytes()
+                        + _BLOCK_DENSE_MATRICES * int(count) ** 2 * np.dtype(np.float64).itemsize,
                     )
                 elif route == "rounds":
                     # The Ritz step in rounds (a periodic cell): this rank's
@@ -2990,7 +3100,7 @@ class CuPySymmetrySCFEigensolver:
                     # the pool they held at most 51.6 GiB of arrays (root
                     # 61.2), where this counts 55.0 GB.
                     # (The columns of each sector of a group, the rest once: as above.)
-                    states[owner] += rows * share * np.dtype(np.float64).itemsize
+                    add(owner, rows * share * np.dtype(np.float64).itemsize, estimate=True)
                     buffers[owner] = max(
                         buffers[owner],
                         rows * share * np.dtype(np.float64).itemsize
@@ -3001,7 +3111,7 @@ class CuPySymmetrySCFEigensolver:
                     # The two row blocks: this rank's columns, H times them
                     # and the two row blocks of a Ritz step, and the two
                     # buffers of an exchange round (the columns of each sector of a group, the rest once).
-                    states[owner] += rows * share * np.dtype(np.float64).itemsize
+                    add(owner, rows * share * np.dtype(np.float64).itemsize, estimate=True)
                     buffers[owner] = max(
                         buffers[owner], 3 * rows * share * np.dtype(np.float64).itemsize + 2 * exchange_bytes())
                 continue
@@ -3015,13 +3125,24 @@ class CuPySymmetrySCFEigensolver:
                     )
             if shared is None:
                 # The subspaces of both channels of a spin-polarized loop.
-                states[owner] += rows * int(count) * np.dtype(np.float64).itemsize * self.spin_channel_count
+                add(owner, rows * int(count) * np.dtype(np.float64).itemsize * self.spin_channel_count,
+                    moves=True)
                 buffers[owner] = max(
                     buffers[owner], streaming_workspace_bytes(rows, count)
                 )
                 continue
             for device_id in shared:
-                states[device_id] += shared_block_bytes(rows, count, len(shared)) * self.spin_channel_count
+                add(device_id, shared_block_bytes(rows, count, len(shared)) * self.spin_channel_count,
+                    estimate=True)
+        self._state_growth_bytes = dict(largest)
+        self._state_movable_bytes = dict(movable)
+        self._state_largest_movable_bytes = dict(largest_movable)
+        # The vectors alone, without the buffers of a step and without what other objects keep: for a shared
+        # basis the buffers are counted as the widest slabs the budget allows and can be more than the step
+        # takes, while the vectors of a sector are its rows times its share of the columns, which no route is
+        # below.  A refusal reads these (:meth:`_refuse_states_that_cannot_fit`), a note the whole count.
+        self._state_vectors_bytes = dict(states)
+        self._state_estimated_bytes = dict(estimated)
         return {
             device_id: states[device_id] + buffers[device_id] + resident.get(device_id, 0)
             for device_id in self.device_ids
@@ -3106,12 +3227,14 @@ class CuPySymmetrySCFEigensolver:
         if self._memory_allocator_evaluated:
             return
         self._memory_allocator_evaluated = True
+        # The decision of this call, also where it ends at the pool: read by _sector_allocator and by the report.
+        self._scoped_allocator = False
         policy = os.environ.get(
             "PARSEC_CUPY_LARGE_PROBLEM_ALLOCATOR", "auto"
         ).strip().lower()
-        if policy not in {"auto", "pool", "direct"}:
+        if policy not in {"auto", "pool", "direct", "scoped"}:
             raise ValueError(
-                "PARSEC_CUPY_LARGE_PROBLEM_ALLOCATOR must be auto, pool, or direct"
+                "PARSEC_CUPY_LARGE_PROBLEM_ALLOCATOR must be auto, pool, direct, or scoped"
             )
         threshold = float(
             os.environ.get("PARSEC_CUPY_DIRECT_ALLOCATOR_FRACTION", "0.5")
@@ -3167,10 +3290,15 @@ class CuPySymmetrySCFEigensolver:
                 * self.spin_channel_count
             )
         totals: dict[int, int] = {}
+        # Beside the memory of each device, what it has free now: the context and the libraries hold about half a
+        # gigabyte before the first solve, and the note and the refusals below hold their count against this.
+        free_now: dict[int, int] = {}
         for device_id in self.device_ids:
             with cp.cuda.Device(device_id):
-                _, total = cp.cuda.runtime.memGetInfo()
+                free, total = cp.cuda.runtime.memGetInfo()
                 totals[device_id] = int(total)
+                free_now[device_id] = int(free)
+        self.device_free_bytes = dict(free_now)
         # What ``auto`` of either asks: whether some device is too small
         # for the states of its sectors.  Two named values ask nothing.
         too_small = False
@@ -3187,10 +3315,32 @@ class CuPySymmetrySCFEigensolver:
                     self.state_fit_bytes[device_id] > share * totals[device_id]
                     for device_id in self.device_ids
                 )
-        use_direct = policy == "direct" or (policy == "auto" and too_small)
+        # ``scoped`` is ``direct`` for the eigensolver's own calls alone (_sector_allocator), not for the rest of
+        # the process: the global set_allocator(None) of ``direct`` is never restored for what runs after the
+        # decision in the same process, and the exact exchange of a hybrid then runs every temporary of every pair
+        # density through a raw cudaMalloc and a synchronizing cudaFree (M13 of the backlog: the exchange build of
+        # the largest hybrid cluster took 5,572.6 s against 654.2 s with the pool kept, 8.5x; an intervention on
+        # one A100 under a 27 GiB ballast measured 413.4 against 2,053.6 microseconds per density for the same
+        # class solve).  It is **opt-in** all the same, and ``auto`` keeps the process-wide form: with the pool
+        # kept, that cluster runs out of memory in three runs -- entering its second Fock cycle
+        # (3.23 GB asked on 62.47 GB held, peak 78.1 of 79.25 GiB), in its first build with a smaller exchange
+        # batch (2.15 GB on 62.19 GB, 71.0 GiB), and, under this scoped form at the defaults, in the first hybrid
+        # solve's exchange block filter (78.8 GiB) -- because a kept pool also holds what the exchange and the
+        # filter work allocate, memory the direct allocator returned.  The process-wide switch is what makes such
+        # a run fit; the scoped form becomes defaultable once that memory is bounded (backlog M13).
+        use_direct = policy in {"direct", "scoped"} or (policy == "auto" and too_small)
+        scoped = policy == "scoped"
         self._host_spill_sector_states = bool(
             storage_policy == "host" or (storage_policy == "auto" and too_small)
         )
+        # What a sector that is solved again from a new basis would ask for beside everything the count above
+        # holds (M2 of the paper's backlog): said here, before the first SCF step, so that a run which cannot do
+        # it is not stopped by an out-of-memory in its second step after minutes of work.  It decides nothing --
+        # whether a growth comes at all is known only from the first solve's levels.
+        self.sector_growth_margin = self._growth_margin_note(totals, free_now)
+        # And where the states this route keeps resident do not fit a device at all, the numbers are said here
+        # rather than left to the out-of-memory of the first solve (a note: see the method).
+        self.sector_states_fit = self._states_fit_note(totals, free_now)
         self.sector_state_storage = (
             "exact FP64 host spill; one active representation on CUDA"
             if self._host_spill_sector_states
@@ -3261,26 +3411,55 @@ class CuPySymmetrySCFEigensolver:
                     for device_id in self.device_ids
                 )
             )
+            for device_id in self.device_ids:
+                self._report_device_occupancy("at the allocator decision", device_id, limit=4)
             return
 
         # Static Hamiltonian buffers allocated earlier remain valid.  Only
         # subsequent allocations bypass the caching pool, so temporary
         # ChebDav/SUBSPACE workspaces are returned to CUDA as soon as their
         # owning arrays die instead of accumulating split blocks across SCF.
-        self._previous_memory_allocator = cp.cuda.get_allocator()
         for device_id in self.device_ids:
             with cp.cuda.Device(device_id):
                 cp.get_default_memory_pool().free_all_blocks()
         cp.get_default_pinned_memory_pool().free_all_blocks()
-        cp.cuda.set_allocator(None)
+        self._scoped_allocator = bool(scoped)
+        if not scoped:
+            self._previous_memory_allocator = cp.cuda.get_allocator()
+            cp.cuda.set_allocator(None)
         self.memory_allocator_policy = (
-            "direct CUDA allocation for memory-bound sectors; estimated "
-            "persistent sector orbitals "
+            ("direct CUDA allocation inside the sector solves, the pool of the process outside them"
+             if scoped else "direct CUDA allocation for memory-bound sectors")
+            + "; estimated persistent sector orbitals "
             + ",".join(
                 f"cuda:{device_id}={persistent_bytes[device_id]}B"
                 for device_id in self.device_ids
             )
         )
+
+    @contextmanager
+    def _sector_allocator(self):
+        """Direct CUDA allocation for the calls inside, where the rule asked for it in its scoped form.
+
+        ``PARSEC_CUPY_LARGE_PROBLEM_ALLOCATOR=scoped``, which is opt-in (``auto`` keeps the process-wide form of
+        ``direct``, which is what makes a hybrid of the largest size fit): the temporaries of the sector solves
+        are returned to CUDA as soon as their arrays die, as under ``direct``, while everything the process does
+        outside a solve keeps the pool of CuPy.  An array that a
+        solve leaves behind (the saved basis) carries its own memory, so its later release is unaffected.
+        Nothing is set where the rule asked for the pool, where the allocator is already the process-wide direct
+        one (``direct``), or where CuPy is not in use.
+        """
+
+        if not getattr(self, "_scoped_allocator", False):
+            yield
+            return
+        cp, _ = require_cupy()
+        previous = cp.cuda.get_allocator()
+        cp.cuda.set_allocator(None)
+        try:
+            yield
+        finally:
+            cp.cuda.set_allocator(previous)
 
     def restore_memory_allocator(self) -> None:
         """Restore the process allocator after this eigensolver is finished."""
@@ -3324,6 +3503,11 @@ class CuPySymmetrySCFEigensolver:
         ]
         high = list(self._sector_counts)
         increment = max(1, int(safety_buffer))
+        # The step one growth of a cut sector adds (regrown_count) is this increment and 2 % of the count: the
+        # room of such a growth is derived from it (mpi_shared_basis.growth_reserve_columns), and the sector
+        # solves are handed settings whose buffer is zero (the count already holds it), so it is kept here and
+        # sent to the other ranks with the fractions below.
+        self._growth_increment = increment
         if self.mpi_context is None:
             fractions = {
                 representation: self._margin_fraction_local(low, high, increment)
@@ -3344,6 +3528,36 @@ class CuPySymmetrySCFEigensolver:
                                       without=int(low[representation]))
             for representation in range(self.representation_count)
         }
+
+    def _remember_margin_fraction(self, fraction: float, increment: int | None = None) -> None:
+        """Keep, on this rank, the share of the margin its devices allowed, and the step one growth adds.
+
+        ``_fit_sector_margins`` runs on the root alone and fills :attr:`_margin_cut` there; a worker only
+        answers the ``sector_margin`` command with the fraction of its own devices
+        (``experimental/mpi_scf.py``, the command), and before 2026-12-07 kept nothing of it.  So a worker did
+        not know that the counts of its sectors had been cut -- which is what decides whether a growth of theirs
+        is the bounded one and therefore whether the room of :func:`mpi_shared_basis.growth_reserve_columns` is
+        worth taking (:meth:`_mark_growth_reserve`).  The 64,000-atom cell allocated its first bases without
+        that room on every worker and its growths were refused for want of three to five columns (the second
+        run of the reserve on the 64,000-atom cell).  The fraction a rank reports holds for every sector it solves,
+        which is what is recorded here.
+
+        ``increment`` is the third element of the command's payload, the subspace buffer of the run: a worker
+        has no other source for it, since the sector solves are handed settings whose buffer is zero (the count
+        already holds it, ``sector_settings = replace(settings, safety_buffer=0)``), and the first version of
+        this line read that zero and reserved the room of a growth of one state instead of seven
+        ("subspace buffer 0" in the output of that run).
+        """
+
+        if increment is not None and int(increment) > 0:
+            self._growth_increment = max(1, int(increment))
+        if not (0.0 <= float(fraction) < 1.0):
+            return
+        cut = getattr(self, "_margin_cut", None)
+        if cut is None:
+            cut = self._margin_cut = {}
+        for representation in getattr(self, "_owned_representations", ()) or ():
+            cut.setdefault(int(representation), float(fraction))
 
     def _margin_fraction_local(self, low: list[int], high: list[int], increment: int | None = None) -> float:
         """The largest share of the margin that the devices of this process hold (``largest_fitting_fraction``).
@@ -3675,7 +3889,7 @@ class CuPySymmetrySCFEigensolver:
             if spilled
             else None
         )
-        with cp.cuda.Device(self._sector_device_ids[representation]):
+        with cp.cuda.Device(self._sector_device_ids[representation]), self._sector_allocator():
             with self._streams[representation]:
                 solver = self._solvers[representation]
                 if reset:
@@ -3685,10 +3899,30 @@ class CuPySymmetrySCFEigensolver:
                         # A growth (_ensure_spectral_bracket) of a first solve that took the pseudo-atomic start
                         # takes it again (PARSEC_ATOMIC_START), before its state is staged or dropped
                         solver.allow_atomic_regrow(count)
+                    # The addresses of the basis the solve is about to replace, read before the stage or the
+                    # reset drops the solver's own reference and kept as plain integers, which hold nothing
+                    # alive: the diagnostic below says afterwards whether an array of this device still carries
+                    # one of them, and the census names what refers to that array (M2 of the backlog).
+                    marks = self._replaced_block_marks(solver)
+                    # The allocation of the basis this solve replaces, offered to the group that allocates the
+                    # new one: the two are nearly the same size, and a device that holds the bases of the
+                    # sectors of its rank has no room for a second copy of one of them (M2 of the backlog).
+                    # The pointer is kept until the allocation below, and the solve clears it.
+                    reused = self._offer_basis_allocation(representation, solver)
+                    served = self._sector_reuse_count(representation)
+                    self._mark_growth_reserve(representation)
                     if grow:
                         solver.stage_growth_start(count, settings)
                     else:
                         solver.reset()
+                    replaced = getattr(getattr(solver, "device_state", None), "subspace", None)
+                    replaced = getattr(replaced, "vectors", None)
+                    if held and sector_snapshot_release_setting() != "off":
+                        # The sector's own state is gone (above), but the previous global result still holds an
+                        # alias of it (CuPySymmetryEigvalState.sector_states, a snapshot nothing reads): without
+                        # this the old basis of the sector is alive while the new one is allocated, and a rank of
+                        # a shared basis then asks for a second block of its size (M2 of the paper's backlog).
+                        self._release_sector_snapshot(representation)
                     if held and not spilled:
                         # A sector that starts again with more states (a growth from a new start,
                         # _ensure_spectral_bracket): the cached blocks of its former basis go back to the
@@ -3700,6 +3934,15 @@ class CuPySymmetrySCFEigensolver:
                         for device_id in devices:
                             with cp.cuda.Device(device_id):
                                 cp.get_default_memory_pool().free_all_blocks()
+                    if held:
+                        # PARSEC_CUPY_SECTOR_BASIS_DIAGNOSTIC=on: who still holds the basis that is replaced
+                        self._report_replaced_basis(representation, replaced, marks)
+                    if grow:
+                        # The new basis of a growth is the largest allocation of such a step: where neither the
+                        # device nor the allocation of the basis it replaces can give it, the run says so here
+                        # with the numbers instead of raising an out-of-memory inside allocate_columns (M2 of
+                        # the backlog).
+                        self._refuse_growth_that_cannot_fit(representation, count, offered=reused)
                 elif spilled:
                     moved = _vectors_on_host(solver)
                     started = perf_counter()
@@ -3707,11 +3950,26 @@ class CuPySymmetrySCFEigensolver:
                     if moved:
                         moves[0] += 1
                         moves[1] += perf_counter() - started
-                result = solver.solve(
-                    count,
-                    settings=settings,
-                    spectral_bound=spectral_bound,
-                )
+                try:
+                    result = solver.solve(
+                        count,
+                        settings=settings,
+                        spectral_bound=spectral_bound,
+                    )
+                finally:
+                    # Nothing holds the allocation of a replaced basis past the solve that was to take it.
+                    self._offer_basis_allocation(representation, None)
+                if reset and self._sector_reuse_count(representation) > served:
+                    self._note_growth_in_place(representation, count)
+                self._report_device_occupancy(
+                    "after a solve", self._sector_device_ids[representation], limit=4)
+                if os.environ.get(
+                    "PARSEC_CUPY_SECTOR_BASIS_DIAGNOSTIC", "off"
+                ).strip().lower() == "census" and getattr(self, "_solves_seen", 0) >= 1:
+                    # The occupancy timeline of the 64,000-atom cell puts the second block here, not at the growth: after
+                    # the solve of a grown sector the pool itself holds 78.84 GB, two blocks' worth.
+                    self._report_device_array_census(representation, (), label="after a solve")
+                self._solves_seen = getattr(self, "_solves_seen", 0) + 1
                 if spilled:
                     moved = not _vectors_on_host(solver)
                     started = perf_counter()
@@ -3727,6 +3985,600 @@ class CuPySymmetrySCFEigensolver:
                     )
                 self._release_sector_blocks(representation)
                 return result
+
+    def _growth_margin_bytes(self) -> dict[int, int]:
+        """Bytes each device would need beside its counted states for one sector solved again from a new basis.
+
+        The largest single sector's share on that device (:meth:`_state_fit_bytes`), which is what
+        ``random_basis`` asks for once more while the other sectors keep theirs; ``{}`` where no count was made.
+        """
+
+        counted = getattr(self, "state_fit_bytes", None) or {}
+        growth = getattr(self, "_state_growth_bytes", None) or {}
+        return {device_id: int(growth.get(device_id, 0)) for device_id in counted}
+
+    def _resident_fit_bytes(self, vectors_only: bool = False) -> dict[int, int]:
+        """Per device: the bytes of this count that are really on it under the route the rule chose.
+
+        The count of :meth:`_state_fit_bytes` is the sum over the sectors of a device.  Where the run spills its
+        states to the host, the sectors whose basis is one array of one device hold it only while they are
+        solved, so what the device really keeps is the largest of them and not their sum; a basis that the
+        devices of a group or the MPI ranks of one share is not moved by that route
+        (``eigval.offload_state_to_host`` returns such a state as it is) and counts as it is counted.  The
+        buffers of a step and what other objects keep on the device (``resident_device_bytes``) are in the count
+        and stay.
+
+        This is the quantity to hold against the memory a device has: the two notes below read it, and for a run
+        that keeps its states on its devices it is the count itself.  ``{}`` where no count was made (a named
+        storage route, or ``PARSEC_CUPY_DIRECT_ALLOCATOR_FRACTION``).
+
+        ``vectors_only`` leaves out the buffers of a step and what other objects keep resident, which for a
+        shared basis are counted as the widest slabs its budget allows and can be more than the step takes:
+        :meth:`_states_fit_note` reads the count that way, so that it speaks on no part of it that can be too
+        large.
+        """
+
+        counted = getattr(self, "state_fit_bytes", None) or {}
+        if vectors_only and counted:
+            counted = getattr(self, "_state_vectors_bytes", None) or counted
+        if not self._host_spill_sector_states:
+            return {device_id: int(value) for device_id, value in counted.items()}
+        movable = getattr(self, "_state_movable_bytes", None) or {}
+        largest = getattr(self, "_state_largest_movable_bytes", None) or {}
+        return {
+            device_id: int(value) - int(movable.get(device_id, 0)) + int(largest.get(device_id, 0))
+            for device_id, value in counted.items()
+        }
+
+    def _growth_margin_note(self, totals, free=None) -> str | None:
+        """The line a run prints where a growth of its largest sector would not fit the fullest device.
+
+        ``None`` where it fits or where no count was made (a named storage route, or
+        ``PARSEC_CUPY_DIRECT_ALLOCATOR_FRACTION``).  Only a note: a growth happens where the spectral bracket of
+        the first solve misses states, which no count can know in advance, so a run that never grows is left
+        alone; the refusal that saves such a run from an out-of-memory in its second step comes where the growth
+        itself is decided (:meth:`_refuse_growth_that_cannot_fit`).
+
+        It counts what is really resident (:meth:`_resident_fit_bytes`) and holds it against what the device has
+        **free** where that was read, not against all of its memory: the context and the libraries hold about
+        half a gigabyte of a card before the first solve.  Before 2026-12-07 the count was the sum over the
+        sectors and the comparison was with the whole card, and the note was guarded off for a run that spills
+        its states -- which was the wrong repair of the right worry (the sum overcounts a spilling run; the
+        resident count does not).  The 64,000-atom cell this was written for does not spill, so it printed the
+        note and died in its second step all the same.
+        """
+
+        counted = self._resident_fit_bytes()
+        if not counted:
+            return None
+        margins = self._growth_margin_bytes()
+        free = free or {}
+        worst = None
+        for device_id, bytes_counted in counted.items():
+            available = float(free.get(device_id, 0.0)) or float(totals.get(device_id, 0.0))
+            needed = float(bytes_counted) + float(margins.get(device_id, 0))
+            if available > 0.0 and needed > available and (
+                worst is None or needed - available > worst[1] - worst[2]
+            ):
+                worst = (device_id, needed, available)
+        if worst is None:
+            return None
+        _device, needed, available = worst
+        giga = 1024.0**3
+        note = (
+            " NOTE: a sector that is solved again from a new basis (a growth of the spectral bracket) would need "
+            f"{needed / giga:.1f} GiB on the fullest GPU, which has {available / giga:.1f} GiB free: such a step "
+            "would run out of memory.  The run goes on -- a growth happens only where the first solve misses "
+            "states -- and it stops with these numbers where one comes; "
+            "PARSEC_CUPY_SECTOR_STATE_STORAGE=host keeps the states of the other sectors off the device"
+        )
+        import sys
+
+        print(note, file=sys.stderr, flush=True)
+        return note
+
+    def _states_fit_note(self, totals, free) -> str | None:
+        """The line a run prints where the states it keeps resident do not fit a device, before its first step.
+
+        For a basis that lies on one device as one array the count of :meth:`_resident_fit_bytes` is a lower
+        limit of what that device must hold -- the operators, the filter buffers, the Gram matrices and the small
+        solve are not in it -- so a device whose free memory it already exceeds will end in an out-of-memory
+        inside its first solve, after the minutes that the set-up of a large cell takes.  The numbers are said
+        here instead of being left to that failure.
+
+        **It is a note and not a refusal**, deliberately, and that is a change of mind of 2026-12-07 with its
+        reason: the counts of this rule are the quantity that decides where the states live, not a prediction of
+        a peak, and the decision tests of ``test_multi_gpu`` hold several configurations whose count is far above
+        the card (a sector of a cluster counted at 114 GiB of a 79.2 GiB card with the sharing forced off).  A
+        device with a basis that several devices or MPI ranks share is left out of the note altogether, since
+        there the count is the sharing rule's own, whose workspace is as wide as its budget allows and not what a
+        step takes (5,832 atoms counted 101.9 GB a rank and sampled 35.3 GiB, and that run completes).  The one
+        refusal of this patch is the one that reads the card itself:
+        :meth:`_refuse_growth_that_cannot_fit`.
+        """
+
+        counted = self._resident_fit_bytes(vectors_only=True)
+        if not counted:
+            return None
+        estimated = getattr(self, "_state_estimated_bytes", None) or {}
+        giga = 1024.0**3
+        worst = None
+        for device_id, bytes_counted in sorted(counted.items()):
+            available = float(free.get(device_id, 0.0)) or float(totals.get(device_id, 0.0))
+            if available <= 0.0 or float(bytes_counted) <= available or estimated.get(device_id, 0):
+                continue
+            if worst is None or float(bytes_counted) - available > worst[1] - worst[2]:
+                worst = (device_id, float(bytes_counted), available)
+        if worst is None:
+            return None
+        device_id, bytes_counted, available = worst
+        note = (
+            f" NOTE: the vectors of the symmetry sectors placed on cuda:{device_id} need at least "
+            f"{bytes_counted / giga:.1f} GiB, which has {available / giga:.1f} GiB free: no route of the state "
+            "storage can hold them, and the count leaves out the operators, the filter buffers and the small "
+            "solve of a Ritz step.  Such a run ends in an out-of-memory in its first solve; more GPUs, fewer "
+            "states or a coarser grid are what it needs"
+        )
+        import sys
+
+        print(note, file=sys.stderr, flush=True)
+        return note
+
+    def _offer_basis_allocation(self, representation: int, solver) -> int:
+        """Offer the allocation of the basis of ``representation`` for the one that replaces it; its bytes.
+
+        ``0`` where there is nothing to offer: a sector whose basis the MPI ranks of a group do not share, a
+        solver that holds no state, a basis that waits on the host, or
+        ``PARSEC_CUPY_SECTOR_BASIS_REUSE=off``.  With ``solver`` ``None`` the offer of this sector is
+        withdrawn, which the solve does when it returns, so that nothing keeps such an allocation alive longer
+        than the step that was to take it
+        (:meth:`mpi_shared_basis.MPIShardGroup.offer_basis_allocation`).
+
+        **And nothing is offered where the aliases of the previous global result are kept**
+        (``PARSEC_CUPY_SECTOR_SNAPSHOT_RELEASE=off``): there the state of the sector is still reachable through
+        that snapshot when the new basis is written, and although nothing in the tree reads it, a basis must not
+        be laid into memory that another object still names.  The two switches are therefore independent.
+        """
+
+        if sector_snapshot_release_setting() == "off":
+            return 0
+        operators = getattr(self, "_operators", None) or ()
+        if not 0 <= int(representation) < len(operators):
+            return 0
+        group = getattr(operators[int(representation)], "_mpi_shared_group", None)
+        offer = getattr(group, "offer_basis_allocation", None)
+        if offer is None:
+            return 0
+        block = None
+        if solver is not None:
+            vectors = getattr(getattr(solver, "device_state", None), "subspace", None)
+            block = getattr(getattr(vectors, "vectors", None), "local", None)
+        return int(offer(block)) * np.dtype(np.float64).itemsize
+
+    def _mark_growth_reserve(self, representation: int) -> None:
+        """Tell the group of ``representation`` whether a reserve for its growth is worth the room.
+
+        Only a sector whose margin was cut for memory (:meth:`_fit_sector_margins`) grows by the bounded step of
+        :func:`regrown_count`, which a reserve can serve
+        (:func:`mpi_shared_basis.growth_reserve_columns`); one that keeps its full margin grows by half, which no
+        reserve carries.  So a run whose margins are not cut allocates exactly what it allocates today, and the
+        room is taken only where it can be used.  Set before every solve, since the margins are decided before
+        the first one and a sector can be cut in a later geometry.
+        """
+
+        operators = getattr(self, "_operators", None) or ()
+        if not 0 <= int(representation) < len(operators):
+            return
+        group = getattr(operators[int(representation)], "_mpi_shared_group", None)
+        if group is None:
+            return
+        cut = getattr(self, "_margin_cut", None) or {}
+        group.growth_reserve_wanted = bool(int(representation) in cut)
+        group.sector = int(representation)
+        # The step one growth adds, as the margin fitting of this run knew it (_remember_margin_fraction);
+        # the input's default where no fitting ran.
+        increment = int(getattr(self, "_growth_increment", 0) or 0)
+        if increment > 0:
+            group.growth_increment = increment
+
+    def _sector_reuse_count(self, representation: int) -> int:
+        """How often the group of ``representation`` has laid a basis into the allocation of the one it replaced."""
+
+        operators = getattr(self, "_operators", None) or ()
+        if not 0 <= int(representation) < len(operators):
+            return 0
+        group = getattr(operators[int(representation)], "_mpi_shared_group", None)
+        return int(getattr(group, "reused_allocations", 0) or 0)
+
+    def _note_growth_in_place(self, representation: int, count: int) -> None:
+        """Say once that a basis was laid into the allocation of the one it replaced.
+
+        The reserve of :func:`mpi_shared_basis.growth_reserve_columns` and the offer of
+        :meth:`_offer_basis_allocation` are what let a growth of the spectral bracket proceed on a device that
+        holds the bases of its rank's sectors: one line of output says so, with the states and the room, as the
+        other decisions of the memory rules do.  Once per process, since the following growths take the same
+        route.
+        """
+
+        if getattr(self, "_growth_in_place_said", False):
+            return
+        self._growth_in_place_said = True
+        operators = getattr(self, "_operators", None) or ()
+        group = getattr(operators[int(representation)], "_mpi_shared_group", None) if (
+            0 <= int(representation) < len(operators)) else None
+        import sys
+
+        print(
+            f" NOTE: sector {representation} was solved again with {count} states in the allocation of the basis "
+            f"it replaces ({int(getattr(group, 'reserved_columns', 0) or 0)} columns of that allocation are the "
+            "room one growth of the spectral bracket needs), so no second block of its size was asked of the "
+            "device (PARSEC_CUPY_SECTOR_BASIS_REUSE, PARSEC_CUPY_SECTOR_GROWTH_RESERVE)",
+            file=sys.stderr, flush=True,
+        )
+
+    def _refuse_growth_that_cannot_fit(self, representation: int, count: int, offered: int = 0) -> None:
+        """Stop a growth whose new basis cannot be allocated, with the numbers, instead of an out-of-memory.
+
+        Called where a sector is solved again from a new basis, after its own state was dropped or staged to the
+        host and the pools of its devices were emptied: whatever the device has free then, plus what its pool
+        still holds -- or the allocation of the basis that is replaced where that was offered for it
+        (``offered``, :meth:`_offer_basis_allocation`) -- is all that ``random_basis`` can get.  A block that does not fit in that is refused here, so
+        that the run ends with one sentence on the rank that cannot do it rather than with an out-of-memory
+        inside ``allocate_columns`` and an ``MPI_Abort`` that leaves the other ranks waiting (M2 of the
+        backlog).  Nothing is refused that could have worked: the comparison is with the free memory of the card
+        plus the cached bytes of the pool, which is more than one allocation can ever draw on.
+        ``PARSEC_CUPY_SECTOR_MEMORY_REFUSAL=off`` keeps the out-of-memory.
+        """
+
+        if sector_memory_refusal_setting() == "off":
+            return
+        needed = self._sector_block_bytes(representation, count)
+        if needed <= 0:
+            return
+        cp, _ = require_cupy()
+        device_id = self._sector_device_ids[representation]
+        try:
+            with cp.cuda.Device(device_id):
+                available, _total = cp.cuda.runtime.memGetInfo()
+                pool = cp.get_default_memory_pool()
+                cached, used = int(pool.free_bytes()), int(pool.used_bytes())
+        except Exception:  # noqa: BLE001 - a check that cannot read the device refuses nothing
+            return
+        if needed <= max(int(offered), int(available) + cached):
+            return
+        giga = 1024.0**3
+        raise MemoryError(
+            f"sector {representation} is solved again from a new basis of {count} states (a growth of the "
+            f"spectral bracket) and this rank's share of it needs {needed / giga:.1f} GiB on cuda:{device_id}, "
+            f"which has {available / giga:.1f} GiB free beside {cached / giga:.1f} GiB cached in a pool holding "
+            f"{used / giga:.1f} GiB, and the allocation of the basis it replaces offers "
+            f"{int(offered) / giga:.1f} GiB: the run stops here instead of in an out-of-memory.  "
+            "PARSEC_CUPY_SECTOR_STATE_STORAGE=host keeps the states of the other sectors of this device off it; "
+            "more GPUs give every sector a smaller share; PARSEC_CUPY_SECTOR_MEMORY_REFUSAL=off keeps the "
+            "out-of-memory"
+        )
+
+    def _sector_block_bytes(self, representation: int, count: int) -> int:
+        """Bytes of this rank's share of the basis of ``representation`` at ``count`` columns.
+
+        The share of :meth:`_state_fit_bytes`: the columns of a basis that the ranks of a group or the devices of
+        this process divide (a CHEBFF first solve, :func:`_first_solve_divides_bases`), all of them where the
+        basis lies whole on its device.  ``0`` where the sector has no solver.
+        """
+
+        if not 0 <= int(representation) < len(self._solvers) or self._solvers[int(representation)] is None:
+            return 0
+        representation = int(representation)
+        rows = _solved_rows_of(self, representation)
+        item = np.dtype(np.float64).itemsize
+        group = getattr(self._operators[representation], "_mpi_shared_group", None)
+        if group is not None and _first_solve_divides_bases(self, representation):
+            size = max(1, int(getattr(group, "size", 1)))
+            return int(rows) * (-(-int(count) // size)) * item
+        return int(rows) * int(count) * item
+
+    def _report_device_occupancy(self, label: str, device_id: int, limit: int = 3) -> None:
+        """``PARSEC_CUPY_SECTOR_BASIS_DIAGNOSTIC=census``: the card's free bytes beside the pool's, at ``label``.
+
+        The open half of M2: at the growth of the 64,000-atom cell ``memGetInfo`` reports 3.98 GB free of 85.09
+        while every CuPy object the collector can see accounts for about 44.7 GB, so some 36 GB is committed by
+        something no array and no pool statistic owns.  Printed at a few named points of one run -- at the
+        allocator decision, after the first solves, and at a growth -- it says *when* the card fills: memory that
+        goes between the decision and the first solve and never comes back belongs to that solve's graphs or to a
+        library's workspace, not to a reference that could be dropped.  At most ``limit`` lines per label.
+        """
+
+        if os.environ.get("PARSEC_CUPY_SECTOR_BASIS_DIAGNOSTIC", "off").strip().lower() != "census":
+            return
+        import sys
+
+        seen = getattr(self, "_occupancy_reported", None)
+        if seen is None:
+            seen = self._occupancy_reported = {}
+        if seen.get(label, 0) >= limit:
+            return
+        seen[label] = seen.get(label, 0) + 1
+        cp, _ = require_cupy()
+        try:
+            with cp.cuda.Device(device_id):
+                free, total = cp.cuda.runtime.memGetInfo()
+                pool = cp.get_default_memory_pool()
+                used, held = pool.used_bytes(), pool.total_bytes()
+        except Exception:  # noqa: BLE001 - a diagnostic never stops a run
+            return
+        rank = getattr(getattr(self, "mpi_context", None), "rank", 0)
+        print(
+            f"OCCUPANCY {label} rank={rank} device={device_id}: free {free} of {total} B, "
+            f"pool used {used} held {held} B, so committed outside the pool {total - free - held} B",
+            file=sys.stderr, flush=True,
+        )
+
+    def _replaced_block_marks(self, solver) -> tuple[tuple[int, int], ...]:
+        """Address and bytes of each block of the basis ``solver`` holds, as integers (``()`` where it holds none).
+
+        Read before a growth stages or a reset drops the solver's reference, and kept as numbers so that nothing
+        of the old basis is held alive by the diagnostic itself.  ``_report_replaced_basis`` then says whether an
+        array of the device still carries one of these addresses, which is the question of M2: is the block of
+        the previous solve alive when the new one is asked for, and if so, what refers to it.  Only read where
+        the diagnostic is on.
+        """
+
+        if os.environ.get("PARSEC_CUPY_SECTOR_BASIS_DIAGNOSTIC", "off").strip().lower() not in {"on", "census"}:
+            return ()
+        vectors = getattr(getattr(solver, "device_state", None), "subspace", None)
+        vectors = getattr(vectors, "vectors", None)
+        if vectors is None:
+            return ()
+        blocks = getattr(vectors, "blocks", None)
+        if blocks is None:
+            local = getattr(vectors, "local", None)
+            blocks = [local if local is not None else vectors]
+        marks = []
+        for block in blocks:
+            try:
+                marks.append((int(block.data.ptr), int(block.nbytes)))
+            except Exception:  # noqa: BLE001 - a diagnostic never stops a run
+                continue
+        return tuple(marks)
+
+    def _report_replaced_basis(self, representation: int, vectors, marks=()) -> None:
+        """``PARSEC_CUPY_SECTOR_BASIS_DIAGNOSTIC=on``: what still holds the basis of a sector that is solved again.
+
+        For M2 of the paper's backlog.  The alias of the previous global result is released beside this call and
+        is a holder on the root alone (the ranks that run out of memory are workers, whose ``_state`` is None),
+        so one run has to say who else holds the block.  Printed to stderr, once per sector and step, after the
+        state of the sector was dropped and the pools emptied: the bytes the pool still counts as used before and
+        after that release (cached blocks come back, live ones do not), the size of the block, and the referrers
+        of the object the state held and of its device array.  ``off``, the default, costs one environment read.
+        """
+
+        setting = os.environ.get("PARSEC_CUPY_SECTOR_BASIS_DIAGNOSTIC", "off").strip().lower()
+        if setting not in {"on", "census"}:
+            return
+        import gc
+        import sys
+
+        cp, _ = require_cupy()
+        pool = cp.get_default_memory_pool()
+        before = pool.used_bytes()
+        held = pool.total_bytes()
+        pool.free_all_blocks()
+        after = pool.used_bytes()
+        # What the pool counts is not what the card holds: the CUDA context, the workspaces of the libraries and
+        # every array allocated outside the pool (this route may take the direct allocator) are invisible to it.
+        # The driver's own free/total settles the real occupancy, which a killed run leaves nowhere else
+        # (no timing.json, backlog L6), and the rule's own count says whether the growth margin could have seen it.
+        try:
+            free, total = cp.cuda.runtime.memGetInfo()
+        except Exception:  # noqa: BLE001 - a diagnostic never stops a run
+            free = total = -1
+        counted = (getattr(self, "state_fit_bytes", None) or {}).get(
+            self._sector_device_ids[representation], -1
+        )
+        margin = self._growth_margin_bytes().get(self._sector_device_ids[representation], -1)
+
+        def holders(item):
+            if item is None:
+                return "none"
+            found = []
+            for referrer in gc.get_referrers(item):
+                name = type(referrer).__name__
+                if isinstance(referrer, dict):
+                    keys = [key for key, value in referrer.items() if value is item]
+                    name += "{" + ",".join(str(key) for key in keys[:4]) + "}"
+                found.append(name)
+            return f"{type(item).__name__} x{len(found)}: " + ", ".join(sorted(found)[:8])
+
+        local = getattr(vectors, "local", None)
+        size = getattr(local if local is not None else vectors, "nbytes", None)
+        print(
+            f"BASIS DIAGNOSTIC sector={representation} rank={getattr(getattr(self, 'mpi_context', None), 'rank', 0)}: "
+            f"pool used {before} -> {after} B after free_all_blocks (pool holds {held} B), block {size} B; "
+            f"device free {free} of {total} B, so outside the pool {total - free - after if total >= 0 else -1} B; "
+            f"the rule counted {counted} B with a growth margin of {margin} B; "
+            f"state held {holders(vectors)}; its array {holders(local)}; "
+            f"the blocks it had: {', '.join(f'{address}+{size}B' for address, size in marks) or 'none'}",
+            file=sys.stderr, flush=True,
+        )
+        if setting == "census":
+            self._report_device_array_census(representation, marks)
+
+    def _report_device_array_census(self, representation: int, marks=(), label: str = "at a growth") -> None:
+        """``PARSEC_CUPY_SECTOR_BASIS_DIAGNOSTIC=census``: every live device array at a growth, and who holds it.
+
+        The line above says that the bytes are live and that half of what the card holds lies outside the pool
+        (M2 of the backlog); this says *which arrays* those are.  Once per process, at the first growth it sees:
+        every ``cupy.ndarray`` the collector tracks on this sector's device, the largest first, with its bytes,
+        its shape, whether its memory came from the pool or straight from the driver, and the path of whatever
+        refers to it -- ``Owner.attribute`` where an owning object can be found, else the container's type.  The
+        referrer walk is a full pass over the heap per array, so it runs for the twelve largest and once only.
+        """
+
+        done = getattr(self, "_device_array_census_done", None)
+        if done is None:
+            done = self._device_array_census_done = set()
+        if label in done:
+            return
+        done.add(label)
+        import gc
+        import sys
+
+        cp, _ = require_cupy()
+        device_id = self._sector_device_ids[representation]
+        rank = getattr(getattr(self, "mpi_context", None), "rank", 0)
+
+        def owner_of(container) -> str:
+            for owner in gc.get_referrers(container):
+                if isinstance(owner, (dict, list, tuple, set)) or type(owner).__name__ == "frame":
+                    continue
+                return type(owner).__name__
+            return ""
+
+        mine: set[int] = set()
+
+        def path_of(item, depth: int = 0) -> str:
+            found = []
+            for referrer in gc.get_referrers(item):
+                kind = type(referrer).__name__
+                if kind == "frame" or id(referrer) in mine:
+                    continue
+                if isinstance(referrer, dict):
+                    keys = [str(key) for key, value in referrer.items() if value is item]
+                    owner = owner_of(referrer)
+                    name = (owner or "dict") + "." + (",".join(keys[:2]) or "?")
+                    behind = referrer if owner == "" else next(
+                        (holder for holder in gc.get_referrers(referrer)
+                         if type(holder).__name__ == owner), None)
+                elif isinstance(referrer, (list, tuple, set)):
+                    owner = owner_of(referrer)
+                    name = (owner or kind) + "[]"
+                    behind = next(
+                        (holder for holder in gc.get_referrers(referrer)
+                         if type(holder).__name__ == owner), None) if owner else None
+                elif kind in {"generator", "async_generator", "coroutine"}:
+                    # A suspended generator keeps its locals, and with them whatever device memory they name:
+                    # its code and the line it waits on say which one it is.
+                    code = getattr(referrer, "gi_code", None) or getattr(referrer, "cr_code", None)
+                    frame = getattr(referrer, "gi_frame", None) or getattr(referrer, "cr_frame", None)
+                    where = getattr(code, "co_qualname", None) or getattr(code, "co_name", "?")
+                    source = (getattr(code, "co_filename", "?") or "?").replace("\\", "/").split("/")[-1]
+                    line = getattr(frame, "f_lineno", getattr(code, "co_firstlineno", -1))
+                    name = f"{kind} {where} ({source}:{line})"
+                    behind = None
+                else:
+                    # since 3.11 an instance's managed dict is not tracked on its own: the referrer of an
+                    # attribute is the owner itself, so the name has to be read back from its attributes
+                    attributes = getattr(referrer, "__dict__", None) or {}
+                    names = [str(key) for key, value in attributes.items() if value is item]
+                    name = kind + ("." + ",".join(names[:2]) if names else "")
+                    behind = referrer
+                # one hop further for the big blocks: the object that holds the holder is the one to drop
+                if depth > 0 and behind is not None and id(behind) not in mine:
+                    name += " <- " + path_of(behind, depth - 1)
+                found.append(name)
+            return ", ".join(sorted(set(found))[:4]) or "nothing the collector tracks"
+
+        arrays = []
+        pooled_bytes = raw_bytes = 0
+        for item in gc.get_objects():
+            if type(item) is not cp.ndarray:
+                continue
+            try:
+                if item.device.id != device_id or item.size == 0:
+                    continue
+                memory = type(item.data.mem).__name__
+                nbytes = int(item.nbytes)
+            except Exception:  # noqa: BLE001 - a diagnostic never stops a run
+                continue
+            if memory == "PooledMemory":
+                pooled_bytes += nbytes
+            else:
+                raw_bytes += nbytes
+            entry = (nbytes, tuple(item.shape), memory, item)
+            mine.add(id(entry))
+            arrays.append(entry)
+        arrays.sort(key=lambda entry: -entry[0])
+        # the census' own containers are referrers of every array it found: they are not the holders we want
+        mine.add(id(arrays))
+        # Two aliases over one allocation are two arrays and one block: the distinct addresses are the bytes.
+        distinct: dict[int, int] = {}
+        for nbytes, _shape, _memory, item in arrays:
+            try:
+                distinct[int(item.data.ptr)] = max(distinct.get(int(item.data.ptr), 0), nbytes)
+            except Exception:  # noqa: BLE001 - a diagnostic never stops a run
+                continue
+        # What the card holds that no array of this census owns: memory of a CuPy ``Memory``/``MemoryPointer``
+        # that is not an ndarray, of a captured graph, or taken while the process-wide direct allocator was in
+        # force (which the pool never counts).  The holders of the big ones are what M2 needs next.
+        memories = []
+        for item in gc.get_objects():
+            kind = type(item).__name__
+            if kind not in {"Memory", "PooledMemory", "MemoryPointer", "UnownedMemory", "ManagedMemory"}:
+                continue
+            try:
+                size = int(getattr(item, "size", 0) or getattr(getattr(item, "mem", None), "size", 0) or 0)
+                where = int(getattr(item, "device_id", -1) if hasattr(item, "device_id") else -1)
+            except Exception:  # noqa: BLE001 - a diagnostic never stops a run
+                continue
+            if size >= 1024**3 and where in (device_id, -1):
+                entry = (size, kind, item)
+                mine.add(id(entry))
+                memories.append(entry)
+        memories.sort(key=lambda entry: -entry[0])
+        mine.add(id(memories))
+        try:
+            allocator = type(cp.cuda.get_allocator()).__name__
+        except Exception:  # noqa: BLE001 - a diagnostic never stops a run
+            allocator = "?"
+        # In a plain loop, not a generator expression: a suspended genexpr is itself a referrer of the object it
+        # is describing, and the first version of this census reported its own generator as the holder.
+        described = []
+        for size, kind, item in memories[:6]:
+            try:
+                address = int(getattr(item, "ptr", -1))
+            except Exception:  # noqa: BLE001 - a diagnostic never stops a run
+                address = -1
+            described.append(f"{size} B {kind} at {address} held by {path_of(item)}")
+        lines = [
+            f"ARRAY CENSUS {label} sector={representation} rank={rank} device={device_id}: "
+            f"{len(arrays)} arrays, {pooled_bytes} B from the pool and {raw_bytes} B straight from the driver; "
+            f"{len(distinct)} distinct addresses hold {sum(distinct.values())} B; "
+            f"the allocator in force is {allocator}, the policy line says "
+            f"{getattr(self, 'memory_allocator_policy', '?').split(';')[0]!r}; "
+            f"big memory objects that are not arrays: "
+            + (", ".join(described) or "none of a gibibyte or more")
+        ]
+        for nbytes, shape, memory, item in arrays[:12]:
+            try:
+                address = int(item.data.ptr)
+            except Exception:  # noqa: BLE001 - a diagnostic never stops a run
+                address = -1
+            inside = [
+                start for start, size in marks
+                if address >= 0 and start <= address < start + max(size, 1)
+            ]
+            was = " THE REPLACED BASIS" if inside else ""
+            # the blocks of a basis are what M2 is about: for those the walk goes one hop further, to the
+            # object that holds their holder, which is the reference a fix would have to drop
+            depth = 1 if nbytes >= 1024**3 else 0
+            lines.append(
+                f"  ARRAY {nbytes} B {shape} {memory} at {address}{was}: held by {path_of(item, depth)}"
+            )
+        print("\n".join(lines), file=sys.stderr, flush=True)
+
+    def _release_sector_snapshot(self, representation: int) -> None:
+        """Drop the alias of one sector's device state in the previous global state (see
+        :func:`sector_snapshot_release_setting`); nothing where no state or no alias is held."""
+
+        state = getattr(self, "_state", None)
+        snapshots = getattr(state, "sector_states", None)
+        if not snapshots or not 0 <= int(representation) < len(snapshots):
+            return
+        if snapshots[int(representation)] is None:
+            return
+        kept = list(snapshots)
+        kept[int(representation)] = None
+        object.__setattr__(state, "sector_states", tuple(kept))
 
     def _sector_vector_bytes(self) -> int:
         """Bytes of the vectors of the sectors solved here, at their counts.
@@ -4365,14 +5217,14 @@ class CuPySymmetrySCFEigensolver:
             self.mpi_context.update_potential(self, full_potential)
 
         previous = state is not None
-        if previous and len(self.device_ids) > 1:
-            # Two A40s otherwise exhaust VRAM on the 1625-atom example.
-            # Keep the established single-device allocation/reuse pattern:
-            # early release did not demonstrate a one-GPU speed benefit.
+        if previous and (len(self.device_ids) > 1 or sector_snapshot_release_setting() != "off"):
+            # Two A40s otherwise exhaust VRAM on the 1625-atom example.  Since 2026-12-07 a process with one
+            # device per rank releases them too (PARSEC_CUPY_SECTOR_SNAPSHOT_RELEASE): the aliases are read
+            # nowhere and a sector that keeps its state owns it through its own solver, so this only decides
+            # whether a replaced basis is free when the next one is allocated.
             state.release_sector_snapshots()
         if (
             not previous
-            and self.mpi_context is None
             and getattr(self, "atomic_start_source", None) is not None
             and (
                 getattr(settings, "initial_method", None) == "chebff"
@@ -4382,10 +5234,18 @@ class CuPySymmetrySCFEigensolver:
             # PARSEC_ATOMIC_START=auto: the starts of all the sectors formed first, their levels checked together
             # for an open shell (Eigensolvers/atomic_start.py); only before CHEBFF first solves, which read them, and
             # the CHEBDAV first solves that take CHEBFF from the start where it fills them
-            # (PARSEC_DEFAULT_FIRST_SOLVE=auto, CuPyEigvalSolver.solve)
+            # (PARSEC_DEFAULT_FIRST_SOLVE=auto, CuPyEigvalSolver.solve).  Where the ranks of the MPI runner divide
+            # the sectors, the levels of all of them travel once so that every rank reaches the same decision
+            # (PARSEC_ATOMIC_START_MPI_SECTORS=auto; its off keeps the random start of those sectors, as before).
             from .atomic_start import gate_sector_starts
 
-            gate_sector_starts(self, counts)
+            gate_comm = self._sector_gate_comm()
+            if self.mpi_context is None:
+                gate_sector_starts(self, counts)
+            elif gate_comm is not None:
+                # (as a command of the context, so that every rank reaches the gate's one collective: the workers
+                # are waiting for a command, not inside this method)
+                self.mpi_context.execute(self, "atomic_gate", dict(counts=list(counts)))
         results, restarted, reasons = self._solve_sectors(
             settings, counts, previous
         )

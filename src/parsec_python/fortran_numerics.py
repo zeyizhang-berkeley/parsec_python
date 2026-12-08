@@ -73,6 +73,9 @@ FORTRAN_NUMERICS_VALUES = {
     # umbrella keeps PARSEC's rule where another default changes; SCF/filter_degree.py, filter_degree_stall_setting,
     # which reads it through switch_value)
     "PARSEC_FILTER_DEGREE_STALL": "off",
+    # the fixed later-SCF degree of Chebyshev_Degree (PARSEC 1.5 has no rule that sets it from the spectrum;
+    # Eigensolvers/filter_plan.py, filter_degree_auto_setting, which reads it through switch_value)
+    "PARSEC_FILTER_DEGREE_AUTO": "off",
     # the residual below which a loop lowers that degree: 100 x the criterion (also the default), as PARSEC 1.4_DEV,
     # whose outputs are the Fortran references of the examples (PARSEC 1.5's own 2 x is the value fortran;
     # SCF/filter_degree.py, approach_criterion_setting, which reads it through switch_value)

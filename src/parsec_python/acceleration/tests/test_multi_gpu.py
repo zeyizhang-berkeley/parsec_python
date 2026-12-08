@@ -1073,8 +1073,11 @@ class SectorStateStorageTests(unittest.TestCase):
             # The rule as it was written: the vectors of whole sectors on their owners against a share
             # of the device, for the storage and for the allocator alike.
             crowded = any(size >= fraction * self.TOTAL for size in sizes)
+            # ``scoped`` (2026-12-07) is the direct allocator of the sector solves alone and is opt-in: the
+            # automatic route keeps the process-wide form, which is what makes a hybrid of the largest size fit.
             return (storage == "host" or (storage == "auto" and crowded),
-                    allocator == "direct" or (allocator == "auto" and crowded))
+                    allocator in {"direct", "scoped"} or (allocator == "auto" and crowded),
+                    allocator == "scoped")
 
         layouts = (
             (self.K11, self.ONE_PER_DEVICE, None), (self.K10, self.ONE_PER_DEVICE, None),
@@ -1084,18 +1087,24 @@ class SectorStateStorageTests(unittest.TestCase):
             owners = [group[0] for index, group in enumerate(groups) if owned is None or index in owned]
             for fraction in ("0.5", "0.3", "0.9", "1.0"):
                 for storage in ("auto", "device", "host"):
-                    for allocator in ("auto", "pool", "direct"):
+                    for allocator in ("auto", "pool", "direct", "scoped"):
                         with self.subTest(sector=sector, groups=groups, fraction=fraction, storage=storage,
                                           allocator=allocator):
                             solver, events = self.decide(
                                 sector, groups, owned, PARSEC_CUPY_DIRECT_ALLOCATOR_FRACTION=fraction,
                                 PARSEC_CUPY_SECTOR_STATE_STORAGE=storage, PARSEC_CUPY_LARGE_PROBLEM_ALLOCATOR=allocator)
                             sizes = [self.vectors(sector, owners.count(device)) for device in solver.device_ids]
-                            spilled, direct = former(sizes, float(fraction), storage, allocator)
+                            spilled, direct, scoped = former(sizes, float(fraction), storage, allocator)
                             self.assertEqual((solver._host_spill_sector_states, bool(events)), (spilled, direct))
                             self.assertEqual(solver.sector_state_storage, self.SPILLED if spilled else self.KEPT)
+                            self.assertEqual(bool(solver._scoped_allocator), scoped)
+                            # Only the named scoped run keeps the allocator of the process; the automatic route
+                            # takes it away as it always did, and gives it back after the SCF.
+                            self.assertEqual(solver._previous_memory_allocator is None, scoped or not direct)
                             self.assertEqual(solver.memory_allocator_policy, (
-                                "direct CUDA allocation for memory-bound sectors; estimated persistent sector orbitals "
+                                ("direct CUDA allocation inside the sector solves, the pool of the process outside "
+                                 "them; estimated persistent sector orbitals " if scoped else
+                                 "direct CUDA allocation for memory-bound sectors; estimated persistent sector orbitals ")
                                 if direct else "cupy default pool; estimated persistent sector orbitals ") + ",".join(
                                     f"cuda:{device}={size}B" for device, size in zip(solver.device_ids, sizes)))
                             self.assertIsNone(solver.state_fit_bytes)
@@ -1118,7 +1127,7 @@ class SectorStateStorageTests(unittest.TestCase):
         for environment, words in (
                 (dict(PARSEC_CUPY_SECTOR_STATE_STORAGE="fit"), "PARSEC_CUPY_SECTOR_STATE_STORAGE must be auto, device, or host"),
                 (dict(PARSEC_CUPY_LARGE_PROBLEM_ALLOCATOR="fit"),
-                 "PARSEC_CUPY_LARGE_PROBLEM_ALLOCATOR must be auto, pool, or direct"),
+                 "PARSEC_CUPY_LARGE_PROBLEM_ALLOCATOR must be auto, pool, direct, or scoped"),
                 (dict(PARSEC_CUPY_DIRECT_ALLOCATOR_FRACTION="0"), r"PARSEC_CUPY_DIRECT_ALLOCATOR_FRACTION must be in \(0, 1\]"),
                 (dict(PARSEC_CUPY_DIRECT_ALLOCATOR_FRACTION="1.5"), r"PARSEC_CUPY_DIRECT_ALLOCATOR_FRACTION must be in \(0, 1\]"),
                 (dict(PARSEC_CUPY_DIRECT_ALLOCATOR_FRACTION=""), "could not convert string to float"),

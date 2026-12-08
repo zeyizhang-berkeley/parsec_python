@@ -49,7 +49,7 @@ from parsec_python.Eigensolvers.filter_plan import (
     later_filter_blocks,
 )
 from parsec_python.Eigensolvers.spectral_bounds import bound_request, lanczos_bound_from_ritz, lanczos_bound_steps
-from parsec_python.Eigensolvers.subspace import SubspaceSettings, _adapt_polynomial_degree, subspace_filter_bounds
+from parsec_python.Eigensolvers.subspace import SubspaceSettings, subspace_filter_bounds, subspace_filter_degree
 
 from ..backends.cupy import require_cupy
 from ..backends.device_checks import all_finite
@@ -1046,7 +1046,8 @@ def _subspace_step(
         state.first_filter,
         _Bounds(upper_bound, smallest, middle),
     )
-    degree = _adapt_polynomial_degree(settings.polynomial_degree, lower_bound, upper_bound)
+    degree = subspace_filter_degree(settings, settings.polynomial_degree, lower_bound, upper_bound,
+                                    first_pass=state.first_filter)
     # PARSEC's split, or the degrees of the Ritz values (PARSEC_FILTER_DEGREE_PLAN=rate).
     blocks = later_filter_blocks(
         settings, state.eigenvalues, lower_bound, upper_bound, degree, working, first_pass=state.first_filter,

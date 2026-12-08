@@ -79,10 +79,31 @@ class SwitchTests(unittest.TestCase):
                 ar.periodic_defect_centre_setting()
 
     def test_small_queries_on_the_calling_thread(self) -> None:
+        """Small queries stay on the calling thread; a large one takes the workers of the switch.
+
+        Until 2026-12-07 a large query took ``_QUERY_WORKERS`` (-1), which is scipy's "every CPU of the machine"
+        -- 128 on a Perlmutter GPU node, where a rank of the default launch may run on 32 of them and four ranks
+        share the node. ``PARSEC_SYMMETRY_QUERY_WORKERS=auto`` (the new default) takes the CPUs of the affinity
+        mask of the process instead, and ``all`` restores the -1 of before; the answers of the queries do not
+        depend on the count.
+        """
+
         self.assertEqual(ar._PARALLEL_QUERY_POINTS, 16384)
-        self.assertEqual(ar._query_workers(1), 1)
-        self.assertEqual(ar._query_workers(ar._PARALLEL_QUERY_POINTS - 1), 1)
-        self.assertEqual(ar._query_workers(ar._PARALLEL_QUERY_POINTS), ar._QUERY_WORKERS)
+        environment = {name: value for name, value in os.environ.items()
+                       if name != ar._QUERY_WORKERS_SWITCH}
+        with mock.patch.dict(os.environ, environment, clear=True):
+            self.assertEqual(ar._query_workers(1), 1)
+            self.assertEqual(ar._query_workers(ar._PARALLEL_QUERY_POINTS - 1), 1)
+            self.assertEqual(ar._query_workers(ar._PARALLEL_QUERY_POINTS), ar._allowed_cpus())
+            self.assertGreaterEqual(ar._allowed_cpus(), 1)
+        with mock.patch.dict(os.environ, {ar._QUERY_WORKERS_SWITCH: "all"}):
+            self.assertEqual(ar._query_workers(ar._PARALLEL_QUERY_POINTS), ar._QUERY_WORKERS)
+            self.assertEqual(ar._query_workers(1), 1)
+        with mock.patch.dict(os.environ, {ar._QUERY_WORKERS_SWITCH: "4"}):
+            self.assertEqual(ar._query_workers(ar._PARALLEL_QUERY_POINTS), 4)
+        for value in ("0", "-2", "many"):
+            with mock.patch.dict(os.environ, {ar._QUERY_WORKERS_SWITCH: value}), self.assertRaises(ValueError):
+                ar.symmetry_query_workers()
 
 
 class VacancyTests(unittest.TestCase):

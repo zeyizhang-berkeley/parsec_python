@@ -61,6 +61,27 @@ before ``MPI_Init``) and through the host otherwise
 (``PARSEC_MPI_EXCHANGE_TRANSPORT``: ``auto``, ``cuda`` or ``host``), in
 chunks of ``PARSEC_MPI_EXCHANGE_CHUNK_BYTES`` (256 MiB).
 
+The weighted sectors of a point group (``PARSEC_ORBITAL_GROUP_HYBRID_MPI``,
+since 2026-12-07) are the sectors of a subgroup ``H`` of the structure's
+point group ``G`` with weights: the exchange of their states reads the coset
+images of the states that stand for several partners
+(:class:`~..Hamiltonian.exchange_device.WeightedExchange`).  Every rank makes
+the same channel from its own reduction (the weights and the coset
+representatives are a pure function of it, ``Symmetry/exchange_partners.py``),
+so the plan is the same on every rank, as it is for abelian sectors.  An
+image block of that plan contributes to the ``W`` of its partners and takes
+none of its own, and it reads the columns of its sector -- this rank's own, or
+the replica it receives, which the images are pointed at as it lands
+(:meth:`~..Hamiltonian.exchange_device.ChannelOrbitals.refresh_images`), so a
+weighted channel sends no more messages than the abelian one.  The indices of
+the image blocks lie past the sectors, and what is held per sector (the
+owner, the parts of ``W``, the arrival of a replica) is reached for them
+through :meth:`~..Hamiltonian.exchange_device.ChannelOrbitals.source_positions`.
+A run whose unpolarized result has a partly filled degenerate level is
+abandoned on the root (``SCF/hybrid.weighted_guard``) and prepared again in
+the abelian sectors on every rank (``MPISectorContext.reprepare``, as for the
+spin sectors and ``occup.in``).
+
 Every sector basis lies on one device of its owner (the exchange term is not
 held by a basis that several devices share), and a rank may own no sector: it
 then solves pair tiles only.  Nothing here prints or opens files.
@@ -148,7 +169,12 @@ class _Shape:
 
 
 def _shaped(orbitals: ChannelOrbitals) -> ChannelOrbitals:
-    """``orbitals`` whose every sector names its rows (those of its expansion), for the memory estimates."""
+    """``orbitals`` whose every sector names its rows (those of its expansion), for the memory estimates.
+
+    The weights of weighted sectors travel with them, so that the counted columns are those whose partners are
+    occupied; the coset images do not (the gathered routes this serves are refused for a weighted channel, which
+    keeps the tiles of its sectors and their images, :meth:`MPIExchangeService._gathered_route`).
+    """
 
     from dataclasses import replace as _replace
 
@@ -157,7 +183,8 @@ def _shaped(orbitals: ChannelOrbitals) -> ChannelOrbitals:
         for sector in orbitals.sectors
     )
     return ChannelOrbitals(sectors, orbitals.occupations, orbitals.spin_weight, orbitals.full_size,
-                           orbitals.volume_element)
+                           orbitals.volume_element, partner_counts=orbitals.partner_counts,
+                           pair_shares=orbitals.pair_shares)
 
 
 @dataclass
@@ -480,6 +507,34 @@ class MPIExchangeService:
 
         periodic = reference is not None and _periodic_reference(reference) is not None
         self.solvers = exchange.pair_solvers(reference if periodic else SimpleNamespace(grid=grid), definition)
+        # The weighted sectors of a point group on several ranks (PARSEC_ORBITAL_GROUP_HYBRID_MPI): the weights and
+        # the coset representatives of this rank's own reduction, which every rank holds alike
+        # (exchange_partners is a pure function of it), so every rank makes the same channels and the same plan.
+        self.weighting = self._weighting()
+
+    def _weighting(self):
+        """The :class:`~..Hamiltonian.exchange_device.WeightedExchange` of this run, or ``None``.
+
+        ``None`` where the sectors are those of an abelian group (every channel is built as before, bit for bit),
+        or where ``PARSEC_ORBITAL_GROUP_HYBRID`` or ``PARSEC_ORBITAL_GROUP_HYBRID_MPI`` is ``off`` -- in which case
+        the driver kept the abelian group anyway (``driver._weighted_hybrid_refusal``) and this is the second guard.
+        """
+
+        from ..Symmetry.weighted_inputs import mpi_hybrid_setting
+
+        reduction = getattr(self.decomposition, "reduction", None)
+        if not hasattr(reduction, "coset_images"):
+            return None
+        if not _exchange_device.weighted_hybrid_enabled() or mpi_hybrid_setting() == "off":
+            raise NotImplementedError(
+                "the exchange operator of a hybrid functional on several MPI ranks reads the weighted sectors of a "
+                "point group only under PARSEC_ORBITAL_GROUP_HYBRID=auto and PARSEC_ORBITAL_GROUP_HYBRID_MPI=auto; "
+                "the run was prepared in those sectors all the same"
+            )
+        # (the one the memory plan of this rank already made, where it asked for the weights:
+        # DeviceExchange.weighting_of, which caches it by reduction; an exchange without that cache makes its own)
+        cached = getattr(self.exchange, "weighting_of", None)
+        return cached(reduction) if callable(cached) else _exchange_device.WeightedExchange(reduction)
 
     # ----- bookkeeping -------------------------------------------------------
 
@@ -598,7 +653,8 @@ class MPIExchangeService:
     @staticmethod
     def _release(item) -> None:
         if isinstance(item, _Channel):
-            for sector in item.orbitals.sectors:
+            # (the coset images of weighted sectors hold the same arrays: a replica is freed only once they do too)
+            for sector in item.orbitals.all_sources():
                 sector.vectors = None
         elif isinstance(item, DeviceCompressedExchange):
             item.release()
@@ -666,7 +722,13 @@ class MPIExchangeService:
         return device
 
     def _build_channel(self, selection: dict) -> _Channel:
-        """A :class:`_Channel` of the states a selection names (from the retained results, or given vectors)."""
+        """A :class:`_Channel` of the states a selection names (from the retained results, or given vectors).
+
+        With weighted sectors (:attr:`weighting`) the channel is that of
+        :meth:`~..Hamiltonian.exchange_device.WeightedExchange.channel`: the per-state weights and pair shares of
+        this rank's own reduction and the coset images of the sectors of the images form, which read the columns of
+        their sector -- this rank's own, or the replica a build broadcasts.
+        """
 
         from ..backends.cupy import require_cupy
 
@@ -674,6 +736,10 @@ class MPIExchangeService:
         representations = np.asarray(selection["representations"], dtype=np.int64)
         columns = np.asarray(selection["columns"], dtype=np.int64)
         occupations = np.asarray(selection["occupations"], dtype=np.float64)
+        if occupations.size != representations.size:
+            raise ValueError(
+                "the exchange of the symmetry sectors takes one occupation per solved state (times its weight)"
+            )
         retained = None
         sectors = []
         owners = []
@@ -726,12 +792,15 @@ class MPIExchangeService:
                 )
             )
             owners.append(owner)
-        orbitals = ChannelOrbitals(
+        arguments = (
             tuple(sectors),
             occupations,
             float(selection["spin_weight"]),
             int(self.decomposition.full_size),
             float(selection["volume_element"]),
+        )
+        orbitals = (
+            ChannelOrbitals(*arguments) if self.weighting is None else self.weighting.channel(*arguments)
         )
         return _Channel(orbitals, tuple(owners))
 
@@ -795,7 +864,9 @@ class MPIExchangeService:
 
         ``arrived[index]`` (a :class:`threading.Event`), where given, is set once
         the replica of sector ``index`` holds its new columns on every stream of
-        its device and is in place.
+        its device and is in place.  The coset images of a weighted sector read the arrays of their sector, so they
+        are pointed at the replica that replaces them before that event is set
+        (:meth:`~..Hamiltonian.exchange_device.ChannelOrbitals.refresh_images`).
         """
 
         from ..backends.cupy import require_cupy
@@ -822,6 +893,7 @@ class MPIExchangeService:
                 local[missing] = np.arange(start, start + missing.size, dtype=np.int64)
                 sector.vectors = replica
                 sector.local = local
+                orbitals.refresh_images(index)
             entry.shipped[index] = np.concatenate([have, missing])
             if arrived is not None:
                 arrived[index].set()
@@ -840,6 +912,9 @@ class MPIExchangeService:
         self._timed("apply_solver_wait", started)
         entry = self.objects[int(payload["channel"])]
         orbitals = entry.orbitals
+        # (the coset images of weighted sectors read the columns their sectors hold now: the replicas of the build
+        # before, where it kept them; the broadcast of this build points them at the new ones as they land)
+        orbitals.refresh_images()
         known = None if payload.get("known") is None else self.objects[int(payload["known"])]
         plan = plan_exchange(orbitals, self.solvers.batch_size, columns=str(payload["columns"]), known=known)
         parity = parity_context(orbitals, self.solvers)
@@ -901,13 +976,17 @@ class MPIExchangeService:
         self.solvers.record_path("full" if parity is None else "parity")
         orbitals = entry.orbitals
         local = {device: assigned[(self.rank, device)] for device in self.devices}
+        # The sector whose columns every block of the plan reads: itself, or for the coset image block of a
+        # weighted sector (indices past the sectors) the sector it is an image of.
+        source_of = orbitals.source_positions()
         # Positions of each sector the tiles of this build read: the occupied
         # blocks and the wanted empty blocks (every rank receives the same).
         wanted: dict[int, list] = {}
         for block in plan.blocks:
-            wanted.setdefault(int(block.sector), []).extend(int(value) for value in block.positions)
+            wanted.setdefault(int(source_of[block.sector]), []).extend(int(value) for value in block.positions)
         owned = [index for index, owner in enumerate(entry.owners) if owner == self.rank]
         # W of the owned sectors; parts of the others where this rank's tiles touch them; the replicas.
+        # (touched_blocks never names an image block: an image contributes to the W of its partners and takes none)
         touched_sectors = {int(plan.blocks[index].sector) for index in touched[self.rank]}
         allocated, error, memory = self._outcome(
             self._allocate, entry, plan, known, parity, wanted, touched_sectors, owned
@@ -934,11 +1013,14 @@ class MPIExchangeService:
         overlap = exchange_overlap() and self.size > 1
 
         def stage_of(tile):
-            return max(position[plan.blocks[tile.first].sector], position[plan.blocks[tile.second].sector])
+            return max(
+                position[source_of[plan.blocks[tile.first].sector]],
+                position[source_of[plan.blocks[tile.second].sector]],
+            )
 
         def ready(tile) -> None:
             for block in (tile.first, tile.second):
-                arrived[plan.blocks[block].sector].wait()
+                arrived[source_of[plan.blocks[block].sector]].wait()
 
         ordered = {
             device: sorted(work, key=lambda tile: (stage_of(tile), tile.first, tile.second)) if overlap else work
@@ -1065,6 +1147,11 @@ class MPIExchangeService:
         small = getattr(self.solvers, "small_build", None)
         if len(orbitals.sectors) != 1 or not callable(small):
             return False
+        if orbitals.weighting is not None:
+            # (weighted sectors are taken by the tiles of the sectors and their coset images; the gathered routes of
+            # one process gather the sectors alone.  A cluster's Kronecker solver has no small_build and never
+            # reaches here; a weighted cell on several ranks is refused before the SCF)
+            return False
         return bool(small(orbitals, columns=columns, known=known))
 
     def _apply_owner_alone(self, payload, entry, known):
@@ -1179,6 +1266,9 @@ class MPIExchangeService:
         """
 
         orbitals = entry.orbitals
+        if orbitals.weighting is not None:
+            # (as :meth:`_owner_alone`: weighted sectors keep the tiles of the sectors and their coset images)
+            return None
         if not pooled_exchange_applies(orbitals, self.solvers):
             return None
         record = self.solvers.record_path
@@ -1649,12 +1739,15 @@ class MPIExchangeService:
                 orbitals = self._build_channel(item["selection"]).orbitals
             sums = {}
             if channel is not None and not channel.released:
+                # (weighted sectors: the occupied states are those whose every partner is occupied, as
+                # DeviceCompressedExchange.band_energy picks them; the weights are the channel's, with the weight)
+                partner = orbitals.partner_occupations()
                 for index, sector in enumerate(orbitals.sectors):
                     xi = channel.projectors.get(sector.representation)
                     if xi is None or sector.vectors is None or self.owners[sector.representation] != self.rank:
                         continue
                     weights = orbitals.occupations[sector.states]
-                    occupied = np.flatnonzero(weights > exchange_occupation_threshold())
+                    occupied = np.flatnonzero(partner[sector.states] > exchange_occupation_threshold())
                     if not occupied.size:
                         continue
                     with cp.cuda.Device(int(xi.device.id)):
@@ -1682,14 +1775,21 @@ class MPIExchangeService:
     # ----- the window of the outer DIIS --------------------------------------------
 
     def _owned_sets(self, keys) -> list:
-        """The owned sectors of the channels ``keys`` as :class:`ChannelOrbitals` (the fit checks of the window)."""
+        """The owned sectors of the channels ``keys`` as :class:`ChannelOrbitals` (the fit checks of the window).
+
+        The weights of weighted sectors travel with them (``partner_counts``, ``pair_shares``): the fit checks count
+        the columns whose partners are occupied, as one process counts them (``SCF/fock_device._sector_bytes``).  The
+        coset images are left out: they hold no columns of their own and take no window block.
+        """
 
         sets = []
         for key in keys:
             orbitals = self.objects[int(key)].orbitals
             owned = tuple(sector for sector in orbitals.sectors if self.owners[sector.representation] == self.rank)
             sets.append(ChannelOrbitals(owned, orbitals.occupations, orbitals.spin_weight,
-                                        orbitals.full_size, orbitals.volume_element))
+                                        orbitals.full_size, orbitals.volume_element,
+                                        partner_counts=orbitals.partner_counts,
+                                        pair_shares=orbitals.pair_shares))
         return sets
 
     def _copy(self, payload):
@@ -1710,11 +1810,14 @@ class MPIExchangeService:
         def copy():
             made = {}
             for item, orbitals in zip(payload["channels"], owned_sets):
+                # (weighted sectors: the occupation of each partner of a state, as one process copies them,
+                # SCF/fock_device.occupied_blocks)
+                partner = orbitals.partner_occupations()
                 for sector in orbitals.sectors:
                     key = item["blocks"].get(sector.representation)
                     if key is None:
                         continue
-                    weights = orbitals.occupations[sector.states]
+                    weights = partner[sector.states]
                     positions = np.flatnonzero(weights > window_occupation_floor())
                     if not positions.size:
                         continue
@@ -1769,11 +1872,13 @@ class MPIExchangeService:
         built = []
         for item, orbitals in zip(payload["channels"], sources):
             parts = {}
+            # (weighted sectors: the empty states are those whose partners are empty, SCF/fock_device.natural_channels)
+            partner = orbitals.partner_occupations()
             for sector in orbitals.sectors:
                 representation = sector.representation
                 if self.owners[representation] != self.rank:
                     continue
-                weights = orbitals.occupations[sector.states]
+                weights = partner[sector.states]
                 empty = np.flatnonzero(weights <= window_occupation_floor())
                 phi_key = item["phi"].get(representation)
                 phi = None if phi_key is None else self.objects.pop(int(phi_key))
@@ -1840,14 +1945,22 @@ class MPIExchangeService:
                     )
                 )
                 owners.append(owner)
+                if self.weighting is not None:
+                    # The natural occupations are per partner (the window blocks carry them so): the channel's are
+                    # theirs times the weight of the sector, as one process builds them
+                    # (``SCF/fock_device.natural_channels``).
+                    values = values * self.weighting.sector_weight(representation)
                 occupations.append(np.concatenate([values, np.zeros(count - values.size)]))
                 start += count
-            channel = ChannelOrbitals(
+            arguments = (
                 tuple(sectors),
                 np.concatenate(occupations) if occupations else np.zeros(0),
                 float(orbitals.spin_weight),
                 int(orbitals.full_size),
                 float(orbitals.volume_element),
+            )
+            channel = (
+                ChannelOrbitals(*arguments) if self.weighting is None else self.weighting.channel(*arguments)
             )
             self.objects[int(item["id"])] = _Channel(channel, tuple(owners))
             result.append(channel.occupations)
@@ -1907,10 +2020,19 @@ class DistributedCompressedExchange:
 
 @dataclass(eq=False)
 class DistributedOccupiedBlock(OccupiedBlock):
-    """A window block of the outer DIIS whose copy lies on the owner of its sector (``vectors`` is its key)."""
+    """A window block of the outer DIIS whose copy lies on the owner of its sector (``vectors`` is its key).
+
+    ``weight`` is the partners each of its states stands for in weighted sectors (1 otherwise), by which the traces
+    of the window count the block (``SCF/fock_diis._partners``, as ``SCF/fock_device.WeightedOccupiedBlock``).
+    """
 
     owner: int = 0
     exchange: Any = None
+    weight: float = 1.0
+
+    @property
+    def partners(self) -> float:
+        return float(self.weight)
 
     def overlap(self, other: "OccupiedBlock") -> np.ndarray:
         if not isinstance(other, DistributedOccupiedBlock) or other.owner != self.owner:
@@ -2018,12 +2140,16 @@ class MPIDeviceExchange(DeviceExchange):
         return channel
 
     def orbital_sets(self, result):
+        # (the occupations of the states the result solved: with weighted sectors those are the solved states times
+        # their weights, not the list of every partner, as DeviceExchange.orbital_sets takes them)
         channels = getattr(result, "spin", None)
         if channels is None:
-            return self._register([self._selection(result.wavefunctions, result.occupations, 2.0, None)])
+            return self._register(
+                [self._selection(result.wavefunctions, self._solved_occupations(result), 2.0, None)]
+            )
         return self._register(
             [
-                self._selection(item.wavefunctions, item.occupations, 1.0, index)
+                self._selection(item.wavefunctions, self._solved_occupations(item), 1.0, index)
                 for index, item in enumerate(channels)
             ]
         )
@@ -2045,14 +2171,21 @@ class MPIDeviceExchange(DeviceExchange):
         sector and its part of that sector's ``W``: twice the sector's share of
         ``states`` per channel, whole on the device where the service places
         it (:meth:`MPIExchangeService._build_channel`: the least loaded one,
-        its own sectors' orbitals counted first).
+        its own sectors' orbitals counted first).  With weighted sectors
+        (``PARSEC_ORBITAL_GROUP_HYBRID_MPI``) the share counts ``states`` with the weights, as the resident part
+        does (:func:`~..Hamiltonian.exchange_device.planned_exchange_bytes`); the coset images of a sector read its
+        replica and take nothing more.
         """
 
         counts = super().planned_device_bytes(reference, definition, states)
         decomposition = self.sectors.decomposition
         device_ids = getattr(self.sectors, "_sector_device_ids", ())
         owned = {index for index, operator in enumerate(self.sectors._operators) if operator is not None}
-        total_rows = sum(decomposition.sector_size(index) for index in range(decomposition.representation_count))
+        weights = self._planned_sector_weights() or {}
+        total_rows = sum(
+            decomposition.sector_size(index) * float(weights.get(index, 1.0))
+            for index in range(decomposition.representation_count)
+        )
         channels = 2 if bool(getattr(reference.input.scf, "spin_polarized", False)) else 1
         devices = tuple(int(device) for device in self.devices)
         loads = {device: 0 for device in devices}
@@ -2259,6 +2392,7 @@ class MPIFockEngine(DeviceFockEngine):
         except MemoryError:
             return None
         channels = []
+        weighting = exchange.service.weighting
         for orbitals, blocks in zip(sets, layout):
             # The occupations of each sector's occupied states, in sector order (as the copies).
             selection = exchange.service.objects.get(int(orbitals.key))
@@ -2272,6 +2406,7 @@ class MPIFockEngine(DeviceFockEngine):
                     DistributedOccupiedBlock(
                         key, np.array(occupied, dtype=np.float64),
                         owner=exchange.service.owners[representation], exchange=exchange,
+                        weight=1.0 if weighting is None else weighting.sector_weight(representation),
                     ),
                     key,
                 )
@@ -2319,7 +2454,11 @@ class MPIFockEngine(DeviceFockEngine):
 
 
 def _sector_occupations(orbitals: DistributedChannel, entry, representation: int, exchange) -> np.ndarray:
-    """The occupations of the states of ``representation`` in a channel, in its sector order."""
+    """The occupations of the states of ``representation`` in a channel, in its sector order.
+
+    Those of each partner of a state in weighted sectors (the channel's divided by the weight), which is the
+    channel's occupations themselves without them.
+    """
 
     sector = None
     if entry is not None:
@@ -2329,7 +2468,7 @@ def _sector_occupations(orbitals: DistributedChannel, entry, representation: int
                 break
     if sector is None:
         raise RuntimeError("the root holds no layout of this channel")
-    return np.asarray(orbitals.occupations)[sector.states]
+    return np.asarray(entry.orbitals.partner_occupations())[sector.states]
 
 
 def mpi_device_exchange_for(exchange: DeviceExchange, context, sectors, reference):

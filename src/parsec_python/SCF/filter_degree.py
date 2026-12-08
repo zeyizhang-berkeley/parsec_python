@@ -83,6 +83,9 @@ STALL_PROGRESS = 0.5
 #: The smallest weighted residual since the drop must be at least this times the approach criterion for the degree to
 #: return (the decade below the criterion, where the degree is lowered).
 STALL_DECADE = 0.1
+#: The change of the automatic later degree (``Chebyshev_Degree: auto``) from the one last named in a NOTE that
+#: brings another NOTE (:meth:`LaterFilterDegree.automatic_note`).
+AUTOMATIC_NOTE_STEP = 2
 
 
 def filter_degree_stall_setting() -> str:
@@ -148,13 +151,23 @@ class LaterFilterDegree:
     _best: float = field(default=math.inf, init=False)
     _since_anchor: int = field(default=0, init=False)
     _note_taken: bool = field(default=False, init=False)
+    #: The automatic degree this loop last named in a NOTE (:meth:`automatic_note`), ``None`` before the first.
+    _auto_noted: int | None = field(default=None, init=False)
+    #: The filters the process had recorded when this loop was built, so that the NOTE reads its own passes only.
+    _auto_start: int = field(default=0, init=False)
     #: The highest occupied level of the last iteration (:meth:`note_levels`; PARSEC_FILTER_DEGREE_PLAN=rate, which
     #: gives the later filter the degree of each column's Ritz value), ``None`` before the first.
     occupied_level: float | None = field(default=None, init=False)
+    #: The same level of the iteration before it, so that the automatic degree can tell a settled frontier from one
+    #: that still moves (:func:`parsec_python.Eigensolvers.filter_plan.automatic_filter_degree`).
+    occupied_level_before: float | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
         self.degree = int(self.degree)
         self.initial = self.degree
+        from ..Eigensolvers.filter_plan import automatic_degree_sequence
+
+        self._auto_start = automatic_degree_sequence()
 
     @classmethod
     def for_loop(cls, degree: int, minimum: int) -> "LaterFilterDegree":
@@ -197,7 +210,17 @@ class LaterFilterDegree:
 
         from ..Eigensolvers.filter_plan import occupied_level
 
+        self.occupied_level_before = self.occupied_level
         self.occupied_level = occupied_level(eigenvalues, occupations)
+
+    @property
+    def occupied_movement(self) -> float | None:
+        """How far the highest occupied level moved between the last two iterations, ``None`` before the second
+        (the automatic degree then waits, as it waits for a gap larger than this)."""
+
+        if self.occupied_level is None or self.occupied_level_before is None:
+            return None
+        return abs(float(self.occupied_level) - float(self.occupied_level_before))
 
     def plan_fields(self) -> dict:
         """The fields of the later filter's settings that carry :attr:`occupied_level` under
@@ -207,21 +230,73 @@ class LaterFilterDegree:
 
         return plan_level(self.occupied_level)
 
+    def automatic_note(self) -> tuple[str, ...]:
+        """The NOTE of the automatic later degree (``Chebyshev_Degree: auto``) for the next iteration record: the
+        degree the last filter chose, with the numbers it follows from (the unwanted interval of that pass, the
+        highest occupied level of the step before and the damping per degree).
+
+        Once for the first pass that takes an automatic degree, and again whenever that degree moves by
+        :data:`AUTOMATIC_NOTE_STEP` or more from the one last named, so that a reader sees what the rule does
+        without a line per iteration.  Empty for a run with a written degree (where no pass reports one).
+        """
+
+        from ..Eigensolvers.filter_plan import TARGET_DAMPING, last_automatic_degree
+
+        record = last_automatic_degree()
+        if record is None or record.get("automatic") is None:
+            return ()
+        if int(record.get("sequence", 0)) <= self._auto_start:
+            # a filter of a loop before this one (the record is per process)
+            return ()
+        degree = int(record["degree"])
+        if self._auto_noted is not None and abs(degree - self._auto_noted) < AUTOMATIC_NOTE_STEP:
+            return ()
+        first = self._auto_noted is None
+        self._auto_noted = degree
+        rate, lower, upper = record.get("rate"), record.get("lower"), record.get("upper")
+        occupied = record.get("occupied")
+        reduction = int(record.get("reduction", 0))
+        estimate = record.get("estimate")
+        lowered = f", lowered by {reduction} near convergence" if reduction else ""
+        from ..Eigensolvers.filter_plan import AUTO_MAXIMUM, AUTO_MINIMUM
+
+        if estimate is not None and estimate < AUTO_MINIMUM:
+            asks = (
+                f"the target damping {TARGET_DAMPING:.3g} per SCF step needs only {estimate}, and the degree stays"
+                f" at PARSEC's {AUTO_MINIMUM}"
+            )
+        elif estimate is not None and estimate > AUTO_MAXIMUM:
+            asks = (
+                f"the target damping {TARGET_DAMPING:.3g} per SCF step would need {estimate}, and the degree stops"
+                f" at {AUTO_MAXIMUM}"
+            )
+        else:
+            asks = f"{record['automatic']} reaches the target damping {TARGET_DAMPING:.3g} per SCF step"
+        return (
+            f" NOTE: the later-SCF Chebyshev degree is {degree}"
+            f" ({'automatic' if first else 'automatic, changed'}: the unwanted interval"
+            f" [{lower:.3f}, {upper:.3f}] Ry and the highest occupied level {occupied:.3f} Ry give"
+            f" {rate:.5f} per degree, so {asks}{lowered};"
+            f" Chebyshev_Degree: <number> or PARSEC_FILTER_DEGREE_AUTO=off fixes it).",
+        )
+
     def take_note(self) -> tuple[str, ...]:
-        """The NOTE of a restoration for the next iteration record, once; empty otherwise, and empty where PARSEC's
+        """The NOTE of a restoration for the next iteration record, once, and the NOTE of the automatic degree
+        (:meth:`automatic_note`); empty otherwise, and empty for a restoration where PARSEC's
         spectral-width floor of the last SUBSPACE pass (``Eigensolvers.subspace.last_spectral_width_floor``) already
         kept the lowered degree at the restored one (the restoration then changes nothing)."""
 
+        automatic = self.automatic_note()
         if self.restored_at is None or self._note_taken:
-            return ()
+            return automatic
         self._note_taken = True
         from ..Eigensolvers.subspace import last_spectral_width_floor
 
         floor = last_spectral_width_floor()
         lowered = max(int(self.lowest), floor)
         if lowered >= max(self.degree, floor):
-            return ()
-        return (
+            return automatic
+        return automatic + (
             f" NOTE: the later-SCF Chebyshev degree returns to {self.degree} (lowered to {lowered})"
             f" after iteration {self.restored_at}: {STALL_WINDOW} iterations without halving the weighted SRE"
             f" ({SWITCH}=auto).",
@@ -230,6 +305,7 @@ class LaterFilterDegree:
 
 __all__ = [
     "APPROACH_DEFAULT",
+    "AUTOMATIC_NOTE_STEP",
     "APPROACH_FACTORS",
     "APPROACH_SWITCH",
     "DEFAULT",

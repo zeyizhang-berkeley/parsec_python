@@ -427,6 +427,194 @@ class FallbackTests(unittest.TestCase):
         self.assertIn("starts again in the sectors of the abelian group", text)
 
 
+class HybridMPISwitchTests(unittest.TestCase):
+    """``PARSEC_ORBITAL_GROUP_HYBRID_MPI`` (2026-12-07): whether a hybrid takes the weighted sectors on several
+    ranks, what it still refuses there, and the NOTE of ``off``."""
+
+    def test_values(self) -> None:
+        from ..Symmetry.weighted_inputs import MPI_HYBRID_DEFAULT, MPI_HYBRID_SWITCH, mpi_hybrid_setting
+
+        with mock.patch.dict(os.environ, {MPI_HYBRID_SWITCH: ""}):
+            self.assertEqual(mpi_hybrid_setting(), MPI_HYBRID_DEFAULT)
+        for value, resolved in (("auto", "auto"), ("OFF", "off"), ("off", "off")):
+            with mock.patch.dict(os.environ, {MPI_HYBRID_SWITCH: value}):
+                self.assertEqual(mpi_hybrid_setting(), resolved)
+                # every preparation reads and checks it
+                weighted_route_settings()
+        with mock.patch.dict(os.environ, {MPI_HYBRID_SWITCH: "on"}):
+            with self.assertRaises(ValueError):
+                weighted_route_settings()
+
+    def test_refusals(self) -> None:
+        from .. import driver
+        from ..Symmetry.weighted_inputs import MPI_HYBRID_SWITCH
+
+        refusal = driver._weighted_hybrid_refusal
+        group = driver._orbital_group_refusal
+        context = SimpleNamespace(rank=0, size=2, exchange=True)
+        cluster = _problem(spin_polarized=False, is_hybrid=True, xc_functional="pbe0")
+        cell = _problem(spin_polarized=False, is_hybrid=True, xc_functional="pbe0")
+        cell.periodic_cell = object()
+        with mock.patch.dict(os.environ, {MPI_HYBRID_SWITCH: "auto"}):
+            # a cluster's hybrid takes the weighted sectors on several ranks, as it does in one process
+            self.assertIsNone(refusal(cluster, context))
+            self.assertIsNone(group(cluster, False, context))
+            self.assertIsNone(refusal(cluster, None))
+            # a periodic cell keeps the abelian group there (its service gathers the sectors alone)
+            self.assertEqual(refusal(cell, context), "a hybrid functional of a periodic cell on several MPI ranks")
+            # a meta-GGA hybrid and the units of PARSEC_ORBITAL_IRREPS keep it too
+            meta = _problem(spin_polarized=False, is_hybrid=True, is_meta_gga=True, xc_functional="pbe0")
+            self.assertEqual(refusal(meta, context), "a meta-GGA hybrid functional")
+            with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_IRREPS": "once"}):
+                self.assertIn("PARSEC_ORBITAL_IRREPS", refusal(cluster, context))
+            # PARSEC_ORBITAL_GROUP_HYBRID=off refuses every hybrid, as before
+            with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_HYBRID": "off"}):
+                self.assertEqual(refusal(cluster, context), "a hybrid functional")
+        with mock.patch.dict(os.environ, {MPI_HYBRID_SWITCH: "off"}):
+            kept = refusal(cluster, context)
+            self.assertIn(MPI_HYBRID_SWITCH, kept)
+            self.assertEqual(group(cluster, False, context), kept)
+            self.assertIn("keep the sectors of the abelian group", driver._kept_abelian_note(kept))
+            # one process is untouched by it
+            self.assertIsNone(refusal(cluster, None))
+
+    def test_a_hybrid_that_leaves_the_weighted_sectors_prepares_the_abelian_ones_on_every_rank(self) -> None:
+        from .. import driver
+        from ..SCF.hybrid import WeightedHybridAbandoned
+        from ..SCF.spin_sectors import FractionalOccupations
+        from ..Symmetry import PointGroupReduction
+
+        reduction = mock.MagicMock(spec=PointGroupReduction)
+        released, replaced, records, calls = [], [], [], []
+        exchange = SimpleNamespace(
+            bind=lambda channel: released.append(("bind", channel)),
+            release_build_memory=lambda final=False: released.append(("release", final)),
+            _solvers={"plans": 1},
+            expansions={"rows": 1},
+        )
+        system = SimpleNamespace(
+            backend=SimpleNamespace(
+                symmetry_eigensolver=SimpleNamespace(decomposition=SimpleNamespace(reduction=reduction))
+            ),
+            exchange_device=exchange,
+            scalar_field_adapter=SimpleNamespace(check_spin_result=lambda result, final: None),
+        )
+        report = FractionalOccupations(
+            largest=0.167, tolerance=0.05, lines=("t2 5.0000 electrons",),
+            reason="a partly filled degenerate level", measure="min(f, 1 - f)",
+        )
+        fallback = driver._SpinSectorFallback(
+            SimpleNamespace(pseudopotentials={}), (), backend="auto", symmetry="auto",
+            symmetry_cache_directory=None, mpi_context=SimpleNamespace(),
+        )
+
+        def to_abelian(item, stage, report):
+            replaced.append((stage, report.reason))
+            item.backend = SimpleNamespace(symmetry_eigensolver=None)
+
+        fallback.replace_with_abelian = to_abelian
+        fallback.full_grid_warm_start = lambda start: start
+
+        def run(item, callback=None, warm_start=None, **keywords):
+            calls.append(item.backend.symmetry_eigensolver)
+            if item.backend.symmetry_eigensolver is not None:
+                raise WeightedHybridAbandoned("an inner loop of the Fock loop", report)
+            return "result"
+
+        self.assertEqual(fallback.run(system, run, callback=records.append), "result")
+        self.assertEqual(replaced, [("an inner loop of the Fock loop", "a partly filled degenerate level")])
+        self.assertEqual([record.route for record in records], ["weighted_hybrid"])
+        self.assertEqual(len(calls), 2)
+
+    def test_the_abelian_preparation_frees_the_exchange_of_every_rank_first(self) -> None:
+        from .. import driver
+
+        order = []
+        exchange = SimpleNamespace(
+            bind=lambda channel: order.append(("bind", channel)),
+            release_build_memory=lambda final=False: order.append(("release", final)),
+            _solvers={"plans": 1},
+            expansions={"rows": 1},
+        )
+        context = SimpleNamespace(reprepare=lambda payload: order.append(("reprepare", payload["abelian_reason"])))
+
+        def prepare(problem, **options):
+            order.append(("prepare", forced_abelian_reason()))
+            return SimpleNamespace(
+                backend=SimpleNamespace(symmetry_eigensolver="abelian solver", info=None),
+                backend_info=SimpleNamespace(details=()),
+                orbital_density_builder="local builder",
+            )
+
+        fallback = driver._SpinSectorFallback(
+            SimpleNamespace(pseudopotentials={}, scf=SimpleNamespace()), (), backend="auto", symmetry="auto",
+            symmetry_cache_directory=None, mpi_context=context,
+        )
+        fallback._problem_of = lambda system, **keywords: "problem"
+        fallback._with_present_pseudopotentials = lambda problem, directory: problem
+        system = SimpleNamespace(
+            backend=SimpleNamespace(symmetry_eigensolver=SimpleNamespace(reset=lambda: order.append(("reset",)))),
+            exchange_device=exchange,
+            materialize_final_wavefunctions=False,
+        )
+        report = SimpleNamespace(reason="a partly filled degenerate level", measure="m", largest=0.167)
+        cupy = SimpleNamespace(cuda=SimpleNamespace(runtime=SimpleNamespace(getDeviceCount=lambda: 0)))
+        with mock.patch.object(driver, "prepare_single_point", prepare), \
+                mock.patch("parsec_python.acceleration.backends.cupy.require_cupy", return_value=(cupy, None)), \
+                mock.patch.object(driver, "replace", lambda item, **changes: SimpleNamespace(
+                    **{**vars(item), **changes})), \
+                mock.patch("dataclasses.fields", lambda item: [SimpleNamespace(name=name) for name in vars(item)]):
+            fallback.replace_with_abelian(system, "an inner loop of the Fock loop", report)
+        # the exchange of every rank goes before the sectors are reset and the abelian ones are prepared
+        self.assertEqual([item[0] for item in order],
+                         ["bind", "release", "reset", "reprepare", "prepare"])
+        self.assertEqual(order[1], ("release", True))
+        self.assertEqual((exchange._solvers, exchange.expansions), ({}, {}))
+        self.assertIn("the weighted sectors were left", order[3][1])
+
+    def test_one_process_keeps_its_exchange_through_the_abelian_preparation(self) -> None:
+        # Without an MPI context nothing is released here: the Fock loop's frames hold the channels and let them go.
+        from .. import driver
+
+        order = []
+        exchange = SimpleNamespace(
+            bind=lambda channel: order.append(("bind", channel)),
+            release_build_memory=lambda final=False: order.append(("release", final)),
+            _solvers={"plans": 1},
+            expansions={"rows": 1},
+        )
+
+        def prepare(problem, **options):
+            order.append(("prepare", forced_abelian_reason()))
+            return SimpleNamespace(
+                backend=SimpleNamespace(symmetry_eigensolver="abelian solver", info=None),
+                backend_info=SimpleNamespace(details=()),
+                orbital_density_builder="local builder",
+            )
+
+        fallback = driver._SpinSectorFallback(
+            SimpleNamespace(pseudopotentials={}, scf=SimpleNamespace()), (), backend="auto", symmetry="auto",
+            symmetry_cache_directory=None,
+        )
+        fallback._problem_of = lambda system, **keywords: "problem"
+        fallback._with_present_pseudopotentials = lambda problem, directory: problem
+        system = SimpleNamespace(
+            backend=SimpleNamespace(symmetry_eigensolver=None),
+            exchange_device=exchange,
+            materialize_final_wavefunctions=False,
+        )
+        report = SimpleNamespace(reason="a partly filled degenerate level", measure="m", largest=0.167)
+        cupy = SimpleNamespace(cuda=SimpleNamespace(runtime=SimpleNamespace(getDeviceCount=lambda: 0)))
+        with mock.patch.object(driver, "prepare_single_point", prepare), \
+                mock.patch("parsec_python.acceleration.backends.cupy.require_cupy", return_value=(cupy, None)), \
+                mock.patch.object(driver, "replace", lambda item, **changes: SimpleNamespace(
+                    **{**vars(item), **changes})), \
+                mock.patch("dataclasses.fields", lambda item: [SimpleNamespace(name=name) for name in vars(item)]):
+            fallback.replace_with_abelian(system, "an inner loop of the Fock loop", report)
+        self.assertEqual([item[0] for item in order], ["prepare"])
+        self.assertEqual((exchange._solvers, exchange.expansions), ({"plans": 1}, {"rows": 1}))
+
+
 class _Comm:
     def __init__(self, rank=0, size=2):
         self.rank, self.size = rank, size

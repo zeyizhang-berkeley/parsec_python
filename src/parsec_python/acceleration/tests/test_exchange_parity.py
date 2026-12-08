@@ -281,6 +281,159 @@ class ParityExchangeTests(unittest.TestCase):
         self.assertIsNone(DevicePairSolvers(shifted, (("coulomb", 1.0, None),), 6, 4).parity_layout())
 
 
+class _Scratch:
+    """Run a block with ``PARSEC_CUPY_EXCHANGE_SCRATCH`` set, restoring it after."""
+
+    def __init__(self, value: str) -> None:
+        self.value = value
+        self.name = "PARSEC_CUPY_EXCHANGE_SCRATCH"
+
+    def __enter__(self):
+        self.saved = os.environ.get(self.name)
+        os.environ[self.name] = self.value
+
+    def __exit__(self, *exc):
+        if self.saved is None:
+            os.environ.pop(self.name, None)
+        else:
+            os.environ[self.name] = self.saved
+
+
+@unittest.skipUnless(cupy_available(), "CuPy with a usable CUDA device is required")
+class ParityScratchTests(unittest.TestCase):
+    """The work arrays of the class solves, reused for a build (``PARSEC_CUPY_EXCHANGE_SCRATCH``, 2026-12-07).
+
+    Every class solve took and gave back about ten arrays, two of them as
+    large as its block on the octant box.  In a process whose eigensolver
+    switched the CuPy memory pool off for a large problem that is a
+    ``cudaMalloc`` and a synchronizing ``cudaFree`` each, 53,516 times per
+    build for the largest hybrid cluster measured (one build 5,573 s
+    instead of 654 s).  The build now holds those arrays once per device
+    and reuses them: the operator must be the **same bits**, with the pool
+    and without it, and the buffers must go back to the device when the
+    build ends.
+    """
+
+    def _case(self):
+        from parsec_python.Grid import build_cluster_grid
+        from parsec_python.models import GridSettings
+
+        grid = build_cluster_grid(GridSettings(spacing=0.5, radius=4.0, expansion_order=6))
+        orbitals, _ = sector_channel(grid, "C2v")
+        return grid, orbitals
+
+    def _solvers(self, grid, batch=3):
+        # Made under the setting: the switch is read when a solver is made.
+        from parsec_python.acceleration.Hamiltonian.exchange_device import DevicePairSolvers
+
+        return DevicePairSolvers(grid, (("coulomb", 1.0, None),), 6, batch)
+
+    def test_the_operator_is_the_same_bits_and_the_buffers_go_back(self) -> None:
+        import cupy as cp
+
+        from parsec_python.acceleration.Hamiltonian.exchange_device import apply_device_exchange
+
+        grid, orbitals = self._case()
+        # With the pool, and with the process allocator the large-problem
+        # rule of the eigensolver installs (raw cudaMalloc/cudaFree).
+        for pooled in (True, False):
+            results = {}
+            for setting in ("1", "0"):
+                if not pooled:
+                    cp.get_default_memory_pool().free_all_blocks()
+                    cp.cuda.set_allocator(None)
+                try:
+                    with _Scratch(setting):
+                        solvers = self._solvers(grid)
+                        self.assertEqual(solvers.reuse_work, setting == "1")
+                        application = apply_device_exchange(orbitals, solvers, (0,), columns="all")
+                finally:
+                    if not pooled:
+                        cp.cuda.set_allocator(cp.get_default_memory_pool().malloc)
+                results[setting] = (application.energy, _applied(cp, orbitals, application))
+                # The buffers of a build are released with its pool blocks.
+                self.assertEqual(solvers.scratch_bytes(), 0, setting)
+            (reused, blocks), (plain, reference) = results["1"], results["0"]
+            with self.subTest(pooled=pooled):
+                self.assertEqual(reused, plain)
+                for index, (a, b) in enumerate(zip(reference, blocks)):
+                    self.assertTrue(np.array_equal(a, b), f"sector {index}")
+
+    def test_a_build_allocates_its_work_arrays_once(self) -> None:
+        import cupy as cp
+
+        from parsec_python.acceleration.Hamiltonian.exchange_device import apply_device_exchange
+
+        grid, orbitals = self._case()
+        counted = {}
+        for setting in ("1", "0"):
+            pool = cp.cuda.MemoryPool()
+            calls = [0]
+
+            def malloc(size, pool=pool, calls=calls):
+                # The work arrays of a solve; the index arrays, the weights
+                # and the scalars of a tile are far below this.
+                if int(size) >= 4096:
+                    calls[0] += 1
+                return pool.malloc(size)
+
+            cp.cuda.set_allocator(malloc)
+            try:
+                with _Scratch(setting):
+                    # A solver of its own for each setting (the switch is
+                    # read when it is made), so that each build pays for the
+                    # plans of the eight classes once.
+                    solvers = self._solvers(grid, batch=2)
+                    held = []
+                    release = solvers.release_blocks
+
+                    def watched(release=release, solvers=solvers, held=held):
+                        scratch = solvers.scratch(0)
+                        held.append(() if scratch is None else scratch.roles)
+                        return release()
+
+                    solvers.release_blocks = watched
+                    apply_device_exchange(orbitals, solvers, (0,), columns="all")
+                cp.cuda.Device().synchronize()
+                if setting == "1":
+                    # The arrays of a solve and of a tile, each with a buffer
+                    # of its own for the build.
+                    self.assertTrue(held and set(held[0]) >= {
+                        "densities", "work0", "work1", "moments", "face", "patch", "potentials.0",
+                        "first", "first_acc", "second", "second_acc", "folded",
+                    }, held)
+            finally:
+                cp.cuda.set_allocator(cp.get_default_memory_pool().malloc)
+                pool.free_all_blocks()
+            counted[setting] = calls[0]
+        # Every solve and every tile of the build asked for its own arrays
+        # before; now the build asks once (what is left is the columns a tile
+        # copies from its sector and the index arrays of its pairs).
+        # Measured on this case: 121 against 1,035.
+        self.assertLess(counted["1"], counted["0"] / 4.0, counted)
+
+    def test_the_switch_is_refused(self) -> None:
+        from parsec_python.Grid import build_cluster_grid
+        from parsec_python.acceleration.Hamiltonian.exchange_device import (
+            DevicePairSolvers,
+            exchange_scratch_setting,
+        )
+        from parsec_python.models import GridSettings
+
+        grid = build_cluster_grid(GridSettings(spacing=0.5, radius=3.0, expansion_order=6))
+        self.assertTrue(exchange_scratch_setting())
+        with _Scratch("0"):
+            self.assertFalse(exchange_scratch_setting())
+            solvers = DevicePairSolvers(grid, (("coulomb", 1.0, None),), 6, 4)
+            self.assertFalse(solvers.reuse_work)
+            self.assertIsNone(solvers.scratch(0))
+            self.assertIn("per pair solve", solvers.description)
+        with _Scratch("reuse"):
+            with self.assertRaisesRegex(ValueError, "PARSEC_CUPY_EXCHANGE_SCRATCH"):
+                DevicePairSolvers(grid, (("coulomb", 1.0, None),), 6, 4)
+        self.assertIn("once per build", DevicePairSolvers(grid, (("coulomb", 1.0, None),), 6, 4).description)
+
+
 class ParityMemoryPlanTests(unittest.TestCase):
     """The memory rules plan the parity path where it is taken, and it holds less than the full grid."""
 
@@ -367,6 +520,86 @@ class MultiDeviceParityTests(unittest.TestCase):
             for a, b in zip(reference, _applied(cp, orbitals, many)):
                 self.assertLess(float(np.abs(a - b).max()), 1e-12 * scale, trial)
             self.assertAlmostEqual(many.energy, one.energy, delta=1e-12 * abs(one.energy))
+
+    def test_a_block_of_another_device_is_copied_before_it_is_returned(self) -> None:
+        """``OrbitalSector.columns`` returns with the peer copy it issued finished.
+
+        The call is the only context that knows the read is outstanding: the
+        device that owns the source releases its own blocks from its own
+        thread, and a ``cudaFree`` waits for the work of the device it is
+        called on, not for a copy another device's stream is running on that
+        memory.  Behind a memory pool nothing goes back to the driver and the
+        window is invisible; where the large-problem rule of the eigensolver
+        switches the process to raw CUDA allocation, the first build of the
+        3,091-atom hybrid cluster failed with ``cudaErrorLaunchFailure``
+        without this wait.  Both branches are checked: an F-contiguous range,
+        which is copied straight out of the basis, and a C-ordered basis,
+        whose columns are gathered on the source device first.
+        """
+
+        import cupy as cp
+
+        from parsec_python.Grid import build_cluster_grid
+        from parsec_python.acceleration.Hamiltonian.exchange_device import OrbitalSector
+        from parsec_python.models import GridSettings
+
+        grid = build_cluster_grid(GridSettings(spacing=0.4, radius=8.0, expansion_order=8))
+        host = np.asfortranarray(np.random.default_rng(5).standard_normal((int(grid.size), 48)))
+        wanted = np.arange(8, 40)
+        for order in ("F", "C"):
+            with cp.cuda.Device(1):
+                vectors = cp.asarray(host, order=order)
+            sector = OrbitalSector(0, 1, vectors, np.arange(host.shape[1]), np.arange(host.shape[1]), None)
+            with cp.cuda.Device(0):
+                block = sector.columns(cp, wanted)
+                self.assertTrue(cp.cuda.get_current_stream().done, order)
+                self.assertTrue(np.array_equal(cp.asnumpy(block), host[:, wanted]), order)
+                self.assertEqual(int(block.device.id), 0, order)
+            del sector, vectors, block
+
+    def test_several_devices_without_the_memory_pool(self) -> None:
+        """The build of several devices with the process allocator the large-problem rule installs.
+
+        The corner that no one-device test reaches and that the largest
+        hybrid cluster is the only size to take by itself: the orbitals of
+        the sectors on several devices, the parts delivered between them by
+        peer copies, the work arrays of the solves and of the tiles reused
+        for the build, and **no memory pool** behind any of it
+        (``cp.cuda.set_allocator(None)``, what
+        ``Eigensolvers/symmetry.py::_configure_large_problem_allocator``
+        does for a device whose sector states do not fit).  The operator
+        must be the one of the pooled one-device build, and the switch
+        ``PARSEC_CUPY_EXCHANGE_SCRATCH=0`` must give the same.
+        """
+
+        import cupy as cp
+
+        from parsec_python.Grid import build_cluster_grid
+        from parsec_python.acceleration.Hamiltonian.exchange_device import DevicePairSolvers, apply_device_exchange
+        from parsec_python.models import GridSettings
+
+        grid = build_cluster_grid(GridSettings(spacing=0.4, radius=6.0, expansion_order=8))
+        devices = tuple(range(_device_count()))
+        orbitals, _ = sector_channel(grid, "D2", states=60, occupied=40, devices=devices)
+        reference = None
+        for setting in ("1", "0"):
+            with _Scratch(setting):
+                solvers = DevicePairSolvers(grid, (("erfc", 1.0, 0.11),), 6, 8)
+                if reference is None:
+                    reference = _applied(cp, orbitals, apply_device_exchange(orbitals, solvers, (0,), columns="all"))
+                for device in devices:
+                    with cp.cuda.Device(device):
+                        cp.get_default_memory_pool().free_all_blocks()
+                cp.cuda.set_allocator(None)
+                try:
+                    many = apply_device_exchange(orbitals, solvers, devices, columns="all")
+                    blocks = _applied(cp, orbitals, many)
+                finally:
+                    cp.cuda.set_allocator(cp.get_default_memory_pool().malloc)
+            scale = max(float(np.abs(block).max()) for block in reference)
+            for index, (a, b) in enumerate(zip(reference, blocks)):
+                self.assertLess(float(np.abs(a - b).max()), 1e-12 * scale, (setting, index))
+            self.assertEqual(solvers.scratch_bytes(), 0, setting)
 
 
 if __name__ == "__main__":

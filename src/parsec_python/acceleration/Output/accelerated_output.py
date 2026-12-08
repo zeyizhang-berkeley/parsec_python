@@ -260,6 +260,17 @@ class AcceleratedTextReporter:
     def header(self) -> None:
         self.reference.header()
 
+    def start_setup_reports(self) -> None:
+        """Build the report blocks that read the atoms alone on a thread beside the preparation (the reference
+        reporter's :meth:`~parsec_python.Output.parsec_output.ParsecTextReporter.start_setup_reports`)."""
+
+        self.reference.start_setup_reports()
+
+    def join_setup_reports(self) -> None:
+        """End that thread without reading what it built (:meth:`close` and every way out of a calculation)."""
+
+        self.reference.join_setup_reports()
+
     def _start_radius_estimates(self, system) -> None:
         """Start the thread of the radius search where the block after the SCF can ask for estimates.
 
@@ -306,6 +317,9 @@ class AcceleratedTextReporter:
         raised, if anything, are then in ``radius_thread_record``.
         """
 
+        # The thread of the set-up reports as well, where a caller started one and the calculation never reached
+        # the set-up (start_setup_reports; setup joins it itself).
+        self.reference.join_setup_reports()
         thread, self._radius_thread = self._radius_thread, None
         if thread is not None:
             self.reference.prepared_estimates = thread.stop()
@@ -455,7 +469,8 @@ class AcceleratedTextReporter:
             # PARSEC_ATOMIC_START: the first solves that started from the pseudo-atomic orbitals
             lines.append(
                 f" GPU initial-eigensolver atomic starts = {stats.atomic_start_solves:12d}"
-                f" (orbitals {stats.atomic_start_build_seconds:.6f} s, Ritz step {stats.atomic_start_seconds:.6f} s)"
+                f" (orbitals {stats.atomic_start_build_seconds:.6f} s, Ritz step {stats.atomic_start_seconds:.6f} s,"
+                f" atomic columns {getattr(stats, 'atomic_start_columns', 0)})"
             )
         if getattr(stats, "atomic_start_fallbacks", 0):
             # PARSEC_ATOMIC_START: first solves whose start the check after its Ritz step refused (atomic_start_worse)
@@ -467,6 +482,21 @@ class AcceleratedTextReporter:
             lines.append(
                 " GPU initial-eigensolver atomic starts of part of their basis (random columns beside) = "
                 f"{stats.atomic_start_partial:12d}"
+                f" ({getattr(stats, 'atomic_start_columns', 0)} atomic columns,"
+                f" {getattr(stats, 'atomic_start_random_columns', 0)} random)"
+            )
+        if getattr(stats, "atomic_start_too_few", 0):
+            # PARSEC_ATOMIC_START: the tables of the structure hold too few pseudo-atomic functions for the basis
+            # (a table without PP_CHI gives none at all)
+            lines.append(
+                " GPU initial-eigensolver atomic starts not taken, too few pseudo-atomic functions for the basis = "
+                f"{stats.atomic_start_too_few:12d}"
+            )
+        if getattr(stats, "atomic_start_no_room", 0):
+            # PARSEC_ATOMIC_START: the device had no room for the orbitals of the structure beside the trial basis
+            lines.append(
+                " GPU initial-eigensolver atomic starts without room on the device (random vectors) = "
+                f"{stats.atomic_start_no_room:12d}"
             )
         if getattr(stats, "atomic_start_growth_random", 0):
             # PARSEC_ATOMIC_START: growths of a first solve from the start that started from random vectors

@@ -4428,6 +4428,23 @@ def _ritz_result(cp, eigenvalues, basis, whitened) -> DeviceRayleighRitzResult:
     )
 
 
+def _note_before_basis(group: Any, start: Any) -> None:
+    """One line per rank right before the trial basis is allocated: what the start still holds and what the pool
+    and the device report (:func:`.atomic_start.memory_note`), so that a start that raises the peak of a run is
+    visible there and not only in the record of its peak."""
+
+    cp, _ = require_cupy()
+    from .atomic_start import memory_note
+
+    rows = getattr(start, "by_rows", None) or {}
+    held = sum(int(matrix.nnz) * 12 for matrix in rows.values() if matrix is not None)
+    transposed = getattr(start, "transposed", None)
+    if transposed is not None:
+        held += int(transposed.nnz) * 12
+    memory_note(cp, "before the basis", getattr(group, "rank", None), block_bytes=held,
+                forms=len(rows) + (1 if transposed is not None else 0), atomic_columns=int(start.count))
+
+
 def run_distributed_chebff(
     operator: Any,
     wanted_states: int,
@@ -4502,18 +4519,25 @@ def _run_distributed_chebff(
 
         from .atomic_start import atomic_basis, group_atomic_start, shared_atomic_start
 
-        if not atomic_start_shared():
-            if isinstance(group, SectorDeviceGroup):
+        if isinstance(group, SectorDeviceGroup):
+            if atomic_start_shared():
+                # (its Ritz step spread over the devices of the group)
+                atomic = group_atomic_start(group, operator, wanted_states)
+            else:
                 # (auto: the start of the group where the gate decided that this sector takes one,
                 # PARSEC_ATOMIC_START_DEVICE_GROUPS; None under its off, as before)
                 from .group_start import gated_group_start
 
                 atomic = gated_group_start(group, operator, wanted_states)
-        elif isinstance(group, SectorDeviceGroup):
-            # (its Ritz step spread over the devices of the group)
-            atomic = group_atomic_start(group, operator, wanted_states)
         elif type(group).__name__ == "MPIShardGroup":
+            # the ranks of a shared basis, one device each: under auto only where the run is one sector of the
+            # identity, whose operators alone carry a source there (attach_atomic_start)
             atomic = shared_atomic_start(group, operator, wanted_states)
+        elif type(group).__name__ == "NestedShardGroup":
+            # the same, every rank over the devices of its node: the device threads form the start on the hub's
+            # virtual communicator and the trial basis with it (NestedShardGroup.atomic_trial_basis)
+            atomic = group.atomic_trial_basis(operator, wanted_states, layout, dimension, basis_generator,
+                                              settings.random_seed)
     if regrow and atomic is None and start_columns is None:
         from .chebff import atomic_growth_random
 
@@ -4521,25 +4545,62 @@ def _run_distributed_chebff(
     # (a start of fewer columns than the basis: they lead the random columns, and the solve runs as from random, as
     # chebff.run_chebff does on one device; PARSEC_ATOMIC_START_DEVICE_GROUPS)
     partial = atomic if atomic is not None and getattr(atomic, "partial", False) else None
+    # (PARSEC_ATOMIC_START_PARTIAL_WINDOW: a start that fills nearly all of the basis may set the window and the
+    # cycles of a filled start, its random columns filtered along; off by default, as on one device)
+    lead = None
     if partial is not None:
-        atomic = None
+        from parsec_python.Eigensolvers.atomic_start import partial_window
+
         partial_stats = getattr(operator, "timing_stats", None)
         if partial_stats is not None and hasattr(partial_stats, "atomic_start_partial"):
             partial_stats.atomic_start_partial += 1
-    if atomic is not None:
+            partial_stats.atomic_start_random_columns += max(0, wanted_states - int(partial.count))
+        from .atomic_start import occupied_pairs_of
+
+        if partial_window(int(partial.count), wanted_states, occupied_pairs_of(operator)):
+            lead, partial = partial, None
+        else:
+            atomic = None
+    # (the nested route formed the trial basis on the device threads of its ranks, the random columns of a partial
+    # start included: NestedShardGroup.atomic_trial_basis)
+    prepared = getattr(partial if atomic is None else atomic, "prepared_basis", None)
+    partial_seeded = partial is not None
+    if prepared is not None:
+        if atomic is not None:
+            start_columns = None
+        basis, partial, lead = prepared, None, None
+    elif lead is not None:
+        # (the start's columns lead PARSEC's random columns, and the window and cycles are those of a filled start)
         start_columns = None
+        lead.prepare_columns()
+        _note_before_basis(group, lead)
+        basis = group.random_basis(basis_generator, dimension, layout)
+        from .group_start import write_partial_start
+
+        write_partial_start(basis, lead, settings.random_seed)
+        lead.release()
+    elif atomic is not None:
+        start_columns = None
+        _note_before_basis(group, atomic)
         basis = atomic_basis(group, layout, dimension, atomic, settings.random_seed)
         # (the start's arrays and the chunks of its columns back to the devices before the filter allocates)
         atomic.release()
     else:
+        if partial is not None:
+            # (the row form of the block before the basis is allocated: its two forms beside the basis raised the
+            # peak of a 500-atom copper cell by 36 GiB)
+            partial.prepare_columns()
+            _note_before_basis(group, partial)
+        # (the subspace buffer that the room of a growth adds beside its 2 % is NOT taken from these settings:
+        # a sector solve is handed them with the buffer zeroed, and the group is told the run's own value by
+        # symmetry.CuPySymmetrySCFEigensolver._mark_growth_reserve)
         basis = group.random_basis(basis_generator, dimension, layout)
-    partial_seeded = partial is not None
     if partial is not None:
         from .group_start import write_partial_start
 
         write_partial_start(basis, partial, settings.random_seed)
         partial.release()
-    del partial
+    del partial, prepared, lead
     if start_columns is not None:
         group.fill_leading(basis, start_columns)
     stats = getattr(operator, "timing_stats", None)

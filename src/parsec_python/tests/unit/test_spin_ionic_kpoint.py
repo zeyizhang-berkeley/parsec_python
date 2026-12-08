@@ -1,6 +1,13 @@
 """PARSEC_SPIN_IONIC_KPOINT: the ionic loops of a spin-polarized bulk cell at the Gamma point on the Fortran-derived
 routines take the 1x1x1 k-point run of the device k-point solver (``auto``, the default since 2026-11-21) or the
-Gamma-point loop of the host (``off``, as before); which inputs take it (``parsec_python.cli.spin_ionic_kpoint_sampling``)."""
+Gamma-point loop of the host (``off``, as before); which inputs take it (``parsec_python.cli.spin_ionic_kpoint_sampling``).
+
+A spin-polarized PBE cell reaches those routines only under ``PARSEC_SPIN_PBE_CELL_ROUTINES=fortran`` since
+2026-12-07: at the default (``neutral``) such a cell keeps the routines of its single point, and ``cli``'s backend
+chain diverts it at ``elif not routines.fortran and is_periodic`` before the branch that consults
+``spin_ionic_kpoint_sampling`` at all.  So these tests **ask for** the routines their subject is defined on instead
+of inheriting them from a default - the default moved once and may move again, and the premise of this file is not
+the thing it is testing.  ``test_the_default_routines_of_a_spin_pbe_cell_moved`` pins the default itself."""
 
 from __future__ import annotations
 
@@ -14,6 +21,7 @@ import numpy as np
 
 from parsec_python import cli
 from parsec_python.Input.parsec_input import parse_parsec_input
+from parsec_python.Input.routines import SPIN_PBE_CELL_ROUTINES_ENV
 
 _DATA = Path(__file__).resolve().parents[1] / "data"
 
@@ -50,21 +58,36 @@ class SpinIonicKPointTests(unittest.TestCase):
         self.directory = Path(self._directory.name)
         (self.directory / "H_POTRE.DAT").write_bytes((_DATA / "spin_pbe_H_POTRE.DAT").read_bytes())
 
-    def parse(self, extra: str = "", *, functional: str = "pbe"):
+    def parse(self, extra: str = "", *, functional: str = "pbe", fortran_routines: bool = True):
         path = self.directory / "parsec.in"
         path.write_text(_CELL.format(extra=extra, functional=functional), encoding="utf-8")
-        return parse_parsec_input(path)
+        if not fortran_routines:
+            return parse_parsec_input(path)
+        # The subject of this file is defined on the Fortran-derived routines (module docstring), which a spin PBE
+        # cell no longer takes by default: requested here so that every case below tests the routines it is about.
+        with mock.patch.dict(os.environ, {SPIN_PBE_CELL_ROUTINES_ENV: "fortran"}):
+            return parse_parsec_input(path)
 
     def sampling(self, translation, *, device=True, restart=None, k_sampling=None):
         with mock.patch.object(cli, "_gamma_spin_on_kpoint_driver", return_value=device):
             return cli.spin_ionic_kpoint_sampling(translation, k_sampling, True, False, restart=restart)
 
-    def test_spin_pbe_forces_take_the_fortran_routines_and_the_mesh_of_gamma(self) -> None:
+    def test_spin_pbe_forces_asked_for_the_fortran_routines_take_the_mesh_of_gamma(self) -> None:
         translation = self.parse()
-        self.assertTrue(translation.routines.fortran)  # the default of the forces of a spin PBE cell
+        # asked for by ``parse``, not inherited: this file's subject is the loop of those routines
+        self.assertTrue(translation.routines.fortran)
         k_points, weights = self.sampling(translation)
         np.testing.assert_array_equal(k_points, np.zeros((1, 3)))
         np.testing.assert_array_equal(weights, np.ones(1))
+
+    def test_the_default_routines_of_a_spin_pbe_cell_moved(self) -> None:
+        # PARSEC_SPIN_PBE_CELL_ROUTINES=neutral, the default since 2026-12-07: the forces of a spin
+        # PBE cell keep the routines of its single point.  Pinned here because it is the premise the rest of this
+        # file asks for -- if this assertion ever fails, ``parse`` above is requesting something it already has.
+        self.assertFalse(self.parse(fortran_routines=False).routines.fortran)
+        # and the sampling itself does not read the choice: it is the backend chain of ``cli`` that diverts such a
+        # cell before the branch which consults it, so the switch above is about reachability, not about this guard.
+        self.assertIsNotNone(self.sampling(self.parse(fortran_routines=False)))
 
     def test_off_and_the_inputs_it_leaves_alone(self) -> None:
         translation = self.parse()

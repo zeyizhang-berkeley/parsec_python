@@ -510,7 +510,16 @@ class MoveFlagRelaxationTests(unittest.TestCase):
         self.assertEqual(positions.shape[0], 3)
         self.assertGreater(float(np.abs(positions[-1] - positions[0]).max()), 1.0e-3)
         for index in np.flatnonzero(fixed):
-            np.testing.assert_array_equal(positions[:, index], np.broadcast_to(positions[0, index], positions[:, index].shape))
+            # A fixed atom does not move, to rounding: its position comes back from the average of the moved
+            # positions over the group of the structure, and a group of six operations rather than two rounds that
+            # sum differently in the last bit (the C3v subgroup of the cell with five movable atoms, whose plan the
+            # gate of PARSEC_ORBITAL_GROUP_UNIT_GATE now takes for its full group, moved one coordinate by
+            # 4.4e-16 bohr where the two operations of before reproduced the input bit for bit).  1e-12 bohr is
+            # six orders below the force threshold of the relaxation and nine below the 1e-3 bohr of a real move,
+            # which the check above asks for.
+            np.testing.assert_allclose(
+                positions[:, index], np.broadcast_to(positions[0, index], positions[:, index].shape),
+                rtol=0.0, atol=1.0e-12, err_msg=f"the fixed atom {int(index)} moved")
         for key in ("relaxation_positions", "relaxation_energies"):
             np.testing.assert_allclose(sectors[1][key], full[1][key], rtol=0, atol=1e-6, err_msg=key)
         # the move after the last structure: its forces differ by about 1e-6 Ry/bohr (the full grid does not average

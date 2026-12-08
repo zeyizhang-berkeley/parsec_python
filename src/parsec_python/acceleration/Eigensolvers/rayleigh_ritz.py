@@ -997,6 +997,55 @@ def dense_solve_on_device() -> bool:
     return value == "device"
 
 
+def dense_scratch_lean() -> bool:
+    """``PARSEC_CUPY_RITZ_DENSE_SCRATCH``: ``lean`` (the default) or ``full``.
+
+    The small solve in the given Gram arrays (``overwrite_grams``, the Ritz
+    step of a shared basis over MPI ranks) takes four ``m x m`` arrays fewer
+    with ``lean``, and every one of them the same operation on the same
+    values, so the Ritz values, the coefficients and the whitened matrix are
+    those of ``full`` bit for bit at the sizes of the unit tests (61 to 97
+    states) and of a counted solve (800 to 3,000); at 8,198 states on an
+    A100 the back transformation, a different cuBLAS call of the same
+    arithmetic, takes another kernel and a complete run then ends 1e-11 Ry
+    (2e-16) from the run of ``full``, each reproducible to its last bit:
+
+    * the Cholesky factor is read Fortran-ordered in the array cuSOLVER
+      wrote it in, after a transposition in place of its memory
+      (:func:`_transpose_in_place`), where ``cupy.asfortranarray`` made a
+      copy of it;
+    * the back transformation solves with the transpose of that factor
+      (cuBLAS ``dtrsm`` with ``trans``), where the transpose was copied into
+      an array of its own;
+    * the two products of the orthogonality audit are formed in the memory
+      of the factor and of the given overlap, which the solve no longer
+      reads (:func:`_contiguous_memory`), instead of two arrays of their
+      own.  The given overlap then holds ``C.T S C - I`` and not the
+      symmetric matrix it held before.
+
+    The device therefore holds, beside the given pair, the factor and the
+    eigenvectors alone (two ``m x m`` arrays where it held six).  ``full``
+    restores the arrays of before.
+    """
+
+    value = os.environ.get("PARSEC_CUPY_RITZ_DENSE_SCRATCH", "lean").strip().lower() or "lean"
+    if value not in {"lean", "full"}:
+        raise ValueError("PARSEC_CUPY_RITZ_DENSE_SCRATCH must be lean or full")
+    return value == "lean"
+
+
+def _contiguous_memory(matrix: Any):
+    """A C-contiguous view of the memory of a C- or F-contiguous matrix (the transpose of an F one), or ``None``."""
+
+    if matrix is None:
+        return None
+    if matrix.flags.c_contiguous:
+        return matrix
+    if matrix.flags.f_contiguous:
+        return matrix.T
+    return None
+
+
 def _device_overlap_condition(overlap: Any) -> float:
     """:func:`_overlap_condition` of a symmetric overlap held on the device.
 
@@ -1203,7 +1252,13 @@ def solve_whitened_ritz_on_device(
     are formed in the eigenvectors; the audit subtracts the identity on the
     diagonal in place.  The same operations on the same values: the same
     bits, with three ``m x m`` arrays fewer at the eigensolve and two fewer
-    at the audit.
+    at the audit.  Where the given arrays take them, the lean scratch
+    (:func:`dense_scratch_lean`, the default) leaves out four more: the
+    Fortran-ordered copy of the factor, the copy of its transpose and the
+    two products of the audit, which are formed in the memory of the factor
+    and of the given overlap.  The device then holds, beside the given pair,
+    the factor and the eigenvectors alone, and the first given array holds
+    ``C.T S C - I`` where it held the symmetric overlap.
 
     ``eigensolver``, given, replaces ``cupy.linalg.eigh`` of the whitened
     matrix (an F-ordered device array that it must leave intact): it
@@ -1218,6 +1273,9 @@ def solve_whitened_ritz_on_device(
 
     cp, _ = require_cupy()
     in_place = bool(overwrite_grams and _mirrorable(raw_overlap) and _mirrorable(raw_projection))
+    # The three arrays of the lean scratch (:func:`dense_scratch_lean`) are only taken off the solve that
+    # works in the given arrays: the routes of one device and of the symmetry sectors keep every array.
+    lean = in_place and dense_scratch_lean()
     if in_place:
         overlap = _mirror_lower_in_place(raw_overlap)
         projected = _mirror_lower_in_place(raw_projection)
@@ -1242,8 +1300,15 @@ def solve_whitened_ritz_on_device(
         # cuSOLVER reports a failed factorization or eigensolve in a status
         # word that CuPy inspects only when asked to raise.
         with cupyx.errstate(linalg="raise"):
-            # Column-major factors are passed to cuBLAS where they lie.
-            cholesky = cp.asfortranarray(cp.linalg.cholesky(overlap))
+            # Column-major factors are passed to cuBLAS where they lie.  The
+            # lean scratch reads the array that cuSOLVER wrote the factor in
+            # Fortran-ordered instead of copying it there: a transposition in
+            # place of its memory, the values of ``asfortranarray`` bit for
+            # bit (the strict upper triangle of the view, which the
+            # triangular solves do not read, is the zero that CuPy left).
+            factor = cp.linalg.cholesky(overlap)
+            cholesky = _transpose_in_place(factor).T if lean else cp.asfortranarray(factor)
+            del factor
             if in_place:
                 # The F-ordered copy that the solve below makes of the
                 # symmetric projection is its own memory read F-ordered.
@@ -1282,10 +1347,17 @@ def solve_whitened_ritz_on_device(
             else:
                 eigenvalues, whitened_vectors = cp.linalg.eigh(whitened)
             if in_place:
-                # The eigenvectors are this function's to overwrite.
+                # The eigenvectors are this function's to overwrite.  The
+                # lean scratch solves with the transpose of the factor
+                # (cuBLAS ``dtrsm`` with ``trans``), which needs no
+                # transposed copy of it and gives the same bits.
                 coefficients = whitened_vectors
                 _solved_in_place(
-                    device_solve_triangular(cp.asfortranarray(cholesky.T), coefficients, lower=False, overwrite_b=True),
+                    device_solve_triangular(cholesky, coefficients, lower=True, trans=1, overwrite_b=True)
+                    if lean
+                    else device_solve_triangular(
+                        cp.asfortranarray(cholesky.T), coefficients, lower=False, overwrite_b=True
+                    ),
                     coefficients,
                 )
             else:
@@ -1294,7 +1366,10 @@ def solve_whitened_ritz_on_device(
                     whitened_vectors,
                     lower=False,
                 )
-            del whitened_vectors, cholesky
+            del whitened_vectors
+            if not lean:
+                # The lean audit forms its first product in the memory of the factor (below).
+                del cholesky
     except np.linalg.LinAlgError as error:
         if waiting:
             _judge_condition(waiting.pop())
@@ -1310,7 +1385,19 @@ def solve_whitened_ritz_on_device(
     if waiting:
         _judge_condition(waiting.pop())
 
-    coefficient_overlap = coefficients.T @ overlap @ coefficients
+    left_product = _contiguous_memory(cholesky) if lean else None
+    audit_target = _contiguous_memory(overlap) if left_product is not None else None
+    if audit_target is not None:
+        # |C^T S C - I| in the memory of the factor and of the overlap, which nothing reads again: the two
+        # products of below, out into arrays that exist, so the same shapes and the same bits.
+        cp.matmul(coefficients.T, overlap, out=left_product)
+        cp.matmul(left_product, coefficients, out=audit_target)
+        coefficient_overlap = audit_target
+        del left_product, audit_target, cholesky
+    else:
+        if lean:
+            del cholesky
+        coefficient_overlap = coefficients.T @ overlap @ coefficients
     if in_place:
         # |C^T S C - I| with the identity subtracted on the diagonal: the same
         # differences (off the diagonal x - 0 = x), without two more arrays.
@@ -1838,6 +1925,7 @@ def rayleigh_ritz(
 __all__ = [
     "DeviceRayleighRitzResult",
     "GeneralizedRitzStabilityError",
+    "dense_scratch_lean",
     "dense_solve_on_device",
     "generalized_rayleigh_ritz",
     "generalized_ritz_requested",

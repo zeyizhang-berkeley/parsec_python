@@ -2669,6 +2669,23 @@ Eigensolver and SCF controls (`Input/solver_options.py`, measured in the 1.5 rou
   so that their top levels converge within those cycles (`PARSEC_BAND_BUFFER`; `off` keeps the buffer of 1.5), and
   a band k-point that still misses the test is named in a WARNING of the band summary with its largest residual
   (the `nscf` output prints the residuals without one).
+- `Chebyshev_Degree: auto` (PARSEC.py; **the value of an input that writes no degree since 7 December 2026**,
+  `PARSEC_FILTER_DEGREE_AUTO=off` and `PARSEC_FORTRAN_NUMERICS=on` restore the fixed 15 of before, bit for bit) gives every later-SCF filter the degree its own spectrum
+  asks for: with `[l, u]` the unwanted interval of the pass (the SUBSPACE lower bound and the short-Lanczos upper
+  bound) and `theta_F` the highest occupied level of the step before, the filter suppresses the unwanted part of
+  that column by `cosh(m arccosh((u + l - 2 theta_F)/(u - l)))` per SCF step, and the degree is the lowest one whose
+  suppression reaches `PARSEC_FILTER_DEGREE_TARGET` (1.85, the contraction the mixer itself reaches per step),
+  clamped to 15 (the published degree, which the rule never goes below) to 60. Since the interval grows as `1/h^2`,
+  the rule keeps 15 on a soft potential at a coarse grid and raises it on a fine grid or a dense spectrum: the
+  measured values are 15 for molecules, small clusters, the nanodiamond benchmarks at `h = 0.20 A` with order 8 and
+  bulk diamond at `a/18`, 17-20 at the production grids (`h = 0.16 A`, `a/24`, order 12), 21 for a metal without
+  symmetry and 26 for the displaced MgO and copper cells of the hard-pseudopotential comparison, where it halves the
+  SCF iterations to 1 meV per atom and lowers the energy left at the default stop from 1.7 to 0.002 meV per atom.
+  A number in the input always wins. The first later pass of a loop, and a pass whose frontier moved further than
+  the gap it measures, keep the degree they were given (the gap is not resolved there); the degree the loop lowers
+  near convergence is lowered from the automatic value as from a written one. The first filter (`Chebdav_Degree`,
+  `FF_MaxIter`) is not touched: at the stronger later degree a stronger first filter saved iterations but cost more
+  than it saved (3 x 30 against 3 x 45, 3 x 65 and 2 x 65 on those cells).
 - The later-SCF Chebyshev degree may be lowered by one at the end of every iteration after the fourth (PARSEC 1.5's
   `iter > 4`; before 4 November 2026 after the fifth). `Chebyshev_Degree_Decrease_After: 5` (an extension of this port) gives the earlier rule bit
   for bit; `Convergence_Criterion_Approach` (default 100 x `Convergence_Criterion`, as PARSEC 1.4; opt-in 10 x

@@ -1525,8 +1525,9 @@ def spin_ionic_kpoint_setting() -> str:
     """``PARSEC_SPIN_IONIC_KPOINT``: ``auto`` (the default since 2026-11-21) or ``off``.
 
     ``auto``: the forces, relaxation and molecular dynamics of a collinear spin-polarized bulk cell at the Gamma point
-    that run on the Fortran-derived routines of this CLI (the default for the forces of a spin-polarized PBE cell and
-    of ``Cubic_Spline`` inputs, ``Use_Fortran_Routines: .true.``; the command line of ``main.py`` hands them here)
+    that run on the Fortran-derived routines of this CLI (the default for the forces of ``Cubic_Spline`` inputs, and
+    of a spin-polarized PBE cell under ``PARSEC_SPIN_PBE_CELL_ROUTINES=fortran``, ``Use_Fortran_Routines: .true.``;
+    the command line of ``main.py`` hands them here)
     take the 1x1x1 k-point run, whose eigenproblems the device k-point solver holds, as the single point of such a
     cell does (:func:`_gamma_spin_on_kpoint_driver`); :func:`spin_ionic_kpoint_sampling` says for which inputs.
     ``off``: the Gamma-point loop ``run_spin_scf`` with the eigensolvers of the host, as before (on A100 nodes 5 s
@@ -2516,6 +2517,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     from parsec_python.Mixer.schemes import validate_mixer_switches
     # PARSEC_FILTER_DEGREE_PLAN: the degree of each column of the later-SCF filter (Eigensolvers/filter_plan.py)
     from parsec_python.Eigensolvers.filter_plan import filter_degree_plan_setting
+    # PARSEC_FILTER_DEGREE_AUTO: the later degree of each SCF step from its spectral interval (the same module)
+    from parsec_python.Eigensolvers.filter_plan import filter_degree_auto_setting
     # PARSEC_FIRST_SOLVE_LOCKING: the converged columns of a converged first solve (Eigensolvers/filter_plan.py)
     from parsec_python.Eigensolvers.filter_plan import first_solve_locking_setting
     # PARSEC_KPOINT_FILTER_MERGE: the later k-point filter in shared launches (Eigensolvers/filter_plan.py)
@@ -2532,6 +2535,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         approach_criterion_setting()
         validate_mixer_switches()
         filter_degree_plan_setting()
+        filter_degree_auto_setting()
         first_solve_locking_setting()
         kpoint_filter_merge_setting()
     except ValueError as error:
@@ -3023,6 +3027,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             # is made, before its first solve (SCF/kpoint_solver.py; the K-point solver detail block repeats it)
             setup_notes = start_kpoint_setup_notes(log.write)
             reporter.header()
+            # The report blocks that read the atoms alone (the symmetry block, the ion-ion force table) on a
+            # thread beside the preparation below (PARSEC_OVERLAP_SETUP_REPORTS).
+            reporter.start_setup_reports()
             # What usrinputfile.F90 prints about the output keywords the input gives.
             for line in output_header_lines(
                 translation.output_files, kpoints=k_sampling is not None

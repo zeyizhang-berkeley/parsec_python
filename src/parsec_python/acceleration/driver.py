@@ -183,6 +183,12 @@ def _reference_cache_key(
     # species uses Cubic_Spline; the default up to 2026-11-22, which adds nothing: the default validated adds its name).
     if getattr(problem, "periodic_cell", None) is not None and periodic_oblique_split() != "auto":
         digest.update(f"periodic-oblique-{periodic_oblique_split()}".encode("ascii"))
+    # PARSEC_HARTREE_CG_LIMIT=fixed (the Poisson CG of a cluster keeps the default 1600 products on every grid;
+    # the prepared reference carries the limit, so a cached one must not serve the other value)
+    from ..Hartree.poisson import hartree_cg_limit_setting
+
+    if getattr(problem, "periodic_cell", None) is None and hartree_cg_limit_setting() != "grid":
+        digest.update(f"hartree-cg-limit-{hartree_cg_limit_setting()}".encode("ascii"))
     # PARSEC_PROJECTOR_TAIL other than its default auto (the projectors of the tables with a tail at rcore)
     from ..Pseudopotential.potre import PROJECTOR_TAIL_DEFAULT, projector_tail_setting
 
@@ -524,6 +530,186 @@ def _symmetry_overlap_requested() -> bool:
     ).strip().lower() not in {"0", "false", "no", "off"}
 
 
+#: Where the text of the two report notes of the detection goes in ``symmetry_detection`` while their thread runs
+#: (:class:`_DetectionNotes`); it is never printed: the preparation puts the text there
+#: (:func:`_resolve_detection_notes`) and a line that still holds it loses the mark alone.
+_DETECTION_NOTE_MARK = "\x00detection-notes\x00"
+
+
+class _DetectionNotes:
+    """The two report notes of a detection, searched on a thread of their own.
+
+    ``lost_operations_note`` and ``defect_centre_note`` describe what the atom tolerance cost the structure and
+    where a defect centre came from.  Both are reports: no number of the calculation reads them, and they search
+    the atoms against up to 48 operations with their translations, which costs seconds at tens of thousands of
+    atoms (diamond 22^3, 85,184 atoms: about 3 s of the 49 s of the preparation, with the orbit checks beside
+    them).  The thread is started where the notes were computed in line and joined at the end of the preparation,
+    behind the palette check, the sector operators and the XC evaluator; its text then takes the place of
+    :data:`_DETECTION_NOTE_MARK` in the line of the report.  It touches no device and makes no MPI call.
+    """
+
+    def __init__(self, build, stages) -> None:
+        self._stages = stages
+        self._started = perf_counter()
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="parsec-detection-notes")
+        self._future = self._executor.submit(self._run, build)
+        self._executor.shutdown(wait=False)
+        self.seconds = 0.0
+        self.wait_seconds = 0.0
+
+    def _run(self, build) -> str:
+        started = perf_counter()
+        try:
+            return build()
+        finally:
+            self.seconds = perf_counter() - started
+            self._stages.add("detection_notes", started)
+
+    def text(self) -> str:
+        """The notes, waiting for the thread; the empty string where it failed."""
+
+        started = perf_counter()
+        try:
+            return self._future.result()
+        except BaseException:  # noqa: BLE001 - a report must not end a run
+            return ""
+        finally:
+            self.wait_seconds = perf_counter() - started
+            self._stages.add("detection_notes_wait", started)
+
+    def close(self) -> None:
+        """Wait for the thread without reading what it built (the preparation leaves no thread behind)."""
+
+        self._executor.shutdown(wait=True)
+
+
+def _resolve_detection_notes(text, notes) -> str:
+    """``text`` with the mark of the notes replaced by their text (nothing where there is no mark)."""
+
+    if not isinstance(text, str) or _DETECTION_NOTE_MARK not in text:
+        return text
+    return text.replace(_DETECTION_NOTE_MARK, "" if notes is None else notes.text())
+
+
+class _OverlappedPeriodicFields:
+    """The fields of a periodic cell that only this process reads, built on a thread beside its projectors.
+
+    The local ionic potential, the starting and core densities, the Ewald ion-ion energy and the alpha-Z term are
+    read by the SCF loop of the root rank alone; the projectors, which every rank builds, do not read them
+    (``SCF/pbc.prepare_periodic_single_point`` with ``fields_beside``).  The thread is the periodic counterpart of
+    :class:`_OverlappedIonicFields` of a cluster: it touches no device and makes no MPI call, so its end leaves an
+    open graph capture valid, and the terms are the values of the same functions of the same arguments.
+    """
+
+    def __init__(self, stages) -> None:
+        self._stages = stages
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="parsec-periodic-fields")
+        self._future = None
+        self.seconds = 0.0
+        self.wait_seconds = 0.0
+
+    def start(self, build):
+        """Begin ``build`` on the thread; the return value answers ``result()`` (what ``build`` returned)."""
+
+        def run():
+            started = perf_counter()
+            try:
+                return build()
+            finally:
+                self.seconds = perf_counter() - started
+                self._stages.add("periodic_fields", started)
+
+        self._future = self._executor.submit(run)
+        self._executor.shutdown(wait=False)
+        return self
+
+    def result(self):
+        """Wait for the thread and return what it built (its error is raised here, as in line)."""
+
+        started = perf_counter()
+        try:
+            return self._future.result()
+        finally:
+            self.wait_seconds = perf_counter() - started
+            self._stages.add("periodic_fields_wait", started)
+
+    def close(self) -> None:
+        """Wait for the thread without reading what it built."""
+
+        self._executor.shutdown(wait=True)
+
+    def details(self) -> tuple[tuple[str, str], ...]:
+        return (
+            ("periodic_fields_setup", "overlapped with the projectors"),
+            ("periodic_fields_setup_seconds", f"{self.seconds:.6f}"),
+            ("periodic_fields_setup_wait_seconds", f"{self.wait_seconds:.6f}"),
+        )
+
+
+def periodic_fields_overlap_setting() -> str:
+    """``PARSEC_OVERLAP_PERIODIC_FIELDS``: ``auto`` (the default since 2026-12-07) or ``off``.
+
+    ``auto`` builds the fields of a periodic cell that only this process reads -- the local ionic potential, the
+    starting and core densities, the Ewald ion-ion energy and the alpha-Z term -- on a thread beside the kinetic
+    operator and the projectors of its preparation (:class:`_OverlappedPeriodicFields`), as the cluster route has
+    built its ionic fields since the release of 2026-10-10; ``off`` builds them in line, as before.  The terms are the values of the
+    same functions of the same arguments either way (the tests compare every array bit for bit).  A slab keeps the
+    stages in line whatever the switch says: its local potential reads the kinetic operator of the same
+    preparation.  Not for a resident process, which stores the complete system under its key.
+    """
+
+    value = os.environ.get("PARSEC_OVERLAP_PERIODIC_FIELDS", "auto").strip().lower() or "auto"
+    if value in {"1", "on", "true", "yes"}:
+        value = "auto"
+    if value in {"0", "false", "no"}:
+        value = "off"
+    if value not in {"auto", "off"}:
+        raise ValueError(f"PARSEC_OVERLAP_PERIODIC_FIELDS must be auto or off, not {value!r}")
+    return value
+
+
+def detection_notes_overlap_setting() -> str:
+    """``PARSEC_OVERLAP_DETECTION_NOTES``: ``auto`` (the default since 2026-12-07) or ``off``.
+
+    ``auto`` searches the two report notes of the symmetry detection (:class:`_DetectionNotes`) on a thread of
+    their own, whose text the preparation puts into the line of the report at its end; ``off`` searches them where
+    the detection stands, as before.  The line is the same either way.
+    """
+
+    value = os.environ.get("PARSEC_OVERLAP_DETECTION_NOTES", "auto").strip().lower() or "auto"
+    if value in {"1", "on", "true", "yes"}:
+        value = "auto"
+    if value in {"0", "false", "no"}:
+        value = "off"
+    if value not in {"auto", "off"}:
+        raise ValueError(f"PARSEC_OVERLAP_DETECTION_NOTES must be auto or off, not {value!r}")
+    return value
+
+
+def periodic_symmetry_overlap_setting() -> str:
+    """``PARSEC_OVERLAP_PERIODIC_SYMMETRY``: ``auto`` (the default since 2026-12-07) or ``off``.
+
+    ``auto``: a periodic cell whose point group the sectors take detects it, and builds the representation phases
+    of its sectors, on the thread of the symmetry maps (:class:`_OverlappedSymmetryMaps`, under
+    ``PARSEC_OVERLAP_SYMMETRY_SETUP``) from the moment its grid exists, beside the finite differences, the projectors
+    and, on the root, the ionic fields of the reference preparation, as a cluster does; the calling thread takes what
+    the thread built where it detected in line before.  Not for the fixed atoms of a relaxation (a species of their
+    own in the detection) or the frame of the grid indices of an oblique cell, which keep the detection in line.
+    ``off`` detects after the reference preparation on the calling thread, as before.  The maps are the values of
+    the same functions of the same grid and atoms either way (diamond 22^3 at Gamma, 85,184 atoms on 16 A100: about
+    11 s of the 49 s of its preparation were these stages in line).
+    """
+
+    value = os.environ.get("PARSEC_OVERLAP_PERIODIC_SYMMETRY", "auto").strip().lower() or "auto"
+    if value in {"1", "on", "true", "yes"}:
+        value = "auto"
+    if value in {"0", "false", "no"}:
+        value = "off"
+    if value not in {"auto", "off"}:
+        raise ValueError(f"PARSEC_OVERLAP_PERIODIC_SYMMETRY must be auto or off, not {value!r}")
+    return value
+
+
 def _stabilizer_symmetry_disabled() -> bool:
     """Parse ``PARSEC_ORBITAL_STABILIZER_SYMMETRY``: whether it is off."""
 
@@ -577,16 +763,20 @@ def spin_cell_group_refusal(reason: str) -> str:
     ``Use_Fortran_Routines: .false.``; ``single_sector`` below needs an unpolarized run).  ``reason`` says why this
     cell has no such group.  The runner asks this before its preparation where it knows (no symmetry, ``PARSEC_PERIODIC_SYMMETRY=off``), the
     driver before the reference preparation in the same cases and after the detection otherwise (since
-    2026-11-19; before, the message named ``PARSEC_CUPY_SINGLE_SECTOR``, which cannot help).
+    2026-11-19; before, the message named ``PARSEC_CUPY_SINGLE_SECTOR``, which cannot help).  Since 2026-12-07 the
+    single point of such a cell and a cell whose detection finds no group take that sector of the identity too
+    (``PARSEC_SPIN_IDENTITY_SECTOR=auto``, ``spin_identity_without_group``): the refusal remains for a hybrid and a
+    meta-GGA, which keep one device per basis there, and under ``off``.
     """
 
     return (
-        "a spin-polarized periodic cell runs as an MPI SCF only in the abelian sectors of its group, both channels "
-        f"divided among the ranks, and this cell has none: {reason}. Its forces, relaxations and molecular dynamics "
-        "with Use_Fortran_Routines: .false. run on the ranks with --symmetry off, both channels as one shared "
-        "sector of the identity (PARSEC_SPIN_SECTOR_FORCES=auto); "
-        "a single point runs with parsec_python/main.py, whose one process solves both channels on the full grid of "
-        "one device, or with --serial-control"
+        "a spin-polarized periodic cell runs as an MPI SCF in the abelian sectors of its group, both channels "
+        f"divided among the ranks, and this cell has none: {reason}. Without a group both channels of a native or "
+        "libxc LDA or GGA run on the ranks as one shared sector of the identity (PARSEC_SPIN_IDENTITY_SECTOR=auto; "
+        "its forces, relaxations and molecular dynamics with Use_Fortran_Routines: .false. and --symmetry off, "
+        "PARSEC_SPIN_SECTOR_FORCES=auto), but not a hybrid or a meta-GGA, nor under PARSEC_SPIN_IDENTITY_SECTOR=off; "
+        "such a single point runs with parsec_python/main.py, whose one process solves both channels on the full grid "
+        "of one device, or with --serial-control"
     )
 
 
@@ -1525,20 +1715,31 @@ def _weighted_hybrid_refusal(problem, mpi_context) -> str | None:
     of a bulk cell at the Gamma point that one process solves in the sectors (``PARSEC_GAMMA_HYBRID_SECTORS=auto``,
     :func:`_gamma_hybrid_in_sectors`): the same exchange with the operations ``r -> R r + t`` of the cell, its pair
     densities in the classes of the half-cell translations of the sectors and of the coset images
-    (``Hamiltonian/exchange_translations.py``) or in the pooled full-grid block.  The exchange service of several MPI
-    ranks (``SCF/hybrid_mpi.py``), every other periodic cell (a spin-polarized one, slabs, wires, k-points), a
+    (``Hamiltonian/exchange_translations.py``) or in the pooled full-grid block.  Since 2026-12-07
+    ``PARSEC_ORBITAL_GROUP_HYBRID_MPI=auto`` (with ``PARSEC_ORBITAL_GROUP_HYBRID=auto``) admits the hybrid of a
+    cluster on the ranks of the full-SCF runner as well: the exchange service of the ranks
+    (``SCF/hybrid_mpi.py``) builds the same weighted channels, every rank with the weights of its own reduction, and
+    a run whose guard fires is prepared again in the abelian sectors on every rank
+    (``MPISectorContext.reprepare``).  Every periodic cell on several ranks (whose service pools or gathers the
+    sector orbitals), every other periodic cell in one process (a spin-polarized one, slabs, wires, k-points), a
     meta-GGA hybrid and the units of ``PARSEC_ORBITAL_IRREPS`` keep the abelian group, as does every hybrid under
-    ``off`` and every hybrid of a cell under ``PARSEC_ORBITAL_GROUP_HYBRID_CELL=off``, as before.
+    ``off``, every hybrid of a cell under ``PARSEC_ORBITAL_GROUP_HYBRID_CELL=off`` and every hybrid on several ranks
+    under ``PARSEC_ORBITAL_GROUP_HYBRID_MPI=off``, as before.
     """
 
     from .Symmetry.axis_reflection import orbital_irreps_setting
-    from .Symmetry.weighted_inputs import weighted_input_setting
+    from .Symmetry.weighted_inputs import MPI_HYBRID_SWITCH, mpi_hybrid_setting, weighted_input_setting
 
     scf = getattr(problem, "scf", None)
     if weighted_input_setting("hybrid") == "off":
         return "a hybrid functional"
     if mpi_context is not None or bool(getattr(mpi_context, "exchange", False)):
-        return "a hybrid functional on several MPI ranks"
+        if mpi_hybrid_setting() == "off":
+            return f"a hybrid functional on several MPI ranks ({MPI_HYBRID_SWITCH}=off)"
+        if getattr(problem, "periodic_cell", None) is not None:
+            # (the service of the ranks takes a cell's sector orbitals through the gathered routes of one process,
+            # PARSEC_MPI_EXCHANGE_POOL, which the coset images of weighted sectors do not enter)
+            return "a hybrid functional of a periodic cell on several MPI ranks"
     if getattr(problem, "periodic_cell", None) is not None:
         cell_refusal = _weighted_cell_hybrid_refusal(problem)
         if cell_refusal is not None:
@@ -1614,6 +1815,88 @@ def _orbital_irreps_mode(problem, mpi_context, grid, devices: int | None) -> str
     except (AttributeError, OSError, TypeError, ValueError):
         return "off"
     return resolved_orbital_irreps(setting, devices=devices, ranks=1, basis=basis)
+
+
+def _orbital_irreps_rescue(problem, mpi_context, grid=None, *, host: bool = False) -> str | None:
+    """The units a plan of a group with an axis of order three or more may be taken with, or ``None``
+    (``irreps_rescue`` of :func:`.Symmetry.axis_reflection.detect_point_group_reduction`,
+    ``PARSEC_ORBITAL_GROUP_UNIT_GATE``).
+
+    Such a plan has no gain without its units (C3v: the mirror alone, the cost of the abelian sectors), so the
+    threshold of ``PARSEC_ORBITAL_GROUP_MAX_COST`` is applied to the units there, whatever the layout: a cell, a
+    spin-polarized channel pair and the ranks of the MPI runner take them, where the measured rule of
+    :func:`_orbital_irreps_mode` leaves the units of a plan that gains without them (Td, Oh, the cubic supercells) to
+    one GPU of one process.  ``None``, so that the plan is taken for its full group alone or not at all:
+
+    * ``PARSEC_ORBITAL_IRREPS=off`` (the sectors of before, bit for bit) and ``PARSEC_ORBITAL_GROUP_UNIT_GATE`` in
+      ``fields`` or ``off``;
+    * a first solve other than CHEBFF or CHEBDAV, whose filters do not project the units
+      (:func:`.Eigensolvers.symmetry.irrep_units_refusal` refuses them before the SCF);
+    * a hybrid, a meta-GGA, LDA+U and ``occup.in``, whose terms read every partner of a level or fill them: their
+      weighted sectors are the sectors of the plan, and the projected units of one are not measured there;
+    * ``host``: a CPU backend, whose host sectors are refused the units (``Eigensolvers/host_sectors.py``), so that
+      a plan admitted for their sake would leave such a run on the full grid instead of in the sectors of the
+      abelian route;
+    * a basis below :data:`.Symmetry.axis_reflection.ORBITAL_GROUP_UNIT_FLOOR_ENTRIES` **per device that solves it**
+      (``grid.size`` times the states of the run over the GPUs of all ranks; ``grid`` ``None``: not known, no
+      floor).  There the units of a refused plan cost more than they save (the measurements at that constant), and
+      the plan is taken for its full group alone;
+    * a cell whose detection needs the frame of its grid indices
+      (:func:`.Symmetry.oblique_frame.needs_index_frame`: an oblique cell, the general grid of the Fortran-derived
+      routines, a wire or slab whose periodic vectors are not along the axes).  There the units did not pay at any
+      size measured: graphite 6 x 6 x 1 with a substitutional nitrogen on 4 A100, seconds per SCF step of the route
+      before against the units, 0.2434 -> 0.2755 at h = 0.15 angstrom (3.1e7 basis entries per GPU), 0.3075 ->
+      0.4737 at h = 0.10 (1.0e8) and the 6 x 6 x 2 cell 0.3606 -> 0.3457 at h = 0.15 (1.2e8), with the fullest GPU
+      58 to 60 % higher in all three, while a cluster of the same group type and 8.6e7 entries per GPU gained 1.6
+      times and held less.  Such a cell takes the full group for its density, potentials and forces at the sectors
+      and cost of before (the tie of its two frames goes to the larger group,
+      :func:`.Symmetry.axis_reflection.detect_point_group_reduction`).
+    """
+
+    from .Symmetry.axis_reflection import orbital_group_unit_gate_mode, orbital_irreps_setting
+
+    setting = orbital_irreps_setting()
+    if setting == "off" or host or orbital_group_unit_gate_mode() in ("fields", "off"):
+        return None
+    scf = getattr(problem, "scf", None)
+    if scf is None:
+        return None
+    if any(bool(getattr(scf, name, False)) for name in ("is_hybrid", "is_meta_gga")):
+        return None
+    if getattr(scf, "fixed_occupations", None) is not None:
+        return None
+    if any(getattr(item, "has_hubbard", False) for item in getattr(problem, "pseudopotentials", {}).values()):
+        return None
+    if bool(getattr(mpi_context, "exchange", False)):
+        return None
+    if getattr(getattr(problem, "eigensolver", None), "method", "chebff") not in ("chebff", "chebdav"):
+        return None
+    if grid is not None:
+        from .Symmetry.axis_reflection import ORBITAL_GROUP_UNIT_FLOOR_ENTRIES
+        from .Symmetry.oblique_frame import needs_index_frame
+
+        if needs_index_frame(grid):
+            return None
+        per_device = _unit_basis_per_device(problem, grid, mpi_context)
+        if per_device is not None and per_device < ORBITAL_GROUP_UNIT_FLOOR_ENTRIES:
+            return None
+    return "split" if setting == "split" else "once"
+
+
+def _unit_basis_per_device(problem, grid, mpi_context) -> int | None:
+    """``grid.size`` times the states of ``problem`` over the GPUs of every rank (the work one device would hold),
+    or ``None`` where it cannot be counted: what
+    :data:`.Symmetry.axis_reflection.ORBITAL_GROUP_UNIT_FLOOR_ENTRIES` compares."""
+
+    from .SCF.gamma_hybrid_route import _states
+
+    try:
+        basis = int(grid.size) * int(_states(problem))
+    except (AttributeError, OSError, TypeError, ValueError, KeyError):
+        return None
+    devices = _process_device_count() or 1
+    ranks = int(getattr(mpi_context, "size", 1) or 1)
+    return max(1, basis // max(1, devices * ranks))
 
 
 _PERIODIC_HYBRID_REASON = "a hybrid functional of a periodic cell"
@@ -1729,13 +2012,16 @@ def _spin_floor_basis(problem, grid) -> int | None:
 
 
 def _kept_abelian_note(refusal) -> str | None:
-    """The NOTE of a run whose spin or ``occup.in`` keeps the abelian group by a rule of 2026-11-21 (``None`` for any
-    other ``refusal`` of :func:`_orbital_group_refusal`): ``PARSEC_ORBITAL_GROUP_MPI=off`` on several ranks, or the
-    floor of the weighted spin sectors.  The larger point group is then not looked for."""
+    """The NOTE of a run whose spin or ``occup.in`` keeps the abelian group by a rule of 2026-11-21, or whose hybrid
+    keeps it on several MPI ranks by the rule of 2026-12-07 (``None`` for any other ``refusal`` of
+    :func:`_orbital_group_refusal`): ``PARSEC_ORBITAL_GROUP_MPI=off`` or ``PARSEC_ORBITAL_GROUP_HYBRID_MPI=off`` on
+    several ranks, or the floor of the weighted spin sectors.  The larger point group is then not looked for."""
 
-    from .Symmetry.weighted_inputs import SPIN_FLOOR_SWITCH
+    from .Symmetry.weighted_inputs import MPI_HYBRID_SWITCH, SPIN_FLOOR_SWITCH
 
-    if refusal is None or not (_MPI_WEIGHTED_OFF in refusal or SPIN_FLOOR_SWITCH in refusal):
+    if refusal is None or not (
+        _MPI_WEIGHTED_OFF in refusal or SPIN_FLOOR_SWITCH in refusal or MPI_HYBRID_SWITCH in refusal
+    ):
         return None
     return (
         f"the orbitals keep the sectors of the abelian group ({refusal}); the weighted sectors of a larger point "
@@ -1938,6 +2224,25 @@ def _partner_rows_note(candidate) -> str:
     return f", {count} of them on the orbits of larger subgroups (PARSEC_ORBITAL_IRREP_ROWS)" if count else ""
 
 
+def _unit_gate_note(candidate) -> str:
+    """Why a plan with an axis of order three or more was taken (``PARSEC_ORBITAL_GROUP_UNIT_GATE``,
+    :attr:`.Symmetry.PointGroupReduction.plan_admission`); empty for a plan taken by its own rows times states."""
+
+    admission = str(getattr(candidate, "plan_admission", "cost") or "cost")
+    if admission == "units":
+        return (
+            ", a group whose one-dimensional sectors alone gain nothing (an axis of order three or more) whose units "
+            "of the irreducible representations do (PARSEC_ORBITAL_GROUP_UNIT_GATE)"
+        )
+    if admission == "fields":
+        return (
+            ", a group whose one-dimensional sectors alone gain nothing (an axis of order three or more) and whose "
+            "units this calculation does not take: the sectors of the abelian route, with the density, potentials "
+            "and forces averaged over every operation of the full group (PARSEC_ORBITAL_GROUP_UNIT_GATE)"
+        )
+    return ""
+
+
 def _symmetry_detection_text(candidate) -> str:
     """The ``symmetry_detection`` of the backend details for the group the orbitals of a run take."""
 
@@ -1959,6 +2264,7 @@ def _symmetry_detection_text(candidate) -> str:
         )
         + f"; the orbitals use the one-dimensional sectors of a subgroup of {candidate.group_order} "
         f"(weights {', '.join(str(int(w)) for w in candidate.sector_weights)})"
+        + _unit_gate_note(candidate)
         + (
             f", as {len(candidate.sector_weights)} units of the irreducible representations of the point group, "
             f"{int(np.count_nonzero(candidate.sector_projected))} of them projected (PARSEC_ORBITAL_IRREPS)"
@@ -2310,11 +2616,25 @@ class _OverlappedSymmetryMaps:
         # The units of PARSEC_ORBITAL_IRREPS for the grid :meth:`start` is given (a callable of the grid,
         # _orbital_irreps_mode; None reads the switch, whose ``auto`` is then ``off``).
         self.irreps_mode_for = None
+        # The units a plan of a group with an axis of order three or more may be taken with, for the grid
+        # :meth:`start` is given (a callable of the grid, _orbital_irreps_rescue, PARSEC_ORBITAL_GROUP_UNIT_GATE;
+        # None: such a plan is taken for its full group alone or not at all).
+        self.irreps_rescue_for = None
         # A supercell's translations of order four in the group of the weighted sectors (set by the caller:
         # .Symmetry.supercell_group.supercell_group_wanted, PARSEC_PERIODIC_SUPERCELL_GROUP).
         self.supercell_group = False
         # (a callable of the grid: the cost per solved sector of that choice, supercell_group.supercell_sector_cost)
         self.supercell_cost_for = None
+        # A periodic cell (PARSEC_OVERLAP_PERIODIC_SYMMETRY): the fixed cost of a solved sector in the choice of its
+        # weighted plan (a callable of the grid, _periodic_sector_cost; None: 0, the cost of a cluster and of an MPI
+        # run), and whether the detection of its grid is not the one the calling thread makes (a callable of the
+        # grid: the frame of the grid indices of an oblique cell, _symmetry_index_frame), where the thread does not
+        # start and the calling thread detects in line.
+        self.sector_cost_for = None
+        self.skip_for = None
+        # A cell looks for its weighted sectors also where the group about its origin is the identity alone (the
+        # calling thread's search_cell: PARSEC_PERIODIC_TRIVIAL_ORIGIN=auto).
+        self.search_trivial = False
         self.seconds = 0.0
         self.wait_seconds = 0.0
 
@@ -2337,6 +2657,9 @@ class _OverlappedSymmetryMaps:
 
         if self._executor is not None:
             raise RuntimeError("the symmetry maps of a preparation start once")
+        if callable(self.skip_for) and self.skip_for(grid):
+            # (not started: the calling thread detects in line, as before)
+            return
         wanted = self.point_group_wanted
         if wanted and callable(self.point_group_wanted_for):
             wanted = bool(self.point_group_wanted_for(grid))
@@ -2376,22 +2699,29 @@ class _OverlappedSymmetryMaps:
                 )
                 if not wait_for_group:
                     self._published.publish(candidate)
-                if point_group and candidate.group_order > 1:
+                if point_group and (candidate.group_order > 1 or self.search_trivial):
                     from .Symmetry import detect_point_group_reduction
 
                     mark = perf_counter()
                     try:
                         irreps_for = self.irreps_mode_for
                         origin = candidate
+                        # (the fixed cost of a sector of a cell in one process: the keyword of the calling thread)
+                        cost = (
+                            {"sector_cost": self.sector_cost_for(grid)} if callable(self.sector_cost_for) else {}
+                        )
                         candidate = detect_point_group_reduction(
                             grid, atoms, origin, atom_tolerance=atom_tolerance,
                             irreps=None if irreps_for is None else irreps_for(grid),
+                            irreps_rescue=(
+                                None if self.irreps_rescue_for is None else self.irreps_rescue_for(grid)),
                             supercell=self.supercell_group,
                             supercell_cost=(
                                 self.supercell_cost_for(grid)
                                 if self.supercell_group and callable(self.supercell_cost_for)
                                 else 0.0
                             ),
+                            **cost,
                         )
                         if (
                             self.supercell_group
@@ -2403,6 +2733,9 @@ class _OverlappedSymmetryMaps:
                             candidate = detect_point_group_reduction(
                                 grid, atoms, origin, atom_tolerance=atom_tolerance,
                                 irreps=None if irreps_for is None else irreps_for(grid),
+                                irreps_rescue=(
+                                    None if self.irreps_rescue_for is None else self.irreps_rescue_for(grid)),
+                                **cost,
                             )
                     except BaseException as error:
                         self._published.publish(found[0])
@@ -2542,6 +2875,9 @@ class _Preparation:
         self.stages = _PreparationStages()
         self.symmetry_reduction = _Published()
         self.symmetry_maps: _OverlappedSymmetryMaps | None = None
+        # The thread of the fields of a periodic cell that only this process reads, where one ran
+        # (_OverlappedPeriodicFields, PARSEC_OVERLAP_PERIODIC_FIELDS); for the report.
+        self.periodic_fields = None
         self._closers: list[Callable[[], None]] = []
 
     def join_on_exit(self, close: Callable[[], None]) -> None:
@@ -3223,16 +3559,38 @@ def _prepare_reference_physics(
             )
 
     if getattr(problem, "periodic_cell", None) is not None:
+        # The symmetry maps of a cell on their thread from the grid on (PARSEC_OVERLAP_PERIODIC_SYMMETRY), beside the
+        # finite differences, the projectors and the root's fields; the atoms of the detection are those of the
+        # system (a cell keeps the atoms of its problem).
+        grid_ready = None
+        maps = None if preparation is None else preparation.symmetry_maps
+        if maps is not None and not cache_capacity:
+
+            def grid_ready(grid):
+                if not maps.started:
+                    # (the weighted sectors where the caller asked for them: point_group_wanted)
+                    maps.start(grid, tuple(problem.atoms), decompose=selection.selected == "cupy")
+
         if orbital_operators_only and _periodic_operators_only_available(problem):
             # A rank that only shares the basis of the sector: grid, kinetic
             # operator and projectors alone.
-            return _prepare_periodic_orbital_operators(problem)
+            return _prepare_periodic_orbital_operators(problem, grid_ready=grid_ready)
         from .Laplacian import periodic_laplacian_builder
 
+        # The fields only this process reads (the local potential, the densities, the Ewald terms) on a thread
+        # beside its projectors, where the switch allows it (PARSEC_OVERLAP_PERIODIC_FIELDS=auto); the cluster
+        # route has had such a thread since the release of 2026-10-10.
+        fields = None
+        if periodic_fields_overlap_setting() == "auto" and preparation is not None and not cache_capacity:
+            fields = _OverlappedPeriodicFields(preparation.stages)
+            preparation.periodic_fields = fields
+            preparation.join_on_exit(fields.close)
         # the full-grid matrix of a box built when something reads it (PARSEC_PERIODIC_DEFER_LAPLACIAN): the sector
         # stencils come from the grid
         reference = prepare_reference_periodic_single_point(
-            problem, negative_laplacian_builder=periodic_laplacian_builder()
+            problem, negative_laplacian_builder=periodic_laplacian_builder(),
+            **({} if grid_ready is None else {"grid_ready": grid_ready}),
+            **({} if fields is None else {"fields_beside": fields.start}),
         )
         if cache_key is not None:
             _remember_reference(cache_key, reference, cache_capacity)
@@ -3394,7 +3752,7 @@ def _periodic_operators_only_available(problem) -> bool:
     )
 
 
-def _prepare_periodic_orbital_operators(problem):
+def _prepare_periodic_orbital_operators(problem, grid_ready=None):
     """The orbital operators of a bulk cell for a rank that shares the basis of its sector.
 
     The steps of :func:`parsec_python.SCF.pbc.prepare_periodic_single_point`
@@ -3405,7 +3763,8 @@ def _prepare_periodic_orbital_operators(problem):
     operator and the projectors are those of the full preparation element for
     element.  What only the SCF loop of the root reads (the gradient matrices,
     the local ionic potential, the starting and core densities, the Ewald
-    energies) is not built: ``None``, and NaN for the energies.
+    energies) is not built: ``None``, and NaN for the energies.  ``grid_ready(grid)`` is called as the full
+    preparation calls it (``prepare_periodic_single_point``), right after the grid.
     """
 
     from parsec_python.SCF import pbc as periodic
@@ -3423,6 +3782,8 @@ def _prepare_periodic_orbital_operators(problem):
     stage = perf_counter()
     grid = periodic.build_periodic_grid(problem.periodic_cell, problem.grid)
     grid_seconds = perf_counter() - stage
+    if grid_ready is not None:
+        grid_ready(grid)
     # the tables of the full preparation (PARSEC_LOCAL_FILTER), for whatever a rank reads of the local potential
     pseudopotentials = periodic.apply_local_filters(pseudopotentials, problem.pseudopotentials, grid)
     lattice_vectors = problem.periodic_cell.lattice_vectors
@@ -5141,6 +5502,7 @@ def prepare_single_point(
     symmetry_cache_directory: os.PathLike[str] | str | None = None,
     mpi_context=None,
     spin_identity_sector: bool = False,
+    spin_identity_without_group: bool = False,
     symmetry_fixed_atoms=None,
     symmetry_constraints: tuple = (),
     sector_forces: bool = False,
@@ -5185,6 +5547,14 @@ def prepare_single_point(
     basis the GPUs of the process share, or the ranks of ``mpi_context``,
     without a symmetry guard: the full grid that :class:`_SpinSectorFallback`
     gives a run whose guard fired under ``PARSEC_SPIN_FALLBACK_SHARED``.
+    ``spin_identity_without_group`` (a spin-polarized ``problem`` with an
+    ``mpi_context``; the full-SCF runner under ``PARSEC_SPIN_IDENTITY_SECTOR=auto``,
+    since 2026-12-07): where this preparation finds no group of more than one
+    operation (a detection that finds none, ``PARSEC_PERIODIC_SYMMETRY=off``),
+    both channels as that sector of the identity, whose basis the ranks share
+    where the layout of ``mpi_context`` lets them, instead of the refusal of a
+    spin run without sectors (:func:`spin_cell_group_refusal`); a group that is
+    found keeps its sectors and guard.
     ``symmetry_fixed_atoms`` (one flag per atom, ``True`` for an atom that
     ``Move_Flag`` fixes; :func:`parsec_python.Relaxation.run.symmetry_fixed_atoms`)
     has the detection take the fixed atoms as a species of their own, so
@@ -5230,6 +5600,7 @@ def prepare_single_point(
             mpi_context=mpi_context,
             preparation=preparation,
             spin_identity_sector=spin_identity_sector,
+            spin_identity_without_group=bool(spin_identity_without_group),
             symmetry_fixed_atoms=symmetry_fixed_atoms,
             symmetry_constraints=tuple(symmetry_constraints),
             sector_forces=bool(sector_forces),
@@ -5537,6 +5908,7 @@ def _prepare_single_point(
     mpi_context,
     preparation: _Preparation,
     spin_identity_sector: bool = False,
+    spin_identity_without_group: bool = False,
     symmetry_fixed_atoms=None,
     symmetry_constraints: tuple = (),
     sector_forces: bool = False,
@@ -5666,6 +6038,11 @@ def _prepare_single_point(
     # PARSEC_PERIODIC_SYMMETRY_CENTRE, PARSEC_PERIODIC_DEFECT_CENTRE, PARSEC_PERIODIC_ABELIAN_TRANSLATIONS,
     # PARSEC_ORBITAL_IRREPS)
     atom_tolerance = symmetry_atom_tolerance()
+    from .Symmetry.axis_reflection import symmetry_query_workers
+
+    # (and PARSEC_SYMMETRY_QUERY_WORKERS, the workers of the large k-d tree queries of a detection: read here so
+    # that a value it does not know is refused in every run, before anything is built)
+    symmetry_query_workers()
     # (and PARSEC_SECTOR_ORBITS_EXACT, whether a structure that keeps the group only within a loose tolerance takes
     # the projectors of one atom per orbit)
     sector_orbits_exact_setting()
@@ -5902,6 +6279,8 @@ def _prepare_single_point(
         # (the one sector of the identity of both channels that the runner's ranks prepare for spin moves without
         # a point group or after a spin guard fired, spin_identity_sector: it takes no group by design)
         and not spin_identity_sector
+        # (nor a run that takes that sector where it finds no group, PARSEC_SPIN_IDENTITY_SECTOR=auto: below)
+        and not spin_identity_without_group
     ):
         # Without a detection the cell takes no group, and the identity sector of the ranks takes no spin channels:
         # refused before the reference is prepared.
@@ -5976,16 +6355,25 @@ def _prepare_single_point(
     shared_ritz_pipeline = ritz_pipeline()
     shared_exchange_copies = "strided" if strided_exchange_requested() else "packed"
     # A hybrid on a CPU backend (the host Fock loop, PARSEC_CPU_HYBRID_SECTORS) keeps the abelian group
-    # (_orbital_group_refusal); decided from the backend the run resolves to.
+    # (_orbital_group_refusal), and a CPU backend takes no units of PARSEC_ORBITAL_IRREPS at all
+    # (_orbital_irreps_rescue; the host sectors are refused them, Eigensolvers/host_sectors.py, and a plan admitted
+    # for their sake would leave such a run on the full grid): decided from the backend the run resolves to, here so
+    # that the thread of the maps and the detection in line decide alike.
     host_backend = False
-    if bool(getattr(getattr(problem, "scf", None), "is_hybrid", False)):
-        try:
-            from .backends.selection import resolve_backend as _resolve_backend
+    try:
+        from .backends.selection import resolve_backend as _resolve_backend
 
-            host_backend = _resolve_backend(backend, problem).selected != "cupy"
-        except Exception:  # (a backend that cannot be resolved is refused later, with its reason)
-            host_backend = False
-    if is_periodic or symmetry_mode == "off":
+        host_backend = _resolve_backend(backend, problem).selected != "cupy"
+    except Exception:  # (a backend that cannot be resolved is refused later, with its reason)
+        host_backend = False
+    # A periodic cell whose point group the sectors take detects it on the thread of the maps too, from its grid on
+    # (PARSEC_OVERLAP_PERIODIC_SYMMETRY=auto; off detects it in line after the reference preparation, as before), but
+    # not with the fixed atoms of a relaxation (a species of their own in the detection) or in the frame of the grid
+    # indices of an oblique cell (skip_for below).  Its ionic fields keep the sums over the whole cell either way.
+    # (read in every run, so that a value it does not know is refused)
+    periodic_overlap = periodic_symmetry_overlap_setting()
+    periodic_maps = is_periodic and periodic_symmetry and symmetry_fixed_atoms is None and periodic_overlap == "auto"
+    if (is_periodic and not periodic_maps) or symmetry_mode == "off":
         # No symmetry is looked for: nobody waits for a reduction.  (A
         # periodic cell detects its point group in line below; its ionic
         # fields keep the sums over the whole cell.)
@@ -6022,9 +6410,25 @@ def _prepare_single_point(
         preparation.symmetry_maps.irreps_mode_for = lambda grid: _orbital_irreps_mode(
             problem, mpi_context, grid, process_devices_for_irreps
         )
+        # (the units a plan with an axis of order three or more may be taken with, as in line)
+        preparation.symmetry_maps.irreps_rescue_for = lambda grid: _orbital_irreps_rescue(
+            problem, mpi_context, grid, host=host_backend
+        )
         if mpi_context is not None:
             preparation.symmetry_maps.ranks_divide = lambda reduction: _ranks_divide_sectors(reduction, mpi_context)
         preparation.symmetry_maps.fixed_atoms = symmetry_fixed_atoms
+        if is_periodic:
+            # the keywords of the detection in line below: the fixed cost of a sector, the cells whose detection
+            # takes the frame of their grid indices (detected in line), the search where the origin keeps no group
+            from types import SimpleNamespace
+
+            preparation.symmetry_maps.sector_cost_for = lambda grid: _periodic_sector_cost(
+                problem, SimpleNamespace(grid=grid), mpi_context
+            )
+            preparation.symmetry_maps.skip_for = lambda grid: (
+                _symmetry_index_frame(grid, problem, mpi_context) is not None
+            )
+            preparation.symmetry_maps.search_trivial = trivial_origin_mode == "auto"
         preparation.join_on_exit(preparation.symmetry_maps.close)
     selection, reference, preparation_overlap = _resolve_and_prepare_reference(
         problem,
@@ -6054,6 +6458,9 @@ def _prepare_single_point(
     symmetry_representation_cache_info = None
     detected_group_order = 1
     symmetry_detection = "disabled by option"
+    # The thread of the two report notes of the detection, where it runs (PARSEC_OVERLAP_DETECTION_NOTES=auto):
+    # their text takes the place of _DETECTION_NOTE_MARK in symmetry_detection at the end of the preparation.
+    detection_note_thread = None
     undivided_note = None
     # (the NOTE of a spin or occup.in run that keeps the abelian group by PARSEC_ORBITAL_GROUP_MPI=off or the floor of
     # PARSEC_ORBITAL_GROUP_SPIN_FLOOR: _kept_abelian_note)
@@ -6139,6 +6546,9 @@ def _prepare_single_point(
             symmetry_frame = (
                 _symmetry_index_frame(reference.grid, problem, mpi_context) if is_periodic else None
             )
+            if symmetry_frame is not None:
+                # (the thread of the maps detects on the grid itself: a frame is detected in line)
+                maps_beside = False
             detection_grid = reference.grid if symmetry_frame is None else symmetry_frame.frame_grid
             frame_atoms = detection_atoms if symmetry_frame is None else symmetry_frame.atoms(detection_atoms)
             frame_tolerance = atom_tolerance if symmetry_frame is None else symmetry_frame.tolerance(atom_tolerance)
@@ -6204,6 +6614,10 @@ def _prepare_single_point(
                         sector_cost=_periodic_sector_cost(problem, reference, mpi_context) if is_periodic else 0.0,
                         # the units of PARSEC_ORBITAL_IRREPS for this input and layout
                         irreps=_orbital_irreps_mode(problem, mpi_context, reference.grid, process_devices_for_irreps),
+                        # the units a plan with an axis of order three or more may be taken with
+                        # (PARSEC_ORBITAL_GROUP_UNIT_GATE)
+                        irreps_rescue=_orbital_irreps_rescue(
+                            problem, mpi_context, reference.grid, host=host_backend),
                     )
                     # a supercell's translations of order four (PARSEC_PERIODIC_SUPERCELL_GROUP)
                     supercell = bool(is_periodic and supercell_group_wanted(problem, spin_polarized, mpi_context))
@@ -6300,55 +6714,67 @@ def _prepare_single_point(
             from .Symmetry.axis_reflection import LOOSE_ATOM_TOLERANCE, lost_operations_note
 
             # Operations the atoms keep only to more than the atom tolerance (PARSEC_SYMMETRY_ATOM_TOLERANCE):
-            # said in the report, since the positions are not symmetrized.
-            try:
-                lost_note = lost_operations_note(
-                    detection_grid,
-                    frame_atoms,
-                    candidate,
-                    atom_tolerance=frame_tolerance,
-                    **(
-                        {}
-                        if symmetry_frame is None
-                        else {
-                            # (the frame's units in the search, bohr in the line)
-                            "loose_tolerance": symmetry_frame.tolerance(LOOSE_ATOM_TOLERANCE),
-                            "frame": symmetry_frame,
-                            "reported_tolerances": (atom_tolerance, LOOSE_ATOM_TOLERANCE),
-                        }
-                    ),
-                )
-            except (ValueError, RuntimeError, AttributeError):
-                lost_note = None
-            if lost_note is not None:
-                symmetry_detection += "; " + lost_note
-            if (
-                is_periodic
-                and candidate.group_order > 1
-                and (
-                    getattr(candidate, "full_translations", None) is not None
-                    or getattr(candidate, "translations", None) is not None
-                )
-            ):
-                from .Symmetry.axis_reflection import defect_centre_note
+            # said in the report, since the positions are not symmetrized.  And, for a cell whose group holds
+            # translations, the site a defect centre came from (PARSEC_PERIODIC_DEFECT_CENTRE).  Both are reports
+            # of the detection, searched over the atoms: on a thread of their own
+            # (PARSEC_OVERLAP_DETECTION_NOTES=auto), whose text takes the place of a mark in the line and is put
+            # there at the end of the preparation (_resolve_detection_notes); off computes them here, as before.
+            defect_atoms = (
+                getattr(reference, "atoms", ())
+                if symmetry_frame is None
+                else symmetry_frame.atoms(getattr(reference, "atoms", ()))
+            )
+            frame_keywords = (
+                {}
+                if symmetry_frame is None
+                else {
+                    # (the frame's units in the search, bohr in the line)
+                    "loose_tolerance": symmetry_frame.tolerance(LOOSE_ATOM_TOLERANCE),
+                    "frame": symmetry_frame,
+                    "reported_tolerances": (atom_tolerance, LOOSE_ATOM_TOLERANCE),
+                }
+            )
 
-                # A group whose operations about a defect came from its rarest atom environment
-                # (PARSEC_PERIODIC_DEFECT_CENTRE): named with the site, since it is not the origin of the cell.
+            def detection_notes() -> str:
+                """The two report notes of the detection, in the order they are appended in line."""
+
+                parts = []
                 try:
-                    defect_note = defect_centre_note(
-                        detection_grid,
-                        (
-                            getattr(reference, "atoms", ())
-                            if symmetry_frame is None
-                            else symmetry_frame.atoms(getattr(reference, "atoms", ()))
-                        ),
-                        atom_tolerance=frame_tolerance,
-                        frame=symmetry_frame,
+                    note = lost_operations_note(
+                        detection_grid, frame_atoms, candidate, atom_tolerance=frame_tolerance, **frame_keywords
                     )
                 except (ValueError, RuntimeError, AttributeError):
-                    defect_note = None
-                if defect_note is not None:
-                    symmetry_detection += "; " + defect_note
+                    note = None
+                if note is not None:
+                    parts.append(note)
+                if (
+                    is_periodic
+                    and candidate.group_order > 1
+                    and (
+                        getattr(candidate, "full_translations", None) is not None
+                        or getattr(candidate, "translations", None) is not None
+                    )
+                ):
+                    from .Symmetry.axis_reflection import defect_centre_note
+
+                    # A group whose operations about a defect came from its rarest atom environment
+                    # (PARSEC_PERIODIC_DEFECT_CENTRE): named with the site, since it is not the origin of the cell.
+                    try:
+                        note = defect_centre_note(
+                            detection_grid, defect_atoms, atom_tolerance=frame_tolerance, frame=symmetry_frame
+                        )
+                    except (ValueError, RuntimeError, AttributeError):
+                        note = None
+                    if note is not None:
+                        parts.append(note)
+                return "".join("; " + part for part in parts)
+
+            if detection_notes_overlap_setting() == "auto":
+                detection_note_thread = _DetectionNotes(detection_notes, stages)
+                preparation.join_on_exit(detection_note_thread.close)
+                symmetry_detection += _DETECTION_NOTE_MARK
+            else:
+                symmetry_detection += detection_notes()
             if undivided_note is not None:
                 symmetry_detection += "; " + undivided_note
             if symmetry_fixed_atoms is not None:
@@ -6525,6 +6951,21 @@ def _prepare_single_point(
     from .Eigensolvers.symmetry import identity_sector_states_setting
 
     identity_sector_states_setting()
+    # A spin-polarized run of the runner's ranks that found no group here (PARSEC_SPIN_IDENTITY_SECTOR=auto, since
+    # 2026-12-07: the runner asks for it, spin_identity_without_group): both channels as one sector of the identity
+    # whose basis the ranks share, as its forces and moves without a group take it, instead of the refusals below.
+    # Its layout is checked as an unpolarized run's without a group (single_sector_layout_refusal, below).
+    spin_identity_found = bool(
+        spin_identity_without_group
+        and not spin_identity_sector
+        and spin_polarized
+        and mpi_context is not None
+        and symmetry_reduction is None
+        and selection.selected == "cupy"
+        and not getattr(reference.grid, "is_general_periodic", False)
+    )
+    if spin_identity_found:
+        spin_identity_sector = True
     # (the full grid of both spin channels of a fallback, shared: spin_identity_sector)
     single_sector = (spin_identity_sector and symmetry_reduction is None and selection.selected == "cupy") or (
         (
@@ -6558,7 +6999,8 @@ def _prepare_single_point(
         # the CUDA work of the preparation, with the reason of a spin cell (single_sector takes no spin channels).
         raise ValueError(
             spin_cell_group_refusal(
-                f"it keeps no group of more than one operation here (symmetry_detection: {symmetry_detection})"
+                "it keeps no group of more than one operation here (symmetry_detection: "
+                f"{_resolve_detection_notes(symmetry_detection, detection_note_thread)})"
             )
         )
     if is_periodic and mpi_context is not None and not single_sector and symmetry_reduction is None:
@@ -6574,13 +7016,14 @@ def _prepare_single_point(
             )
             + ": run it with parsec_python/main.py"
         )
-    if single_sector and mpi_context is not None and not spin_identity_sector:
+    if single_sector and mpi_context is not None and (not spin_identity_sector or spin_identity_found):
         # One sector shared by ranks that hold the GPUs of a node each would lie on the first GPU of every rank
         # (experimental/mpi_scf.single_sector_layout_refusal, PARSEC_SINGLE_SECTOR_NODE_LAYOUT): refused here, right
         # after the detection that found no group, before the sectors are built.  Not the shared full grid of a
         # spin guard fallback (spin_identity_sector, PARSEC_SPIN_FALLBACK_SHARED): its plan counts one GPU per rank
         # already, it replaces the full grid of the root's one GPU of before, and refusing it would discard the
-        # sector SCF that ran first (MPISectorContext.spin_fallback_layout exempts it in configure as well).
+        # sector SCF that ran first (MPISectorContext.spin_fallback_layout exempts it in configure as well). A spin run
+        # that found no group here (spin_identity_found) is checked as an unpolarized one: nothing ran before it.
         layout_refusal = getattr(mpi_context, "single_sector_layout_refusal", None)
         if callable(layout_refusal):
             from .Eigensolvers.symmetry import selected_device_ids
@@ -6597,7 +7040,16 @@ def _prepare_single_point(
         symmetry_detection = (
             f"{symmetry_detection}; one sector of the identity "
             + (
-                "for both spin channels, its basis shared by "
+                "for both spin channels, its basis shared by the MPI ranks (no group of more than one operation; "
+                "PARSEC_SPIN_IDENTITY_SECTOR=auto)"
+                if spin_identity_found
+                # (the runner's ranks without a group by request: --symmetry off, PARSEC_SPIN_SECTOR_FORCES for
+                # forces and moves, PARSEC_SPIN_IDENTITY_SECTOR for a single point; not a guard fallback, whose
+                # reprepare sets spin_fallback_layout)
+                else "for both spin channels, its basis shared by the MPI ranks (a run without a point group: "
+                "--symmetry off or forces and moves that take none)"
+                if mpi_context is not None and not getattr(mpi_context, "spin_fallback_layout", False)
+                else "for both spin channels, its basis shared by "
                 + ("the MPI ranks" if mpi_context is not None else "the GPUs of the process")
                 + " (the full grid of both spin channels where one device would not hold it, "
                 "PARSEC_SPIN_FALLBACK_SHARED)"
@@ -7306,7 +7758,14 @@ def _prepare_single_point(
 
     if not host_sectors:
         # (the reference eigensolver of the sectors of a CPU backend starts as the CPU full grid does)
+        # Its own stage, so that the cost does not fall into the unattributed remainder of the preparation: the
+        # work here is on the HOST (the radial tables of the species and the switch reads of
+        # ``atomic_start_source``; no device allocation and no kernel), and the device block of the start is built
+        # at the first solve, where the eigensolver's own counters already name it (`orbitals ... s`,
+        # `Ritz step ... s`).  Attributed because the gate's default makes this path the usual one.
+        stage_started = perf_counter()
         attach_atomic_start(implementation, reference, orbital_decomposition, mpi_context=mpi_context)
+        stages.add("atomic_start_source", stage_started)
 
     if ionic_fields is not None and ionic_fields.started:
         # The XC evaluator below is the first reader of an ionic field, and
@@ -8270,7 +8729,9 @@ def _prepare_single_point(
             f"{preparation_overlap['backend_reference_overlapped_seconds']:.6f}",
         ),
         ("symmetry_mode", symmetry_mode),
-        ("symmetry_detection", symmetry_detection),
+        # The two report notes of the detection, where their thread searched them (PARSEC_OVERLAP_DETECTION_NOTES):
+        # joined here, at the end of the preparation, and put where the detection would have written them.
+        ("symmetry_detection", _resolve_detection_notes(symmetry_detection, detection_note_thread)),
         ("detected_symmetry_group_order", str(detected_group_order)),
         (
             # PARSEC_SYMMETRY_FAST_MAPS, where symmetry maps were built.
@@ -8339,6 +8800,16 @@ def _prepare_single_point(
             else (("ionic_setup", "inline"),)
             if ionic_fields is None
             else ionic_fields.details()
+        ),
+        # A periodic cell: the fields only this process reads, on their thread beside the projectors
+        # (PARSEC_OVERLAP_PERIODIC_FIELDS; nothing for a cluster, whose ionic_setup above says it, and nothing for
+        # a rank that builds no field).
+        *(
+            preparation.periodic_fields.details()
+            if is_periodic and not sector_worker and preparation.periodic_fields is not None
+            else (("periodic_fields_setup", "inline"),)
+            if is_periodic and not sector_worker
+            else ()
         ),
         ("hartree_backend", "cupy-boundary/cupy-linear"
          if boundary_on_gpu and hartree_linear_backend == "cupy"
@@ -10972,6 +11443,12 @@ class _SpinSectorFallback:
         to prepare the same input in the abelian sectors (:meth:`.experimental.mpi_scf.MPISectorContext.reprepare`),
         so that every rank configures the sectors of the same plan again, and its own densities are summed over the
         ranks, as the runner set up those of the first preparation.
+
+        A hybrid that left the weighted sectors (``PARSEC_ORBITAL_GROUP_HYBRID_MPI``) first lets the exchange of
+        every rank go, as :meth:`replace_with_full_grid` does: the channels, the replicas of the other ranks'
+        orbitals and the parts of ``W`` their builds left would otherwise be held on the devices while the
+        abelian sectors are prepared on them (the root's own handles are gone with the frames of the Fock loop,
+        but the workers free theirs only with a command).
         """
 
         import gc
@@ -10981,6 +11458,14 @@ class _SpinSectorFallback:
         from .Symmetry.weighted_inputs import abelian_orbitals
 
         problem = self._problem_of(system, full_grid=False)
+        exchange = getattr(system, "exchange_device", None)
+        if exchange is not None and self.mpi_context is not None:
+            exchange.bind(None)
+            release = getattr(exchange, "release_build_memory", None)
+            if callable(release):
+                release(final=True)
+            exchange._solvers.clear()
+            exchange.expansions.clear()
         sectors = getattr(system.backend, "symmetry_eigensolver", None)
         if sectors is not None:
             if self.spin and getattr(sectors, "spin_channel_count", 1) == 2:

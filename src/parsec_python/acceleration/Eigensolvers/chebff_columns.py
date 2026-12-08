@@ -70,7 +70,7 @@ from parsec_python.Eigensolvers.filter_plan import (
     later_filter_blocks,
 )
 from parsec_python.Eigensolvers.spectral_bounds import bound_request
-from parsec_python.Eigensolvers.subspace import _adapt_polynomial_degree, subspace_filter_bounds
+from parsec_python.Eigensolvers.subspace import subspace_filter_bounds, subspace_filter_degree
 
 from ..backends.device_checks import all_finite
 from .chebff_spinor import (
@@ -1633,7 +1633,8 @@ def solve_column_eigval(
             state.first_filter,
             _Bounds(upper, smallest, middle),
         )
-        degree = _adapt_polynomial_degree(subspace.polynomial_degree, lower_bound, upper_bound)
+        degree = subspace_filter_degree(subspace, subspace.polynomial_degree, lower_bound, upper_bound,
+                                        first_pass=state.first_filter)
         # PARSEC's split, or the degrees of the Ritz values (PARSEC_FILTER_DEGREE_PLAN=rate; the same on every rank:
         # the saved Ritz values and the bounds are the pool's)
         blocks = later_filter_blocks(

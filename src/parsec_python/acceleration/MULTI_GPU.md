@@ -101,7 +101,40 @@ srun -N "$N" -n "$N" --ntasks-per-node=1 -c 32 --cpu-bind=cores \
 
 `scripts/run_multi_gpu_scf.sh` in the repository root holds these settings
 and the `srun` line: `scripts/run_multi_gpu_scf.sh [--nodes N]
-[--gpus-per-node G] parsec.in NEW_DIRECTORY`. It also sets
+[--gpus-per-node G] parsec.in NEW_DIRECTORY`.
+
+**The layout of several nodes is chosen from the input since 2026-12-07.**
+One rank per node drives the GPUs of its node and owns one symmetry sector or
+more; one rank per GPU (`--rank-per-gpu`) lets groups of ranks share the
+sectors over every GPU of every node. The first is faster where the nodes
+divide the sectors (nanodiamond k16 on 16 A100: 104.6 s against 165.8 s) and
+holds a sector that one rank per GPU of the same node count cannot (k18 on
+16 A100); the second is what a run with fewer sectors than nodes needs
+(molecular dynamics of a 1,095-atom cluster on 16 A100: 5.98 s per step
+against 11.45 s, and k18 on 32 A100: 202.5 s against 319.4 s with
+`PARSEC_MPI_NESTED_SHARING=groups`, where the default layout drops the
+weighted sectors). Without a flag the script now counts the commuting
+operations `diag(+-1, +-1, +-1)` that carry the atoms onto atoms of their
+species -- the group the solver keeps where the weighted sectors do not
+divide the ranks (a nanodiamond of the `T_d` series: four; a cubic cell about
+its origin: four; MgO: eight; the atoms `Move_Flag` fixes count as a species
+of their own) -- and takes one rank per node where they are at least the node
+count, one rank per GPU otherwise. Molecular dynamics, manual movements,
+`Ignore_Symmetry` and movable flags that leave no point group take one rank
+per GPU at once; a hybrid functional keeps one rank per node (its exchange
+runs on every GPU of every rank in either layout); and a node whose host
+memory four ranks would fill keeps one rank per node as well (the estimate of
+`benchmarks/launch_layout.py`: 0.24 GiB per million grid points and 0.105 GiB
+per thousand atoms a rank, which reproduces the measured 24.0, 13.8 and
+37.2 GiB a rank of diamond 22^3, k18 and diamond 26^3 within 7 %). The script
+prints the layout it chose and why. `--rank-per-gpu`, `--rank-per-node` and
+`PARSEC_LAUNCH_LAYOUT=node|gpu|auto` name one instead; both layouts give the
+same energies up to the order of their MPI sums (diamond 22^3:
+-971396.4386707102 Ry either way). The choice reads the input alone, outside
+the `srun` step, and costs 1 to 4 s of the launch at tens of thousands of
+atoms.
+
+The script also sets
 `MPICH_OFI_NIC_POLICY=GPU` for Cray MPICH, as the launch environment of the
 series did, and leaves the storage of the sector states and their
 allocator unset. Launched through it, six
@@ -787,9 +820,22 @@ every rank and runs the runner, `summarize_timing.py` reads `timing.json`):
   (`PARSEC_MPI_SHARED_EIGH_HELPER`, the same bits). 8,000 atoms (16,006
   states) then hold 60.5 GiB of arrays at the fullest GPU instead of 70.1
   (the root held the eigensolver's copy and work, the whitened matrix of the
-  previous step and the Cholesky factor beside its share). The planner
-  counts the block route as one share, the buffers and eleven `m x m` arrays
-  (it counted four shares, which sent 5,832 atoms to the direct allocator);
+  previous step and the Cholesky factor beside its share).
+  Since 2026-12-07 the coefficients are broadcast in the memory of the pair's
+  second matrix (`PARSEC_MPI_SHARED_COEFFICIENT_BUFFER=pair`, the column
+  order of the rounds gathered into that write) and the small solve takes the
+  lean scratch (`PARSEC_CUPY_RITZ_DENSE_SCRATCH=lean`), so that of a Ritz
+  step every rank holds the summed pair (two `m x m`), the root beside it the
+  factor and the eigenvectors, and the condition helper and the eigh helper
+  the work array of cuSOLVER's `syevd` (four more, for the values alone as
+  for the vectors): the fullest device of a run without symmetry is a helper.
+  Measured peaks of the 8,800-atom diamond cell with every atom displaced
+  (17,606 states, 16 A100, one rank per GPU) before that change: the two
+  helpers 76,299 MiB, the root 74,025, the plain ranks 70,009, of which
+  52.6 GiB is this rank's share of the basis.
+  The planner counts the block route as one share, the buffers and nine
+  `m x m` arrays (eleven before that change; it counted four shares, which
+  sent 5,832 atoms to the direct allocator);
   with the pool it then keeps, same nodes against the head before: 4,096
   atoms 23.5 -> 21.5 GiB, 136.8 -> 136.7 s; 5,832 atoms 40.4 -> 38.3 GiB,
   306.9 -> 302.7 s (the direct allocator: 35.3 GiB, 306.6 s); 8,000 atoms
@@ -1825,7 +1871,14 @@ there: smaller sectors are solved faster whole on disjoint GPUs. Since
 groups fit the GPUs (`PARSEC_CUPY_SECTOR_POOL_MIN_GAIN=auto`), each sector
 whole on its GPU with the pseudo-atomic start of one GPU, and takes the pool
 only where they do not fit; a sector whose basis the GPUs share takes the
-start as well (`PARSEC_ATOMIC_START_DEVICE_GROUPS`). The MPI runner
+start as well (`PARSEC_ATOMIC_START_DEVICE_GROUPS`). Since 2026-12-07 the one
+sector of the identity of a structure without a point group takes the
+pseudo-atomic start in the MPI runner too, on either layout: the ranks that
+share it one device each, and the device threads of a rank that spreads it
+over the GPUs of its node, form the start together on their communicator
+(`Eigensolvers/atomic_start.shared_atomic_start`,
+`mpi_nested_basis.NestedShardGroup.atomic_trial_basis`); a run with sectors
+keeps the random start there, as before. The MPI runner
 (`benchmarks/mpi_full_scf.py`, one rank per node) divides the devices of a
 rank among the sectors it owns by the same rule, and since 2026-11-21 with
 the floor where the start vectors are drawn on the GPU or the distributed
@@ -1938,6 +1991,46 @@ whole k04 run 386 -> 100 s (one GPU) and 111 -> 38 s (four), k05 1174 -> 277 s
 (four); peak device memory lower in every case. Energies agree with the
 full-grid path within the round-off of the Kronecker solver (1e-11 to 8e-10
 Ry, `acceleration/benchmarks/exchange_parity.py` for the builds alone).
+
+The work arrays of those class solves are **taken once per build and
+reused** (`PARSEC_CUPY_EXCHANGE_SCRATCH=0` takes them per solve, as before
+2026-12-07): one `Hartree/kronecker.SolveScratch` per device, made at the
+first solve of a build and dropped with the stream's pool blocks when the
+build ends (`DevicePairSolvers.scratch`, `release_blocks`), holds the class
+densities of a chunk, the two box-sized buffers of the transforms, the
+potentials of each class, the moments and the face correction, and the
+coset form of a tile's two blocks with their accumulated `W` and the folded
+part. Every buffer begins at the base pointer of an allocation of its own
+and each matrix product is written into it with `matmul(out=)`, so the
+solve makes the same cuBLAS calls on the same shapes with the same
+alignment: the operator is bit-identical either way (a build of the device
+test's case asks for 121 arrays of 4 KiB or more instead of 1,035). Why it
+matters: where the eigensolver's large-problem rule has switched the CuPy
+memory pool off for the process (`PARSEC_CUPY_LARGE_PROBLEM_ALLOCATOR`, at
+0.974 of a device's memory), every one of those arrays was a `cudaMalloc`
+and a synchronizing `cudaFree` -- 53,516 class solves per build for the
+3,091-atom hybrid cluster, whose build took 5,572.6 s instead of the 654.2 s
+of the same build with a pool. On one A100 with 27 GiB of ballast the class
+solve of that cluster takes 416.2 microseconds per density with the raw
+allocator and the scratch against 413.5 with the pool (714.8 with the raw
+allocator and no scratch), so the allocator no longer decides the rate. A
+solve also holds two box-sized buffers where three transform temporaries
+used to be live at once, so the peak of a build is lower, not higher.
+
+A block of orbitals that a tile needs from a basis on **another device of
+the same rank** is copied there on the stream of the tile, and that copy is
+**waited for where it is issued** (`OrbitalSector.columns`). The call is the
+only context that knows the read is outstanding: the device that owns the
+source releases its own blocks from its own thread, and a `cudaFree` waits
+for the work of the device it is called on, not for a copy another device's
+stream is running on that memory. Behind a memory pool nothing goes back to
+the driver and the window cannot open; where the large-problem rule has
+switched the pool off, the first exchange build of the 3,091-atom cluster on
+16 A100 failed with `cudaErrorLaunchFailure` on every rank until this wait
+was added (2026-12-07). It costs no overlap -- the next operation on that
+stream reads the block -- and the periodic route (`_rows_on` of
+`Hamiltonian/bloch_exchange_device.py`) and the delivery of a tile's result
+have always waited in the same place.
 
 The fields of an SCF step (the Hartree solve, the exchange-correlation
 potential, the mixer and the energies) run on the root rank while the other

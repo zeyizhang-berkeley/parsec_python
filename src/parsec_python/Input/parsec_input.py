@@ -73,6 +73,7 @@ from . import routines as _routines_module
 from .routines import RoutineChoice, UseFortranRoutines, decide_routines
 from .solver_options import SOLVER_KEYS as _SOLVER_1P5_KEYS, read_solver_options
 from .first_solve_default import default_first_solve as _default_first_solve
+from ..Eigensolvers.filter_plan import filter_degree_auto_setting as _filter_degree_auto_setting
 from ..MLDensity.field import normalize_density_units
 from ..Pseudopotential.potrw import read_martins_wang_header
 from ..MolecularDynamics.settings import MolecularDynamicsSettings
@@ -2445,7 +2446,8 @@ def _input15_keywords(scalar, one, optional_bool, *, states_text: str | None) ->
             f"(potential/hartree.F90): relative tolerance {tolerance:.1e}, test against the "
             + ("right-hand side" if criterion == 2 else "initial residual")
             + ", at most 2400 matrix-vector products (without these keywords this port stops at "
-            "1e-7 of the initial residual and 1600 products)"
+            "1e-7 of the initial residual and after 1600 products, or, on a cluster grid whose CG bound is "
+            "larger, after that bound: PARSEC_HARTREE_CG_LIMIT)"
         )
 
     # The ASCII dumps of io/plaintext_io.F90 (usrinputfile.F90:2183-2188).
@@ -3026,8 +3028,9 @@ def _parse_parsec_input(
     # stops here
     _routines_module.symmetry_keyword_routines_setting()
     _routines_module.file_keyword_routines_setting()
-    # (and PARSEC_OUTSIDE_ATOM_ROUTINES)
+    # (and PARSEC_OUTSIDE_ATOM_ROUTINES, PARSEC_SPIN_PBE_CELL_ROUTINES)
     _routines_module.outside_atom_routines_setting()
+    _routines_module.spin_pbe_cell_routines_setting()
     # PARSEC_KPOINT_EXTRA_CYCLES: the converged first solves of the k-points read it in an SCF too (the device solvers
     # of a CHEBDAV first solve, which took an invalid value as 24), not only before a band or nscf stage: an invalid
     # value stops here, before any of them
@@ -4752,9 +4755,23 @@ def _parse_parsec_input(
         )
         matvec_block_size = max(1, states // 2)
 
-    filter_degree = _integer(
-        one("chebyshev_degree", "15"), label="Chebyshev_Degree"
-    )
+    # Chebyshev_Degree: a number (PARSEC's keyword) or ``auto`` (PARSEC.py: the degree of each later filter from its
+    # own spectral interval and the occupied level of the step before, Eigensolvers/filter_plan.py).  An input
+    # without the label takes ``auto`` (the default since 7 December 2026) and the former 15 under
+    # PARSEC_FILTER_DEGREE_AUTO=off or PARSEC_FORTRAN_NUMERICS=on; a written number always keeps its value, so every
+    # input of an earlier version runs as it did.
+    try:
+        automatic_filter_degree = _filter_degree_auto_setting() == "auto"
+    except ValueError as error:
+        raise ParsecInputError(str(error)) from error
+    written_degree = _normalize_label(one("chebyshev_degree", "")) if "chebyshev_degree" in scalar else ""
+    if written_degree == "auto":
+        automatic_filter_degree = True
+        filter_degree = 15
+    else:
+        if "chebyshev_degree" in scalar:
+            automatic_filter_degree = False
+        filter_degree = _integer(one("chebyshev_degree", "15"), label="Chebyshev_Degree")
     default_delta = "1" if filter_degree < 10 else "3"
     filter_delta = _integer(
         one("chebyshev_degree_delta", default_delta),
@@ -4780,6 +4797,14 @@ def _parse_parsec_input(
     filtering = eigensolver_method in {"chebff", "chebdav"} or bool(
         chebyshev_filtering
     )
+    # The automatic degree is the degree of the later-SCF filter: a solver without one has none.
+    if not filtering:
+        if written_degree == "auto":
+            raise ParsecInputError(
+                "Chebyshev_Degree: auto sets the degree of the later-SCF Chebyshev subspace filter; "
+                f"Eigensolver={eigensolver_method} without Chebyshev_Filtering runs none"
+            )
+        automatic_filter_degree = False
     if not filtering and eigensolver_method != "none":
         unread = [
             label
@@ -4941,6 +4966,7 @@ def _parse_parsec_input(
         fixed_state_count=fix_number_eigenvalues,
         exact_state_count=exact_state_count,
         atomic_first_solve=atomic_first_solve,
+        automatic_filter_degree=automatic_filter_degree,
         **solver_options.eigensolver,
     )
 
@@ -10782,8 +10808,15 @@ def _default_routines_periodic_refusal(
     )
     if spin_polarized and ionic and not gamma_only:
         return "forces, relaxation or molecular dynamics of a spin-polarized cell with k-points"
-    if spin_polarized and ionic and functional == "pbe":
-        # his spin loop of a cell evaluates pbe_spin, which takes no periodic grid there (it stops)
+    if (
+        spin_polarized
+        and ionic
+        and functional == "pbe"
+        and _routines_module.spin_pbe_cell_routines_setting() == "fortran"
+    ):
+        # his spin loop of a cell evaluated pbe_spin, which took no periodic grid on his branch (it stopped); this
+        # port's pbe_spin takes it since the merge, so under the default neutral the forces choose nothing
+        # (Input.routines.SPIN_PBE_CELL_ROUTINES_ENV, since 2026-12-07)
         return "forces, relaxation or molecular dynamics of a spin-polarized PBE cell"
     half_width = grid.stencil_half_width
     lattice = np.asarray(periodic_cell.lattice_vectors, dtype=float)

@@ -1835,6 +1835,7 @@ def _run_spin_loop(
             tolerance=diagonalization_tolerance,
             neighbors=neighbors,
             occupied_level=degree_schedule.occupied_level,
+            occupied_movement=degree_schedule.occupied_movement,
         )
 
         # 2. One eigenproblem per channel, each with the potential and the
@@ -3147,6 +3148,7 @@ def _eigval_settings(
     tolerance: float | None = None,
     neighbors: np.ndarray | None = None,
     occupied_level: float | None = None,
+    occupied_movement: float | None = None,
 ) -> EigvalSettings:
     """The policy of :func:`eigval_settings_for` (the same for every solver)."""
 
@@ -3156,6 +3158,7 @@ def _eigval_settings(
         tolerance=tolerance,
         neighbors=neighbors,
         occupied_level=occupied_level,
+        occupied_movement=occupied_movement,
     )
 
 
@@ -3251,6 +3254,7 @@ def run_scf_spin_polarized(
             tolerance=diagonalization_tolerance,
             neighbors=neighbors,
             occupied_level=degree_schedule.occupied_level,
+            occupied_movement=degree_schedule.occupied_movement,
         )
 
         hubbard_terms_now = {}

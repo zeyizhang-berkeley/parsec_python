@@ -65,10 +65,11 @@ from ..Hartree import (
     solve_hartree,
     valence_point_charges,
 )
+from ..Hartree.poisson import grid_hartree_settings
 from ..Hartree.variational import electrostatic_hartree, tail_charges, variational_hartree_for
 from ..Laplacian import build_negative_laplacian
 from ..Mixer import make_mixer, potential_residual_metrics, preconditioned_mixer
-from ..Mixer.ldos_preconditioner import refresh_ldos
+from ..Mixer.ldos_preconditioner import hold_orbitals_for_ldos, refresh_ldos, release_held_orbitals
 from ..Mixer.schemes import mixer_note
 from .state_extension import MultipletCloser, working_levels
 from ..Occupations import (
@@ -1301,6 +1302,13 @@ def prepare_single_point(
         problem.grid
     )
     grid_seconds = time.perf_counter() - stage_start
+    # The Poisson CG of a large grid needs more than the default 1600 products (two per point of the diameter
+    # from a zero start): PARSEC_HARTREE_CG_LIMIT=grid takes the classical bound of the grid where it is larger
+    # (Hartree/poisson.py, grid_hartree_settings).  Every Hartree solver reads the limit from the input of the
+    # prepared system, as the multipole order above.
+    hartree = grid_hartree_settings(problem.hartree, grid)
+    if hartree is not problem.hartree:
+        problem = replace(problem, hartree=hartree)
     _require_atoms_inside_domain(problem.grid, atoms)
     # PARSEC_LOCAL_FILTER on / all: the local potential tables (and under all the projectors) Fourier-filtered to
     # this grid (Pseudopotential/local_filter.py)
@@ -1958,7 +1966,11 @@ def iteration_eigensolver_fields(counts, next_tolerance: float | None) -> dict:
 
 
 def solver_option_fields(
-    eigensolver_settings, tolerance: float, filter_degree: int | None = None, occupied_level: float | None = None
+    eigensolver_settings,
+    tolerance: float,
+    filter_degree: int | None = None,
+    occupied_level: float | None = None,
+    occupied_movement: float | None = None,
 ) -> tuple[dict, dict, dict]:
     """The options of the PARSEC 1.5 round for one SCF step's eigensolvers.
 
@@ -2008,7 +2020,42 @@ def solver_option_fields(
     if getattr(eigensolver_settings, "scaled_subspace_filter", False):
         subspace["scaled_filter"] = True
     subspace.update(plan_level(occupied_level))
+    subspace.update(
+        automatic_degree_fields(eigensolver_settings, filter_degree, occupied_level, occupied_movement)
+    )
     return chebff, chebdav, subspace
+
+
+def automatic_degree_fields(
+    eigensolver_settings,
+    filter_degree: int | None,
+    occupied_level: float | None,
+    occupied_movement: float | None = None,
+) -> dict:
+    """The fields of :class:`SubspaceSettings` that carry the automatic later degree
+    (``Chebyshev_Degree: auto``), empty where the input gives a number: the settings are then those of before.
+
+    ``automatic_degree``, the highest occupied level of the step before (``frontier_level``, which the rule needs;
+    a field of its own, so that the opt-in per-column plan of ``occupied_level`` does not follow from the degree),
+    what the loop has lowered its degree by (``degree_reduction`` = ``Chebyshev_Degree`` minus the degree of this
+    step, PARSEC's rule near convergence, which acts on the automatic degree as it acts on a written one) and the
+    degree the loop does not go below (``degree_minimum``, as the loops compute it).
+    """
+
+    if not getattr(eigensolver_settings, "automatic_filter_degree", False):
+        return {}
+    base = int(eigensolver_settings.filter_degree)
+    degree = base if filter_degree is None else int(filter_degree)
+    fields_ = dict(
+        automatic_degree=True,
+        degree_reduction=max(0, base - degree),
+        degree_minimum=max(10, int(eigensolver_settings.filter_degree_delta) + 1),
+    )
+    if occupied_level is not None and np.isfinite(occupied_level):
+        fields_["frontier_level"] = float(occupied_level)
+    if occupied_movement is not None and np.isfinite(occupied_movement):
+        fields_["occupied_movement"] = float(occupied_movement)
+    return fields_
 
 
 def eigval_settings_for(
@@ -2018,6 +2065,7 @@ def eigval_settings_for(
     tolerance: float | None = None,
     neighbors: np.ndarray | None = None,
     occupied_level: float | None = None,
+    occupied_movement: float | None = None,
 ) -> EigvalSettings:
     """Assemble the eigensolver policy of one SCF iteration.
 
@@ -2033,7 +2081,7 @@ def eigval_settings_for(
     if tolerance is None:
         tolerance = eigensolver_settings.tolerance
     chebff_options, chebdav_options, subspace_options = solver_option_fields(
-        eigensolver_settings, tolerance, filter_degree, occupied_level
+        eigensolver_settings, tolerance, filter_degree, occupied_level, occupied_movement
     )
     return EigvalSettings(
         **iterative_solver_fields(eigensolver_settings, tolerance, neighbors),
@@ -2564,6 +2612,7 @@ def run_scf(
             tolerance=diagonalization_tolerance,
             neighbors=neighbors,
             occupied_level=degree_schedule.occupied_level,
+            occupied_movement=degree_schedule.occupied_movement,
         )
         # This is the Hamiltonian assembly/handoff point.  The lightweight
         # object combines the current mixed V_in with the static kinetic and
@@ -2734,6 +2783,11 @@ def run_scf(
                 reset = getattr(mixer, "reset", None)
                 if callable(reset):
                     reset()
+        if not refining:
+            # A density builder that releases the orbitals of the solve with the density keeps them where the
+            # mixer's preconditioner will ask for an LDOS of these levels (the checks of the bulk-metal class
+            # rule on the MPI full-SCF runner); released below where it does not ask.
+            hold_orbitals_for_ldos(mixer, build_orbital_density, eigenvalues, fermi_level, state_weights)
         density = build_orbital_density(
             wavefunctions, occupations, system.grid.volume_element
         )
@@ -2782,6 +2836,7 @@ def run_scf(
                 return [field]
 
             refresh_ldos(mixer, ldos_fields)
+            release_held_orbitals(build_orbital_density)
         occupations_density_seconds = (
             time.perf_counter() - occupations_density_start
         )

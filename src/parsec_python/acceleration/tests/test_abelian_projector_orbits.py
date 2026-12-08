@@ -310,13 +310,29 @@ def _columns_of(gradients, atoms):
 
 
 class PlanThresholdTests(unittest.TestCase):
-    """``PARSEC_ORBITAL_GROUP_MAX_COST``: the D4h plan (three quarters of the abelian work) in or out."""
+    """``PARSEC_ORBITAL_GROUP_MAX_COST``: the D4h plan (three quarters of the abelian work) in or out.
+
+    A plan that **gains** but less than this switch asks is left to the switch alone, so lowering it to 0.5 keeps
+    the abelian group, as it always has.  Only a plan that gains **nothing** - an axis of order three or more -
+    falls back to its full group without the sector units (``plan_admission`` ``"fields"``), where the density, the
+    potentials and the forces are averaged over every operation for no extra cost.
+
+    This test changed twice on 7-8 December 2026 and the history matters, because the middle state looked like a
+    moved boundary and was not.  The unit gate first admitted the fields route for any plan costing **no more**
+    than the abelian route, which let a D4h plan at 0.749 through and so defeated this switch; this test and two
+    device subtests failed, and were updated on the reading that the boundary had deliberately moved.  The
+    work on three-fold axes then found the real defect - the condition had to be **equality**, not "no more" - and with
+    that fix D4h returns to the abelian group at 0.5 and the original assertions are right again.  So the failures
+    were a symptom of the defect, not of a boundary move, and what the suite caught was a bug.
+    """
 
     def test_d4h_takes_the_weighted_sectors_at_three_quarters(self) -> None:
         grid = build_cluster_grid(GridSettings(spacing=0.6, radius=7.0, expansion_order=6))
         abelian = SignedPermutationReduction.detect(grid, D4H_GE)
         self.assertEqual(abelian.group_order, 8)
         with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_MAX_COST": "0.5"}):
+            # Out on its cost, and the abelian reduction itself: this plan gains, so the fields route is not for
+            # it and the switch governs alone (see the class docstring for why this assertion moved and returned).
             self.assertIs(detect_point_group_reduction(grid, D4H_GE, abelian), abelian)
         for value in ("", "0.75"):
             with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP_MAX_COST": value}):
@@ -326,6 +342,9 @@ class PlanThresholdTests(unittest.TestCase):
             self.assertEqual(weighted.group_order, 8)
             # six sectors: the two partners of the E levels merged into one of weight 2, for g and u
             self.assertEqual(sorted(int(w) for w in weighted.sector_weights), [1, 1, 1, 1, 2, 2])
+            self.assertEqual(weighted.plan_admission, "cost")
+        # Only the switch still gives the abelian reduction itself, which is why the device test's control run
+        # asks for it by name rather than through the cost threshold.
         with mock.patch.dict(os.environ, {"PARSEC_ORBITAL_GROUP": "abelian"}):
             self.assertIs(detect_point_group_reduction(grid, D4H_GE, abelian), abelian)
 
@@ -531,15 +550,33 @@ class DeviceTests(unittest.TestCase):
             with self.subTest(group=name):
                 problem = self._problem(atoms, states)
                 weighted = self._run(problem, "on", {"PARSEC_ORBITAL_GROUP_MAX_COST": "0.75"})
-                abelian = self._run(problem, "on", {"PARSEC_ORBITAL_GROUP_MAX_COST": "0.5"})
+                # The control without a point group.  It asks for the abelian route BY NAME rather than through
+                # PARSEC_ORBITAL_GROUP_MAX_COST=0.5, which is what it used to do and which does select it again
+                # since the fix of 8 December 2026.  Naming it is kept all the same: this
+                # control is the only coverage that holds weighted sectors against the route with no point group,
+                # on the one family whose units are always refused, so it should not depend on how a threshold
+                # happens to be read.  (Between the unit gate and that fix the threshold did NOT select it -- the
+                # fields route took any plan costing no more than abelian, D4h among them -- and these
+                # comparisons would silently have become two point-group routes against each other.)
+                abelian = self._run(problem, "on", {"PARSEC_ORBITAL_GROUP": "abelian"})
                 reduction = weighted.sectors.decomposition.reduction
                 self.assertIsInstance(reduction, PointGroupReduction)
                 self.assertEqual(sorted(int(w) for w in reduction.sector_weights), weights)
+                self.assertEqual(reduction.plan_admission, "cost")
                 self.assertNotIsInstance(abelian.sectors.decomposition.reduction, PointGroupReduction)
-                self.assertAlmostEqual(
-                    float(weighted.result.energies.total), float(abelian.result.energies.total), delta=1e-8
-                )
-                np.testing.assert_allclose(weighted.forces.total, abelian.forces.total, rtol=0, atol=2e-6)
+                # And the threshold's own refusal is the abelian route again, which is this switch's purpose: a
+                # plan that gains but less than it asks is left to it alone, and only a plan that gains nothing
+                # (an axis of order three or more, not D4h or D2d) falls back to its full group.
+                refused = self._run(problem, "on", {"PARSEC_ORBITAL_GROUP_MAX_COST": "0.5"})
+                self.assertNotIsInstance(refused.sectors.decomposition.reduction, PointGroupReduction)
+                for name_of, run in (("weighted", weighted), ("refused", refused)):
+                    self.assertAlmostEqual(
+                        float(run.result.energies.total), float(abelian.result.energies.total), delta=1e-8,
+                        msg=name_of,
+                    )
+                    np.testing.assert_allclose(
+                        run.forces.total, abelian.forces.total, rtol=0, atol=2e-6, err_msg=name_of
+                    )
 
 
 if __name__ == "__main__":

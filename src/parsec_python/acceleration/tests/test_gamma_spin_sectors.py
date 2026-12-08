@@ -391,6 +391,56 @@ class SwitchAndRefusalTests(unittest.TestCase):
         ):
             mpi_full_scf._refuse_unsupported_periodic(self.translation)
 
+    def test_the_identity_sector_switch(self) -> None:
+        for value, expected in (("", "auto"), ("auto", "auto"), ("off", "off"), ("no", "off"), (" OFF ", "off")):
+            with mock.patch.dict(os.environ, {"PARSEC_SPIN_IDENTITY_SECTOR": value}):
+                self.assertEqual(gamma_spin.spin_identity_sector_setting(), expected)
+        with mock.patch.dict(os.environ, {"PARSEC_SPIN_IDENTITY_SECTOR": "on"}), self.assertRaises(ValueError):
+            gamma_spin.spin_identity_sector_setting()
+
+    def test_the_runner_takes_the_cell_without_a_group(self) -> None:
+        # Since 2026-12-07 (PARSEC_SPIN_IDENTITY_SECTOR=auto) the single point of a spin cell without a group runs on
+        # the ranks as one sector of the identity of both channels (_spin_single_point_without_group), and a run whose
+        # detection finds no group asks the driver for that sector (_spin_identity_without_group): its single point
+        # and the forces and moves that _spin_moves_without_group takes; off refuses them as before. The forces and
+        # moves of --symmetry off keep their own rule (PARSEC_SPIN_SECTOR_FORCES) under either value.
+        from parsec_python.acceleration.benchmarks import mpi_full_scf
+
+        single = self._default_routines()
+        forces = replace(single, compute_forces=True)
+        relaxation = replace(single, relaxation=SimpleNamespace(method="bfgs"))
+        with mock.patch.dict(os.environ, {"PARSEC_SPIN_IDENTITY_SECTOR": "auto", "PARSEC_SPIN_SECTOR_FORCES": "auto"}):
+            self.assertTrue(mpi_full_scf._spin_single_point_without_group(single))
+            # (the Fortran-derived routines too: a single point needs none of their forces)
+            self.assertTrue(mpi_full_scf._spin_single_point_without_group(self._fortran_routines()))
+            for moving in (forces, relaxation):
+                self.assertFalse(mpi_full_scf._spin_single_point_without_group(moving))
+                self.assertTrue(mpi_full_scf._spin_identity_without_group(moving))
+            self.assertTrue(mpi_full_scf._spin_identity_without_group(single))
+            self.assertFalse(mpi_full_scf._spin_identity_without_group(replace(self._fortran_routines(),
+                                                                                compute_forces=True)))
+            # a hybrid and a meta-GGA keep one device per basis in that layout: refused as before
+            for functional in ("pbe0", "scan"):
+                scf = replace(single.problem.scf, xc_functional=functional)
+                self.assertTrue(scf.is_hybrid or scf.is_meta_gga)
+                changed = replace(single, problem=replace(single.problem, scf=scf))
+                self.assertFalse(mpi_full_scf._spin_single_point_without_group(changed))
+                self.assertFalse(mpi_full_scf._spin_identity_without_group(changed))
+            unpolarized = replace(single, problem=replace(single.problem,
+                                                          scf=replace(single.problem.scf, spin_polarized=False)))
+            self.assertFalse(mpi_full_scf._spin_single_point_without_group(unpolarized))
+            self.assertFalse(mpi_full_scf._spin_identity_without_group(unpolarized))
+        with mock.patch.dict(os.environ, {"PARSEC_SPIN_IDENTITY_SECTOR": "off", "PARSEC_SPIN_SECTOR_FORCES": "auto"}):
+            self.assertFalse(mpi_full_scf._spin_single_point_without_group(single))
+            self.assertFalse(mpi_full_scf._spin_identity_without_group(single))
+            self.assertFalse(mpi_full_scf._spin_identity_without_group(forces))
+            # the forces of --symmetry off as before
+            self.assertTrue(mpi_full_scf._spin_moves_without_group(forces))
+        with mock.patch.dict(os.environ, {"PARSEC_SPIN_IDENTITY_SECTOR": "auto", "PARSEC_SPIN_SECTOR_FORCES": "off"}):
+            # a single point needs no force terms; the forces of a run without a group follow their own switch
+            self.assertTrue(mpi_full_scf._spin_identity_without_group(single))
+            self.assertFalse(mpi_full_scf._spin_identity_without_group(forces))
+
     def test_the_reference_only_features(self) -> None:
         from parsec_python.acceleration import cli
 
@@ -1020,6 +1070,127 @@ class GammaSpinSectorRunTests(unittest.TestCase):
 
             arguments = SimpleNamespace(backend="auto", mpi=False)
             self.assertFalse(cli._gamma_spin_on_device(arguments, translation))
+
+
+_B2_INPUT = """\
+Periodic_System: .true.
+Boundary_Conditions: bulk
+begin Cell_Shape
+  10.0 10.0 10.0
+end Cell_Shape
+Lattice_Vector_Scale: 1.0 bohr
+Coordinate_Unit: Cartesian_Bohr
+Grid_Spacing: 0.40
+Expansion_Order: 8
+States_Num: 8
+Fermi_Temp: 300
+Max_Iter: 200
+Convergence_Criterion: 1.0e-10
+Diag_Tolerance: 1.0e-10
+Eigensolver: chebff
+Correlation_Type: pbe
+Spin_Polarization: .true.
+Skip_Force: .false.
+Atom_Types_Num: 1
+Atom_Type: B
+Pseudopotential_Format: martins_new
+Local_Component: d
+Initial_Spin_Polarization: 0.3333
+begin Atom_Coord
+{coordinates}end Atom_Coord
+"""
+
+
+def _b2_cell(shift: float = 0.0):
+    """B2 along z through the centre of a periodic cube of 10 bohr (25 points a side), spin PBE with the core
+    correction of the B table of the PBE library (``tests/data/spin_pbe_B_POTRE.DAT``), forces asked for (no
+    ``Use_Fortran_Routines``); ``shift`` moves the second atom along z (bohr)."""
+
+    from parsec_python.Input import parse_parsec_input
+    from parsec_python.tests.spin_reference import pseudopotential_file
+
+    directory = Path(tempfile.mkdtemp(prefix="parsec_b2_"))
+    coordinates = f"   5.0 5.0 3.45\n   5.0 5.0 {6.55 + shift:.6f}\n"
+    (directory / "parsec.in").write_text(_B2_INPUT.format(coordinates=coordinates))
+    shutil.copyfile(pseudopotential_file("tests/data/spin_pbe_B_POTRE.DAT"), directory / "B_POTRE.DAT")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        translation = parse_parsec_input(directory / "parsec.in")
+    return directory, translation
+
+
+@unittest.skipUnless(cupy_available() and native_available(), "CUDA runtime or native extension is unavailable")
+class SpinPBECellForcesTests(unittest.TestCase):
+    """The forces of a spin-polarized PBE cell on the default routines (``PARSEC_SPIN_PBE_CELL_ROUTINES=neutral``, the
+    default since 2026-12-07; before, the input ran on the Fortran-derived routines by itself): in the sectors of the
+    accelerated driver, as ``main.py`` and the ranks of the full-SCF runner take them, they are those of the 1x1x1
+    k-point driver of the same routines, and they follow the energy (a central difference of one atom's position):
+    the spin PBE potentials of both channels, the core-correction term with the average of the two potentials and the
+    nonlocal terms of both channels."""
+
+    def _run(self, shift: float = 0.0):
+        from parsec_python.acceleration import driver
+
+        directory, translation = _b2_cell(shift)
+        self.addCleanup(shutil.rmtree, directory, True)
+        self.assertFalse(translation.routines.fortran, translation.routines.reasons)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            system = driver.prepare_single_point(translation.problem, backend="auto", sector_forces=True)
+            result = driver.run_scf(system)
+            forces = driver.compute_forces(system, result, symmetrize=shift == 0.0)
+        self.assertTrue(result.converged)
+        return translation, system, result, forces
+
+    def test_the_forces_follow_the_energy_and_the_kpoint_driver(self) -> None:
+        from parsec_python.Forces.periodic import compute_periodic_forces
+
+        translation, system, result, forces = self._run()
+        up, down = result.spin
+        moment = _magnetization(system.reference.grid, up.density, down.density)
+        self.assertIn("sectors", dict(result.backend.details)["spin_symmetry_sectors"])
+        # the 1x1x1 k-point driver of the same routines (the host spin PBE of V_xc.pbe_spin on the periodic grid)
+        import parsec_python.acceleration  # noqa: F401  (the device k-point solver)
+        from parsec_python.SCF.kpoints import run_scf_kpoints_spin_polarized
+        from parsec_python.SCF.pbc import prepare_periodic_single_point
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            kpoint_system = prepare_periodic_single_point(translation.problem)
+            kpoint = run_scf_kpoints_spin_polarized(kpoint_system, np.zeros((1, 3)), np.ones(1),
+                                                    keep_wavefunctions=True)
+        self.assertTrue(kpoint.converged)
+        self.assertAlmostEqual(result.energies.total, kpoint.energies.total, delta=1.0e-8)
+        self.assertAlmostEqual(moment, _magnetization(kpoint_system.grid, kpoint.density_up, kpoint.density_down),
+                               delta=1.0e-6)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            reference = compute_periodic_forces(kpoint_system, kpoint)
+        np.testing.assert_allclose(forces.total, reference.total, rtol=0, atol=1.0e-6)
+        self.assertGreater(abs(forces.total[1, 2]), 0.05)
+        # the single point of the same input (Skip_Force: .true.) on the same routines gives the energy of the forces
+        # run: before 2026-12-07 the forces run alone took the Fortran-derived routines
+        from parsec_python.acceleration import driver
+
+        single = replace(translation, compute_forces=False)
+        self.assertFalse(single.routines.fortran)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            single_system = driver.prepare_single_point(single.problem, backend="auto")
+            single_result = driver.run_scf(single_system)
+        self.assertAlmostEqual(single_result.energies.total, result.energies.total, delta=1.0e-9)
+        # the central difference of the second atom along z (the structures of +-d keep C4v)
+        step = 0.005
+        energies = {}
+        for sign in (1.0, -1.0):
+            _, _, moved, _ = self._run(sign * step)
+            moved_up, moved_down = moved.spin
+            self.assertAlmostEqual(
+                _magnetization(system.reference.grid, moved_up.density, moved_down.density), moment, delta=1.0e-3
+            )
+            energies[sign] = moved.energies.total
+        difference = -(energies[1.0] - energies[-1.0]) / (2.0 * step)
+        self.assertAlmostEqual(float(forces.unsymmetrized[1, 2]), difference, delta=3.0e-5)
 
 
 if __name__ == "__main__":

@@ -792,6 +792,25 @@ def hartree_boundary_lines(system, input_settings=None) -> list[str]:
     return lines
 
 
+def hartree_cg_limit_lines(system, input_settings=None) -> list[str]:
+    """The line of a prepared cluster whose Poisson CG takes more matrix-vector products than ``input_settings``
+    (the bound of its grid, ``PARSEC_HARTREE_CG_LIMIT=grid``, Hartree/poisson.py); none where the limit is the
+    input's."""
+
+    used = getattr(getattr(system, "input", None), "hartree", None)
+    if input_settings is None or used is None:
+        return []
+    before, after = int(input_settings.max_iterations), int(used.max_iterations)
+    if after == before:
+        return []
+    grid = getattr(system, "grid", None)
+    points = "" if grid is None else f" of {int(grid.size):,d} points"
+    return [
+        f" Hartree CG limit = {after:d} matrix-vector products (the CG bound of this grid{points} at "
+        f"{float(used.relative_tolerance):.1e}; {before:d} by default, PARSEC_HARTREE_CG_LIMIT=fixed keeps it)"
+    ]
+
+
 def gspace_local_potential_lines(system) -> list[str]:
     """``pot_local.f90``'s lines for Fortran's G-space local potential, else none.
 
@@ -1096,6 +1115,26 @@ def domain_report_requested() -> bool:
         "no",
         "off",
     }
+
+
+def setup_reports_overlap_setting() -> str:
+    """``PARSEC_OVERLAP_SETUP_REPORTS``: ``auto`` (the default since 2026-12-07) or ``off``.
+
+    ``auto``: the report blocks that read the atoms alone -- the symmetry block of ``symmetries.f90`` and the
+    ion-ion force table of ``forceion.f90`` / ``ewald_sum.f90`` -- are built on a thread of the reporter beside
+    the preparation of the system, where its caller starts one
+    (:meth:`ParsecTextReporter.start_setup_reports`).  ``off`` builds them in :meth:`ParsecTextReporter.setup`
+    after the preparation, as before.  Their text is the same either way, and no result reads them.
+    """
+
+    value = os.environ.get("PARSEC_OVERLAP_SETUP_REPORTS", "auto").strip().lower() or "auto"
+    if value in {"1", "on", "true", "yes"}:
+        value = "auto"
+    if value in {"0", "false", "no"}:
+        value = "off"
+    if value not in {"auto", "off"}:
+        raise ValueError(f"PARSEC_OVERLAP_SETUP_REPORTS must be auto or off, not {value!r}")
+    return value
 
 
 def _species_shares(by_species) -> str:
@@ -1889,6 +1928,22 @@ def parsec15_solver_header_lines(eigensolver, scf) -> tuple[str, ...]:
     return tuple(lines)
 
 
+def automatic_filter_degree_line() -> str:
+    """The header line of a run whose later-SCF degree is automatic (``Chebyshev_Degree: auto``), in place of
+    PARSEC's fixed ``Polynomial degree for Chebyshev filtering is``: it names the rule and its target, since the
+    degree of a pass follows from that pass's spectral interval and the occupied level of the step before
+    (:func:`parsec_python.Eigensolvers.filter_plan.automatic_filter_degree`; every iteration record of the SCF
+    carries the degree its filter used)."""
+
+    from ..Eigensolvers.filter_plan import TARGET_DAMPING
+
+    return (
+        " Polynomial degree for Chebyshev filtering is set per SCF step (Chebyshev_Degree: auto):"
+        f" the lowest degree whose damping of the highest occupied column reaches {TARGET_DAMPING:.3g}"
+        " for that step's unwanted interval (PARSEC_FILTER_DEGREE_AUTO=off keeps a fixed degree)"
+    )
+
+
 def iterative_eigensolver_header_lines(eigensolver) -> tuple[str, ...]:
     """Eigensolver lines of usrinputfile.F90 for ARPACK, DIAGLA and TEST mode."""
 
@@ -1912,6 +1967,8 @@ def iterative_eigensolver_header_lines(eigensolver) -> tuple[str, ...]:
                 (
                     " Polynomial degree for Chebyshev filtering is "
                     f"{eigensolver.filter_degree:6d}"
+                    if not getattr(eigensolver, "automatic_filter_degree", False)
+                    else automatic_filter_degree_line()
                 ),
                 (
                     " Change in polynomial degree (dpm) for Chebyshev filtering is "
@@ -2377,6 +2434,16 @@ class ParsecTextReporter:
         )
         # Two spin channels change the header and the report of every step.
         self._spin = bool(getattr(self.problem.scf, "spin_polarized", False))
+        # The report blocks that read the atoms alone, built on a thread beside the preparation where a caller
+        # starts it (start_setup_reports, PARSEC_OVERLAP_SETUP_REPORTS): the lines per block, the stand-in whose
+        # inputs they were built from, and the seconds of the thread and of the wait at its join.
+        self._setup_report_thread = None
+        self._setup_reports: dict | None = None
+        self._setup_report_matched: bool | None = None
+        self.setup_report_seconds = 0.0
+        self.setup_report_wait_seconds = 0.0
+        #: The blocks :meth:`setup` took from the thread (the others it built itself).
+        self.setup_reports_used: tuple[str, ...] = ()
 
     def _orientation(self):
         """The :class:`~parsec_python.Input.standard_orientation.StandardOrientation` of the run, or ``None``."""
@@ -2656,6 +2723,8 @@ class ParsecTextReporter:
                     (
                         " Polynomial degree for Chebyshev filtering is "
                         f"{eigensolver.filter_degree:6d}"
+                        if not getattr(eigensolver, "automatic_filter_degree", False)
+                        else automatic_filter_degree_line()
                     ),
                     (
                         " Change in polynomial degree (dpm) for Chebyshev "
@@ -2815,6 +2884,8 @@ class ParsecTextReporter:
         # The grid and the atoms of the drivers whose results hold neither,
         # for the dipole after their SCF loop.
         self._system = system
+        # The blocks a thread of this reporter built beside the preparation, if one ran (start_setup_reports).
+        self.join_setup_reports()
         timings = getattr(system, "timings", None)
         # What the rule chose is reported whatever the switch says; a radius
         # of the input only where the report is wanted.
@@ -2946,6 +3017,7 @@ class ParsecTextReporter:
                 ),
                 *self._initial_moment_lines(system),
                 *hartree_boundary_lines(system, self.problem.hartree),
+                *hartree_cg_limit_lines(system, self.problem.hartree),
                 *domain_lines,
                 # Only with LDA+U (upot.F90).
                 *hubbard_setup_lines(system),
@@ -2960,9 +3032,13 @@ class ParsecTextReporter:
                 # for the report: the space group the run uses where it has one
                 # (Fortran's k-point path, Symmetrize_Charge_Density of a cell),
                 # else the group PARSEC finds for it.
-                *self._report_only(self._space_group_lines, system, "symmetry report"),
+                *self._prepared_report(
+                    self._space_group_lines, system, "symmetry report", "space_group"
+                ),
                 # forceion.f90 / ewald_sum.f90 / ewald_slab.f90 at Output_Level >= 1.
-                *self._report_only(self._ion_ion_force_lines, system, "ion-ion force table"),
+                *self._prepared_report(
+                    self._ion_ion_force_lines, system, "ion-ion force table", "ion_ion_forces"
+                ),
                 # Only a super cell or the grid of a general lattice.
                 *(
                     periodic_geometry_lines(system, self.translation)
@@ -2975,6 +3051,9 @@ class ParsecTextReporter:
                 *gspace_local_potential_lines(system),
             ]
         )
+        # The blocks of the thread belong to this set-up alone: a second one (another structure) builds its own.
+        self._setup_reports = None
+        self._setup_report_matched = None
         if timings is not None:
             lines.extend(
                 [
@@ -3024,6 +3103,139 @@ class ParsecTextReporter:
             return build(system)
         except Exception as error:  # noqa: BLE001 - a report must not end a run
             return ["", f" NOTE: the {name} of PARSEC is not printed: {type(error).__name__}: {error}", ""]
+
+    def _prepared_report(self, build, system, name: str, key: str) -> list[str]:
+        """:meth:`_report_only`, or the lines a thread of :meth:`start_setup_reports` built of the same inputs.
+
+        The thread built them from the atoms and pseudopotentials of the input, which the set-up of this report
+        reads; they are used where those are the ones the preparation gave (:meth:`_setup_report_match`), and
+        built here otherwise, as before the thread existed.
+        """
+
+        prepared = (self._setup_reports or {}).get(key)
+        if prepared is not None and self._setup_report_match(system):
+            self.setup_reports_used = (*self.setup_reports_used, key)
+            return list(prepared)
+        return self._report_only(build, system, name)
+
+    def _setup_report_match(self, system) -> bool:
+        """Whether the inputs of the thread's reports are those of ``system`` (checked once, then remembered)."""
+
+        if self._setup_report_matched is not None:
+            return self._setup_report_matched
+        from .parsec_dat import grid_rmax
+
+        stand_in = (self._setup_reports or {}).get("stand_in")
+        matched = False
+        try:
+            if stand_in is not None and not getattr(system, "point_charges", ()):
+                atoms, system_atoms = tuple(stand_in.atoms), tuple(getattr(system, "atoms", ()))
+                matched = (
+                    len(atoms) == len(system_atoms)
+                    and all(left.symbol == right.symbol for left, right in zip(atoms, system_atoms))
+                    and np.array_equal(
+                        np.asarray([atom.position for atom in atoms], dtype=np.float64),
+                        np.asarray([atom.position for atom in system_atoms], dtype=np.float64),
+                    )
+                    and all(
+                        float(potential.ionic_charge)
+                        == float(system.pseudopotentials[symbol].ionic_charge)
+                        for symbol, potential in stand_in.pseudopotentials.items()
+                    )
+                    and set(stand_in.pseudopotentials) == set(system.pseudopotentials)
+                    and float(grid_rmax(stand_in.grid)) == float(grid_rmax(system.grid))
+                    and not getattr(system.grid, "is_confined_periodic", False)
+                )
+        except (AttributeError, KeyError, TypeError, ValueError):
+            matched = False
+        self._setup_report_matched = matched
+        return matched
+
+    def start_setup_reports(self) -> None:
+        """Build the report blocks that read the atoms alone on a thread, beside the preparation.
+
+        The symmetry block of ``symmetries.f90`` and the ion-ion force table of ``forceion.f90`` /
+        ``ewald_sum.f90`` read the atoms, the ionic charges and the radius or lattice of the domain, all of which
+        the input gives: they are built here, on a thread of this reporter, while the caller prepares the system,
+        and :meth:`setup` takes them where the preparation gave the same atoms and charges
+        (:meth:`_setup_report_match`; it builds them in line otherwise, as before).  Both are reports: no result
+        of the calculation reads them, and their text is that of the functions :meth:`setup` would call.
+
+        They cost seconds at tens of thousands of atoms -- the ion-ion force table is a sum over the pairs
+        (nanodiamond C19395H2556, 21,951 atoms: 6.8 s of the 9.5 s between the end of the preparation and the first
+        SCF step, with 2.2 s for the symmetry block) -- and the preparation they now run beside is the longer of
+        the two.  ``PARSEC_OVERLAP_SETUP_REPORTS=off`` leaves them in :meth:`setup`, as before 2026-12-07; a
+        caller that does not call this starts no thread either.  Nothing is built for a run with point charges,
+        a wire or slab, or a species whose table cannot be loaded here: :meth:`setup` reports those as before.
+        """
+
+        if self._setup_report_thread is not None or setup_reports_overlap_setting() == "off":
+            return
+        problem = self.problem
+        if getattr(problem, "point_charges", ()) or int(getattr(problem.grid, "periodicity", 0) or 0) in (1, 2):
+            return
+        from concurrent.futures import ThreadPoolExecutor
+
+        def build() -> dict:
+            from ..V_ion import center_cluster_geometry, load_pseudopotentials
+
+            atoms = (
+                center_cluster_geometry(problem.atoms)
+                if getattr(problem, "recenter_geometry", False)
+                else tuple(problem.atoms)
+            )
+            pseudopotentials = load_pseudopotentials(
+                problem.pseudopotentials, xc_functional=problem.scf.xc_functional
+            )
+            # What the two blocks read of a prepared system; the grid carries the settings of the input, whose
+            # enclosing radius is the ``rmax`` of the search lattice (Output.parsec_dat.grid_rmax of a cluster).
+            stand_in = SimpleNamespace(
+                atoms=atoms,
+                pseudopotentials=pseudopotentials,
+                grid=SimpleNamespace(
+                    settings=problem.grid,
+                    **(
+                        {"points_per_axis": None, "periodicity": int(getattr(problem.grid, "periodicity", 3))}
+                        if getattr(problem, "periodic_cell", None) is not None
+                        else {}
+                    ),
+                ),
+                point_charges=(),
+            )
+            built: dict = {"stand_in": stand_in}
+            for key, name, method in (
+                ("space_group", "symmetry report", self._space_group_lines),
+                ("ion_ion_forces", "ion-ion force table", self._ion_ion_force_lines),
+            ):
+                lines = self._report_only(method, stand_in, name)
+                # A failure of a block here is not reported: setup builds it again, with the system
+                if not any(" is not printed:" in line for line in lines):
+                    built[key] = lines
+            return built
+
+        def run() -> None:
+            started = perf_counter()
+            try:
+                self._setup_reports = build()
+            except BaseException:  # noqa: BLE001 - setup builds the blocks itself
+                self._setup_reports = None
+            finally:
+                self.setup_report_seconds = perf_counter() - started
+
+        self._setup_report_thread = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="parsec-setup-reports"
+        )
+        self._setup_report_thread.submit(run)
+        self._setup_report_thread.shutdown(wait=False)
+
+    def join_setup_reports(self) -> None:
+        """Wait for the thread of :meth:`start_setup_reports`, if it runs (:meth:`setup` and every way out)."""
+
+        thread, self._setup_report_thread = self._setup_report_thread, None
+        if thread is not None:
+            started = perf_counter()
+            thread.shutdown(wait=True)
+            self.setup_report_wait_seconds = perf_counter() - started
 
     def _space_group_lines(self, system=None) -> list[str]:
         """``symmetries``/``symgen`` lines of the run, as PARSEC prints them.

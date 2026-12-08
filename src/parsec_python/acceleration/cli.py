@@ -2716,12 +2716,15 @@ def _run(
         validate_mixer_switches()
         # PARSEC_FILTER_DEGREE_PLAN: the degree of each column of the later-SCF filter from its Ritz value
         from parsec_python.Eigensolvers.filter_plan import (
+            filter_degree_auto_setting,
             filter_degree_plan_setting,
             first_solve_locking_setting,
             kpoint_filter_merge_setting,
         )
 
         filter_degree_plan_setting()
+        # PARSEC_FILTER_DEGREE_AUTO: the later degree of each step from its spectral interval
+        filter_degree_auto_setting()
         # PARSEC_FIRST_SOLVE_LOCKING: the converged columns of a converged first solve (band k-points) kept as they are
         first_solve_locking_setting()
         # PARSEC_KPOINT_FILTER_MERGE: the later filter of the k-point solvers with every degree in the same launches
@@ -3083,6 +3086,9 @@ def _run(
                 # PARSEC_KPOINT_SUPERCELL=auto: the energy lines of the cell of the input, as the k-points give them
                 reporter.reference.cells_in_report = int(np.prod(_found_supercell[1]))
             reporter.header()
+            # The report blocks that read the atoms alone (the symmetry block, the ion-ion force table) on a
+            # thread beside the preparation below (PARSEC_OVERLAP_SETUP_REPORTS).
+            reporter.start_setup_reports()
             # What usrinputfile.F90 prints about the output keywords the input gives.
             for line in output_header_lines(translation.output_files):
                 log.write(line)

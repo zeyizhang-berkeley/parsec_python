@@ -401,9 +401,20 @@ class SciPyBackendTests(_BackendCases, unittest.TestCase):
         with mock.patch.dict(os.environ, {"PARSEC_SPIN_SECTOR_FORCES": "auto"}):
             _refuse_spin_ionic_steps(SimpleNamespace(**{**vars(single), "compute_forces": True}), 2)
             # (since 2026-11-21) the moves without a point group run as one sector of the identity of both channels
-            from parsec_python.acceleration.benchmarks.mpi_full_scf import _spin_moves_without_group
+            from parsec_python.acceleration.benchmarks.mpi_full_scf import (
+                _spin_identity_without_group,
+                _spin_moves_without_group,
+                _spin_single_point_without_group,
+            )
 
             self.assertFalse(_spin_moves_without_group(single))
+            # (since 2026-12-07, PARSEC_SPIN_IDENTITY_SECTOR=auto) its single point without a group takes that
+            # sector too, and a run whose detection finds no group asks the driver for it; off: as before
+            self.assertTrue(_spin_single_point_without_group(single))
+            self.assertTrue(_spin_identity_without_group(single))
+            with mock.patch.dict(os.environ, {"PARSEC_SPIN_IDENTITY_SECTOR": "off"}):
+                self.assertFalse(_spin_single_point_without_group(single))
+                self.assertFalse(_spin_identity_without_group(single))
             # a hybrid or a meta-GGA keeps one device per basis in that layout: refused as before
             for functional in ("is_hybrid", "is_meta_gga"):
                 translation = SimpleNamespace(**{**vars(single), "molecular_dynamics": object(), "problem": SimpleNamespace(
