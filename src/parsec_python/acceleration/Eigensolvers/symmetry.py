@@ -1455,6 +1455,11 @@ class CuPySymmetrySCFEigensolver:
         self._local_potential_getter = local_potential_getter
         self._state: CuPySymmetryEigvalState | None = None
         self._sector_counts: list[int] | None = None
+        # The counts the first solve of this run was given, after the margin fitting
+        # (:meth:`_fit_sector_margins`): what the allocation of every sector's basis was sized for.  The counts
+        # of the run only fall from there (:meth:`_trim_sector_states_like_parsec`), and a growth of a trimmed
+        # sector goes back to this count before it goes past it (:meth:`_ensure_spectral_bracket`).
+        self._first_sector_counts: list[int] | None = None
         self._solvers: list[CuPyEigvalSolver] = []
         self._operators: list[CuPyHamiltonian] = []
         self._sector_timing_stats: list[CuPyTimingStats] = []
@@ -2186,6 +2191,7 @@ class CuPySymmetrySCFEigensolver:
                     "_solvers": solvers,
                     "_state": None,
                     "_sector_counts": None,
+                    "_first_sector_counts": None,
                     "_mpi_latest_results": {},
                     "_mpi_retained_results": {},
                 },
@@ -2199,6 +2205,7 @@ class CuPySymmetrySCFEigensolver:
         "_solvers",
         "_state",
         "_sector_counts",
+        "_first_sector_counts",
         "_mpi_latest_results",
         "_mpi_retained_results",
     )
@@ -2648,6 +2655,7 @@ class CuPySymmetrySCFEigensolver:
                 solver.reset()
         self._state = None
         self._sector_counts = None
+        self._first_sector_counts = None
         # A result of an earlier solve may hold views of the spill buffers:
         # the next solve must not write over them.
         buffers = getattr(self, "_spill_buffers", None)
@@ -4247,9 +4255,27 @@ class CuPySymmetrySCFEigensolver:
         if needed <= max(int(offered), int(available) + cached):
             return
         giga = 1024.0**3
+        # What this rank knows about the sector's margin, so that the refusal says which growth step was taken
+        # rather than leaving it to be inferred from the count: a sector whose margin was cut grows by the
+        # bounded step of `regrown_count`, for which `growth_reserve_columns` keeps room, and one that kept its
+        # full margin grows by half, for which nothing does (`_mark_growth_reserve`).  A refusal of a
+        # half-growth on a sector whose margin WAS cut is the shape of the 26,269-atom nanocrystal's failure.
+        fraction = (getattr(self, "_margin_cut", None) or {}).get(int(representation))
+        operators = getattr(self, "_operators", None) or ()
+        group = (getattr(operators[int(representation)], "_mpi_shared_group", None)
+                 if 0 <= int(representation) < len(operators) else None)
+        margin = (f"this rank kept the full margin of this sector, so the growth is the half-step that no "
+                  f"reserve carries" if fraction is None else
+                  f"this rank's share of the margin of this sector was cut to {float(fraction):.3f}, so the "
+                  f"growth should be the bounded step of regrown_count")
+        sized = getattr(self, "_first_sector_counts", None)
+        if sized and 0 <= int(representation) < len(sized):
+            margin += f"; the first solve of this sector held {int(sized[int(representation)])} states"
+        reserve = int(getattr(group, "reserved_columns", 0) or 0)
         raise MemoryError(
             f"sector {representation} is solved again from a new basis of {count} states (a growth of the "
             f"spectral bracket) and this rank's share of it needs {needed / giga:.1f} GiB on cuda:{device_id}, "
+            f"[{margin}; {reserve} columns of the basis allocation were reserved for one growth] "
             f"which has {available / giga:.1f} GiB free beside {cached / giga:.1f} GiB cached in a pool holding "
             f"{used / giga:.1f} GiB, and the allocation of the basis it replaces offers "
             f"{int(offered) / giga:.1f} GiB: the run stops here instead of in an out-of-memory.  "
@@ -4922,22 +4948,57 @@ class CuPySymmetrySCFEigensolver:
                     requested_states, fresh)
                 if fresh else {}
             )
+            # What the first solve of the run was given, and therefore what the allocation of every basis holds:
+            # a sector trimmed below it (_trim_sector_states_like_parsec) is grown back to it before it is grown
+            # past it.  Half as many columns more is the step of a sector that misses states at its FIRST count
+            # (the note of the margin below); from a trimmed count it asks for states the devices were never
+            # sized for -- the 26,269-atom nanocrystal at h=0.7 on 16 A100 was trimmed to 7,917 states over
+            # twelve SCF steps, missed one at the thirteenth, and asked for (3 x 7,917 + 1) / 2 = 11,876, which
+            # is 40 % past the 8,454 of its first solve: 169 GiB on a card with 77.7 GiB free, and the run was
+            # refused there instead of converging in 17 steps as the published one did.
+            sized = getattr(self, "_first_sector_counts", None) or counts
             for representation in grow:
                 old_count = counts[representation]
+                allocated = int(sized[representation]) if representation < len(sized) else old_count
                 if representation in deficits:
                     # At most 2 % more per new start (regrown_count): the devices were too small for the
                     # full margin, and the cut count was weighed with that growth.
                     wanted = min(old_count + increment + deficits[representation],
                                  regrown_count(old_count, increment))
+                elif old_count < allocated:
+                    # Back to the count of the first solve, and never past it in this step: the basis of that
+                    # count was allocated once and the trim left its columns where they were
+                    # (CuPyEigvalSolver.truncate_state takes leading-column views), so this growth asks the
+                    # device for nothing it has not already given (_offer_basis_allocation).
+                    wanted = max(old_count + increment, min(allocated, (3 * old_count + 1) // 2))
                 else:
                     wanted = max(old_count + increment, (3 * old_count + 1) // 2)
                 counts[representation] = min(
                     sector_limit(self.decomposition, representation, wanted), wanted)
                 restarted = True
+                # Which of the two steps this growth took, and the margin the sector started from.  The bounded
+                # step is the one the memory fitting weighed the counts against (`largest_fitting_fraction`'s
+                # `increment`), and `_mark_growth_reserve` reserves room for it; the half-growth of the branch
+                # above has NO reserve behind it ("one that keeps its full margin grows by half, which no
+                # reserve carries"), so a run that takes it on a full device can only be refused.  A reader of
+                # the output could not tell the two apart, and the 26,269-atom nanocrystal at h=0.7 was refused
+                # 169 GiB for a half-growth of a sector whose count already shows a cut margin -- which should
+                # have put it in `_margin_cut` and therefore on the bounded step.  So the step and the fraction
+                # are named here, and in the refusal, rather than inferred.
+                fraction = cut.get(representation)
+                if representation in deficits:
+                    step = f"bounded step, margin fraction {float(fraction):.3f}"
+                elif old_count < allocated:
+                    step = f"back towards the {allocated} states of the first solve, which are allocated"
+                else:
+                    step = "half-growth, no reserve behind it" + (
+                        "; margin not cut" if fraction is None
+                        else f"; margin fraction {float(fraction):.3f}")
                 reasons.append(
                     f"representation {representation + 1}: spectral bracket "
                     f"grew {old_count}->{counts[representation]}"
-                    + (" from a new start" if representation in deficits else "")
+                    + (" from a new start" if representation in fresh else "")
+                    + f" ({step})"
                 )
                 # PARSEC_ATOMIC_START: a growth of a first solve from the start takes the start again, or keeps the
                 # vectors of that solve, whether or not the growth resets the sector (on another MPI rank:
@@ -5187,6 +5248,8 @@ class CuPySymmetrySCFEigensolver:
             self.sector_margin_record = None
             if self._weighted and sector_margin_policy() == "auto":
                 self._fit_sector_margins(requested_states, settings.safety_buffer)
+            # After the fitting: the counts the bases are allocated for, which a growth may return to
+            self._first_sector_counts = list(self._sector_counts)
         elif (
             self._state is not None
             and requested_states != self._state.requested_states
@@ -5196,6 +5259,7 @@ class CuPySymmetrySCFEigensolver:
             # again with the new count and the buffer, and one sector of the identity takes the same count, which
             # starts its solver again too (PARSEC_IDENTITY_SECTOR_STATES).
             self._sector_counts = [self._initial_sector_count(0, requested_states, settings.safety_buffer)]
+            self._first_sector_counts = list(self._sector_counts)
         counts = self._sector_counts
         if self.mpi_context is None:
             self._configure_large_problem_allocator(counts)

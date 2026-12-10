@@ -805,10 +805,17 @@ class NestedShardGroup:
         # own nor the potential of the step (the filter uploads it per call): every device builds the block of the
         # sector from the rank's source (thread-safe) and applies its own operator with the owner's potential, as
         # the devices of a group do (atomic_start._group_ritz)
+        from .atomic_start import sector_start_decision
+
         cp, _ = require_cupy()
         source = getattr(operator, "atomic_start", None)
         blocked = bool(getattr(operator, "atomic_start_blocked", False))
         regrow = bool(getattr(operator, "atomic_start_regrow", False))
+        # The gate's decision for this sector, taken ONCE for the whole rank and given to every device thread
+        # below. It must not be taken inside `form`: the threads share this one source object and `gated()` pops
+        # the gate's entry, so one thread would be told it has the staged start and would hold the collective of
+        # that branch while its siblings returned without entering it (sector_start_decision says what that cost).
+        decided = sector_start_decision(operator)
         with cp.cuda.Device(self.device):
             cp.cuda.get_current_stream().synchronize()
             potential = cp.asnumpy(operator.effective_potential)
@@ -824,7 +831,7 @@ class NestedShardGroup:
                 own.atomic_start_blocked = blocked
                 own.atomic_start_regrow = regrow
                 cp.cuda.get_current_stream().synchronize()
-            start = shared_atomic_start(group, own, int(wanted))
+            start = shared_atomic_start(group, own, int(wanted), decided=decided)
             if start is None:
                 return None
             record = (np.asarray(start.values, dtype=np.float64), int(start.count), bool(start.partial))

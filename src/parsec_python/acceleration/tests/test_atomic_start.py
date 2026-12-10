@@ -845,6 +845,103 @@ class WorseTests(unittest.TestCase):
         self.assertIn("cycles", atomic.atomic_start_worse(start, -0.85, -0.88, 166.0, np.append(start[:-1], np.inf)))
 
 
+class SharedSectorDecisionTests(unittest.TestCase):
+    """One decision of the sector gate per RANK, not one per virtual rank.
+
+    ``PARSEC_MPI_NESTED_SHARING=groups`` gives the device threads of a rank one and the same block source, and
+    ``_SectorBlocks.gated()`` is taken once (it pops the gate's entry).  Taken inside the thread, exactly one
+    thread is told it has the staged start and enters the collective of that branch while its siblings return
+    without entering it: every rank of an 8-node k18 run died at 49.4 s with "a device thread of the rank
+    finished while the others waited in a collective".  These tests run on the host -- the fault is in who takes
+    the decision, not in the arithmetic -- and they pin BOTH halves: that ``gated()`` is still taken once (the
+    property the staged start depends on) and that one call of :func:`sector_start_decision` now serves every
+    thread of the rank.
+    """
+
+    def _gated(self, staged, representation=0):
+        """An operator whose sector the gate decided for, with a block source its threads would share."""
+
+        import threading
+
+        from parsec_python.acceleration.Eigensolvers import atomic_start as accelerated
+
+        source = SimpleNamespace(_lock=threading.Lock())
+        decomposition = object()
+        blocks = accelerated._SectorBlocks(source, decomposition, representation)
+        source.__dict__["gated_starts"] = {(id(decomposition), representation): (None, staged)}
+        operator = SimpleNamespace(atomic_start=blocks, atomic_start_blocked=False, atomic_start_regrow=False)
+        return accelerated, operator, blocks
+
+    def test_the_gate_is_still_taken_once(self):
+        """The property that makes a per-thread call wrong, asserted so that it cannot be lost quietly."""
+
+        staged = SimpleNamespace(count=12)
+        with _clean():
+            _accelerated, _operator, blocks = self._gated(staged)
+            self.assertEqual(blocks.gated(), (True, staged))
+            # the second caller -- a sibling device thread, at the release -- is told there is no start
+            self.assertEqual(blocks.gated(), (False, None))
+
+    def test_one_decision_serves_every_thread_of_the_rank(self):
+        staged = SimpleNamespace(count=12)
+        with _clean():
+            accelerated, operator, _blocks = self._gated(staged)
+            decided = accelerated.sector_start_decision(operator)
+            self.assertEqual(decided, (True, staged))
+            # four device threads of one rank, each handed the SAME decision: all four agree, so either every
+            # thread enters the staged branch and its collective or none does
+            self.assertEqual([decided] * 4, [(True, staged)] * 4)
+
+    def test_a_sector_the_gate_refused_is_refused_for_every_thread(self):
+        with _clean():
+            accelerated, operator, _blocks = self._gated(SimpleNamespace(count=4), representation=1)
+            operator.atomic_start.representation = 2          # a sector with no entry in the gate
+            self.assertEqual(accelerated.sector_start_decision(operator), (False, None))
+
+    def test_a_growth_of_the_first_solve_keeps_the_staged_start(self):
+        """``regrown()`` reads instead of popping, so a growth may be taken by every thread."""
+
+        staged = SimpleNamespace(count=7)
+        with _clean():
+            accelerated, operator, blocks = self._gated(staged)
+            self.assertEqual(accelerated.sector_start_decision(operator), (True, staged))
+            operator.atomic_start_regrow = True
+            for _thread in range(4):
+                self.assertEqual(accelerated.sector_start_decision(operator), (True, staged))
+            blocks.release_kept()
+            self.assertEqual(accelerated.sector_start_decision(operator), (False, None))
+
+    def test_nothing_is_taken_where_there_is_nothing_to_take(self):
+        """``None`` means "decide per virtual rank, as before": the one-rank-per-device path must not change."""
+
+        from parsec_python.acceleration.Eigensolvers import atomic_start as accelerated
+
+        with _clean():
+            self.assertIsNone(accelerated.sector_start_decision(SimpleNamespace(atomic_start=None)))
+            # a callable source that is not a gated sector keeps the old path
+            self.assertIsNone(accelerated.sector_start_decision(SimpleNamespace(atomic_start=lambda wanted: None)))
+            _accelerated, operator, _blocks = self._gated(SimpleNamespace(count=3))
+            operator.atomic_start_blocked = True
+            self.assertIsNone(accelerated.sector_start_decision(operator))
+        with _clean(PARSEC_ATOMIC_START="off"):
+            _accelerated, operator, _blocks = self._gated(SimpleNamespace(count=3))
+            self.assertIsNone(accelerated.sector_start_decision(operator))
+
+    def test_the_nested_layout_takes_it_outside_its_device_threads(self):
+        """The caller: the decision is taken in ``atomic_trial_basis``, before the hub runs ``form``."""
+
+        import inspect
+
+        from parsec_python.acceleration.Eigensolvers import mpi_nested_basis
+
+        text = inspect.getsource(mpi_nested_basis.NestedShardGroup.atomic_trial_basis)
+        head, _, tail = text.partition("def form(")
+        self.assertIn("sector_start_decision(operator)", head,
+                      "the gate's decision must be taken before the device threads start")
+        self.assertNotIn("sector_start_decision", tail, "a per-thread decision is the fault this fix removes")
+        self.assertIn("decided=decided", tail, "every device thread must be given the one decision")
+
+
 @unittest.skipUnless(_cuda(), "needs a CUDA device")
 class FallbackTests(unittest.TestCase):
     """A first solve from a start that the check refuses runs again from the random vectors of ``off``, bit for bit;

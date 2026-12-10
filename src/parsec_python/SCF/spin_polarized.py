@@ -1951,6 +1951,13 @@ def _run_spin_loop(
 
         # 3. One Fermi level for both channels, then the density of each.
         occupations_density_start = time.perf_counter()
+        # The re-solves of the start Hamiltonian below are inside this window and are counted as
+        # diagonalization, which is what they are; their seconds come off the window at its end so that the two
+        # phases stay disjoint.  Counted in both, they made diagonalization + density exceed the SCF's own total
+        # by the same ~0.4 s in every spin run in symmetry sectors, which the wall-time stack of the MPI runner
+        # (benchmarks/mpi_full_scf._stack_phases) reports as a negative `other_scf_seconds` and refuses: a run
+        # whose SCF is short enough, and which has no forces to absorb it, then died AFTER converging.
+        start_spectrum_diagonalization_seconds = 0.0
         # Weighted sectors: each state counts for its partners (its weight) in the Fermi level, the
         # occupations, the density and the band energy, as in run_scf.
         weights = _channel_state_weights(state_weights)
@@ -2025,7 +2032,9 @@ def _run_spin_loop(
                         if sector_labels is None
                         else np.asarray(sector_labels, dtype=np.int32) + 1
                     )
-                diagonalization_total += time.perf_counter() - diagonalization_start
+                resolve_seconds = time.perf_counter() - diagonalization_start
+                diagonalization_total += resolve_seconds
+                start_spectrum_diagonalization_seconds += resolve_seconds
                 passes += 1
                 change = max(
                     float(np.max(np.abs(new - old)[(old <= window) | (new <= window)], initial=0.0))
@@ -2151,7 +2160,9 @@ def _run_spin_loop(
 
             # (the channel densities: the kernel of the opt-in Stoner term, PARSEC_LDOS_STONER)
             refresh_ldos(mixer, ldos_fields, densities=(densities[0], densities[1]))
-        occupations_density_seconds = time.perf_counter() - occupations_density_start
+        # (the re-solves of the start Hamiltonian are counted as diagonalization, not twice: see the window's start)
+        occupations_density_seconds = max(
+            time.perf_counter() - occupations_density_start - start_spectrum_diagonalization_seconds, 0.0)
         occupations_density_total += occupations_density_seconds
 
         # 4. Hartree potential of the total density and the two
