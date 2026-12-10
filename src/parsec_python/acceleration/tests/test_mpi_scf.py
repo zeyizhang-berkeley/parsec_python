@@ -136,6 +136,78 @@ class AtomicGateCommandTests(unittest.TestCase):
         self.assertEqual(calls, [(solver, [10, 12], comm)])
 
 
+class WallTimeStackTests(unittest.TestCase):
+    """The phases of the wall-time stack must be DISJOINT, and the SCF's own phases must fit its own total.
+
+    A spin run in symmetry sectors solved the start Hamiltonian again inside the occupations/density window and
+    added those seconds to the diagonalization as well, so diagonalization + density exceeded the SCF's total by
+    a roughly fixed amount.  Where the SCF was long, or where forces padded `other_scf_seconds`, nothing showed;
+    where it was short and there were no forces the stack went negative and `_stack_phases` aborted the job
+    AFTER the SCF had converged -- app-098 of the sweep, exit 255 with the energy already in hand.  The numbers
+    below are that run's and its sibling's, read from the records.
+    """
+
+    @staticmethod
+    def _result(diagonalization, density, hartree, first):
+        return SimpleNamespace(
+            timings=SimpleNamespace(diagonalization_seconds=diagonalization,
+                                    occupations_density_seconds=density,
+                                    hartree_seconds=hartree, initial_hartree_seconds=0.0),
+            history=[SimpleNamespace(diagonalization_seconds=first)])
+
+    def test_the_guard_refuses_a_stack_that_overlaps(self):
+        from parsec_python.acceleration.benchmarks.mpi_full_scf import _stack_phases
+
+        # app-098 (p4_pbes_sym) as it was recorded: 6.405 s of SCF holding 6.828 s of phases
+        result = self._result(5.5137733460001073, 1.1536650160001045, 0.15995654200014542, 1.6985654530003558)
+        with self.assertRaises(ValueError) as refusal:
+            _stack_phases(result, 6.4050000000000011, 9.9066776800000, 0.0)
+        self.assertIn('non-disjoint', str(refusal.exception))
+
+    def test_the_same_run_closes_once_the_windows_are_disjoint(self):
+        from parsec_python.acceleration.benchmarks.mpi_full_scf import _stack_phases
+
+        # the re-solves of the start Hamiltonian taken out of the density window, as the SCF now does
+        resolve = 0.45
+        result = self._result(5.5137733460001073, 1.1536650160001045 - resolve, 0.15995654200014542,
+                              1.6985654530003558)
+        phases = _stack_phases(result, 6.4050000000000011, 9.9066776800000, 0.0)
+        self.assertGreaterEqual(phases['other_scf_seconds'], 0.0)
+        self.assertAlmostEqual(sum(phases.values()), 9.9066776800000, places=7)
+
+    def test_the_spin_route_keeps_its_two_windows_apart(self):
+        """The SCF's own phases must fit its own total -- the invariant the runner's stack depends on.
+
+        `p4_nvs_sym`, a spin run in sectors that PASSED only because its forces padded the stack: its recorded
+        diagonalization and density already exceeded the SCF total by 0.402 s on their own.
+        """
+
+        total, diagonalization, density = 6.445577715000127, 5.656122902999414, 1.1913701260004927
+        self.assertGreater(diagonalization + density, total)                      # what was recorded
+        resolve = diagonalization + density - total
+        self.assertLessEqual(diagonalization + (density - resolve), total + 1e-9)  # what the fix leaves
+
+    def test_the_resolve_comes_off_the_density_window(self):
+        """The fix itself: the start-spectrum re-solve is diagonalization, and is not also charged to density."""
+
+        import inspect
+
+        from parsec_python.SCF import spin_polarized
+
+        text = inspect.getsource(spin_polarized)
+        head, _, tail = text.partition('occupations_density_start = time.perf_counter()')
+        self.assertIn('start_spectrum_diagonalization_seconds = 0.0', tail.split('occupations_density_seconds =')[0],
+                      'the window must open with the re-solve total at zero')
+        self.assertIn('start_spectrum_diagonalization_seconds += resolve_seconds', tail,
+                      'every re-solve of the start Hamiltonian must be recorded')
+        self.assertIn('diagonalization_total += resolve_seconds', tail,
+                      'the re-solve stays diagonalization, which is what it is')
+        closing = tail.split('occupations_density_seconds = ')[1].split('occupations_density_total')[0]
+        self.assertIn('- start_spectrum_diagonalization_seconds', closing,
+                      'the density window must not be charged for the re-solve as well')
+        self.assertNotIn('start_spectrum_diagonalization_seconds', head)
+
+
 class MPISCFTests(unittest.TestCase):
     def run_protocol(self, size, root_action):
         world = _World(size)

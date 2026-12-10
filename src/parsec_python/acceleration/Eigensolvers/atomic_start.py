@@ -1105,10 +1105,15 @@ def _summed(comm: Any, value: int) -> int:
     return int(received[0])
 
 
-def shared_atomic_start(group: Any, operator: Any, wanted: int) -> DeviceAtomicStart | None:
+def shared_atomic_start(group: Any, operator: Any, wanted: int, decided=None) -> DeviceAtomicStart | None:
     """The atomic start of a basis that the MPI ranks of ``group`` share, one device each
     (:class:`.mpi_shared_basis.MPIShardGroup`, and the virtual ranks of a nested group, one device thread of every
     rank: :meth:`.mpi_nested_basis.NestedShardGroup.atomic_trial_basis`).
+
+    ``decided`` is the gate's ``(found, staged)`` for this sector, already taken once for the whole rank by
+    :func:`sector_start_decision`.  A caller whose virtual ranks are DEVICE THREADS of one rank must pass it,
+    because the threads share one source object and :meth:`_SectorBlocks.gated` is taken once: see that
+    function.  ``None`` (the default) takes the decision here, which is right for one rank per device.
 
     Every rank builds the block of the sector (each needs all of ``B`` for the columns it holds) and forms its share
     of the chunks of the lower triangles of ``S`` and ``B^T H B`` with its replica of the operator; a sum over the
@@ -1141,7 +1146,7 @@ def shared_atomic_start(group: Any, operator: Any, wanted: int) -> DeviceAtomicS
         # A sector of a point group whose gate decided for it (its levels checked with those of the other sectors,
         # over the ranks: PARSEC_ATOMIC_START_MPI_SECTORS): its staged Ritz pairs, as on one device.  The ranks of
         # this sector built the same block and staged the same pairs, so they take the same start.
-        found, staged = source.regrown() if regrow else source.gated()
+        found, staged = (source.regrown() if regrow else source.gated()) if decided is None else decided
         if found:
             start = None
             # Weighed before it is materialised, and weighed COLLECTIVELY: the ranks of one sector read their own
@@ -2162,6 +2167,33 @@ class _SectorBlocks:
         self._kept = None
 
 
+def sector_start_decision(operator: Any):
+    """The gate's ``(found, staged)`` for this sector, taken ONCE for a rank, or ``None`` where there is no gated
+    source to take (the caller then lets :func:`shared_atomic_start` decide per virtual rank, as before).
+
+    A rank whose virtual ranks are MPI ranks takes the decision inside :func:`shared_atomic_start`, one call per
+    rank, and nothing else is needed.  A rank whose virtual ranks are the DEVICE THREADS of one rank
+    (:meth:`.mpi_nested_basis.NestedShardGroup.atomic_trial_basis`, ``PARSEC_MPI_NESTED_SHARING=groups``) cannot:
+    its threads are handed one and the same source object, and :meth:`_SectorBlocks.gated` POPS the gate's entry,
+    so exactly one thread would be told ``found=True`` and would enter the collective of the staged branch
+    (:func:`_summed`) while its siblings returned through a collective-free branch and left it waiting -- "a device
+    thread of the rank finished while the others waited in a collective", every rank of an 8-node k18 run dead at
+    49.4 s.  The divergence splits two ways, so both are closed by taking the decision here: under ``auto`` the
+    siblings return ``None`` at the guard for a sector the gate did not decide, and with the setting forced ``on``
+    they fall through and build a block of their own instead, which is worse than a hang because it is quiet.
+
+    The invariant this restores is the one :meth:`.mpi_nested_basis.NestedShardGroup.atomic_trial_basis` already
+    states -- either every thread has a start or none has -- and whose check the crash used to beat.
+    """
+
+    if not atomic_start_requested() or getattr(operator, "atomic_start_blocked", False):
+        return None
+    source = getattr(operator, "atomic_start", None)
+    if not isinstance(source, _SectorBlocks):
+        return None
+    return source.regrown() if bool(getattr(operator, "atomic_start_regrow", False)) else source.gated()
+
+
 def _note_usable(source: Any, usable: int) -> None:
     note = getattr(source, "note", None)
     if note is not None:
@@ -2794,6 +2826,7 @@ __all__ = [
     "memory_note",
     "occupied_pairs_of",
     "operator_atomic_start",
+    "sector_start_decision",
     "shared_atomic_start",
     "start_note",
 ]
